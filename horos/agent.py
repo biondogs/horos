@@ -445,9 +445,10 @@ class Pool:
         """A callable env is re-read on each use: a Host added to the ssh config needs no gateway restart."""
         return self._env() if callable(self._env) else self._env
 
-    def session(self, entity: dict) -> Session:
+    def session(self, entity: dict, purpose="tool") -> Session:
+        """The machine's bridge, checked for ``purpose`` on every use (5.2: the health monitor asks for stats)."""
         env = self.env
-        why = access_refusal(entity, env.aliases)
+        why = access_refusal(entity, env.aliases, purpose)
         if why:
             raise AgentRefused(why)
         agent = entity["agent"]
@@ -458,7 +459,7 @@ class Pool:
                 return held[1]
             if held:
                 held[1].close()
-            session = open_session(entity, env)
+            session = open_session(entity, env, purpose)
             self._open[entity["id"]] = (key, session)
             return session
 

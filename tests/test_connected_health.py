@@ -93,6 +93,17 @@ class TestRA53MappingAndBackoff(MonitorCase):
         self.assertEqual(stored["status"], "up")
         self.assertEqual(stored["stats"], dict(SAMPLE, ts=101.0))  # 9.1: last sample per machine
 
+    def test_frozen_machine_keeps_its_stats_bridge(self):
+        """5.2: frozen refuses all but stats, so a frozen machine opens its health bridge (after a restart too);
+        a tool session through the same pool is still refused."""
+        mon = self.monitor()
+        frozen = entity(lock="frozen")
+        v = mon.update(frozen)
+        self.assertEqual(v["status"], "up", self.status().get("error"))
+        with self.assertRaises(agent.AgentRefused) as cm:
+            mon.pool.session(frozen)
+        self.assertIn("frozen", str(cm.exception))
+
     def test_no_heartbeat_is_degraded(self):
         mon = self.monitor()
         mon.update(entity())

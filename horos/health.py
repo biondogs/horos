@@ -443,7 +443,7 @@ class ConnectedMonitor:
             return self._view(entity)  # still in the backoff window: keep the last stored status
         st["session"] = None
         try:
-            session = self.pool.session(entity)
+            session = self.pool.session(entity, purpose="stats")
         except agent.BridgeDown as exc:
             st["backoff"].fail()
             lines = [ln for ln in (exc.stderr or "").splitlines() if ln.strip()]
@@ -492,7 +492,7 @@ class ConnectedMonitor:
         st = self._state.get(m)
         session = st["session"] if st and st["session"] is not None and not st["session"].conn.broken else None
         if session is None:
-            session = self.pool.session(entity)
+            session = self.pool.session(entity, purpose="stats")
             st = self._state.setdefault(m, self._fresh(m))
             st["session"], st["events_idx"] = session, 0
         t0 = time.monotonic()
