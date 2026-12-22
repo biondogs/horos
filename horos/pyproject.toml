@@ -1,0 +1,14 @@
+# Bounded deps for `hermes plugins validate <path> --install-deps` (audit-packaging finding 1).
+# Only what the plugin imports at runtime (store.py yaml, console.py ptyprocess, dashboard/plugin_api.py fastapi + pydantic).
+# Ranges are >=floor,<next-major (docs: Python dependencies) and admit the pins of hermes-agent[all] 1.0.8
+# (fastapi 0.133.1, pydantic 2.14.4, ptyprocess 0.7.0, pyyaml 6.0.4). starlette and httpx are Hermes's own pins and are only
+# used by the tests, so they are not declared here: a bound on them can only conflict with Hermes.
+[project]
+name = "horos"
+requires-python = ">=3.10"
+dependencies = [
+  "pyyaml>=6,<7",
+  "ptyprocess>=0.7,<1",
+  "fastapi>=0.110,<1",
+  "pydantic>=2,<3",
+]

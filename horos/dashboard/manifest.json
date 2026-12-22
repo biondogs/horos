@@ -1,0 +1,14 @@
+{
+  "name": "horos",
+  "label": "Horos",
+  "description": "Hardware inventory with operator-initiated Console buttons (ssh in the browser, or a link to the machine's own web console)",
+  "icon": "Server",
+  "version": "2.0.0",
+  "tab": {
+    "path": "/horos",
+    "position": "after:skills"
+  },
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
+  "api": "plugin_api.py"
+}

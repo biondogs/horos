@@ -1,0 +1,13 @@
+# horos-agentd shell integration (spec 8.3), ZDOTDIR shim: each file sources the user's own, then hands ZDOTDIR
+# back to this directory so zsh finds the next shim; .zshrc adds the OSC 133 hooks. Written by the daemon.
+__horos_shim=$ZDOTDIR
+__horos_user=${HOROS_USER_ZDOTDIR:-$HOME}
+unset HOROS_USER_ZDOTDIR
+__horos_restore() {
+    if [[ $__horos_user == $HOME ]]; then unset ZDOTDIR; else ZDOTDIR=$__horos_user; fi
+    unset __horos_shim __horos_user
+    unfunction __horos_restore
+}
+ZDOTDIR=$__horos_user
+[[ -r $ZDOTDIR/.zshenv ]] && . $ZDOTDIR/.zshenv
+__horos_user=$ZDOTDIR; ZDOTDIR=$__horos_shim

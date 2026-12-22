@@ -1,0 +1,352 @@
+"""R2-01 M3 tests RA23-RA32: agent install / upgrade / uninstall, live against the sshd fixture (needs docker).
+
+The remote side runs fixtures/sshd/fake-agentd (the M3 daemon contract) under a stub service manager, as a container
+has no systemd. Real systemd is M7.
+"""
+
+import dataclasses
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from horos import agent, agent_lifecycle as lc  # noqa: E402
+from horos.console import Audit  # noqa: E402
+from horos.store import HorosError, Inventory  # noqa: E402
+from tests import gated_app  # noqa: E402
+
+FIX = Path(__file__).resolve().parent / "fixtures" / "sshd"
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return str(s.getsockname()[1])
+
+
+# Per process, so parallel test runs (other checkouts, CI shards) never share or remove each other's fixture.
+NAME, PORT = "dev-horos-sshd-lc-%d" % os.getpid(), _free_port()
+FAKE = (FIX / "fake-agentd").read_bytes()
+OUT = None
+ALIASES = {"horos-tester": ("tester", ""), "horos-sudoer": ("sudoer", ""),
+           "horos-node2": ("tester", "HOROS_FAKE_HOSTNAME=node2"),
+           "horos-darwin": ("tester", 'HOROS_FAKE_UNAME="Darwin arm64"')}
+
+
+def remote(user, script):
+    return subprocess.run(["docker", "exec", "-u", user, NAME, "sh", "-c", script], capture_output=True, text=True)
+
+
+def reset_remote():
+    remote("root", "pkill -f '[c]adastre-agentd run'; rm -rf /home/*/.horos /home/*/.horos-fake-* "
+                   "/tmp/horos-stub-* /tmp/horos-agentd-*; true")
+
+
+def setUpModule():
+    global OUT
+    if not shutil.which("docker") or subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
+        raise unittest.SkipTest("docker is not available: RA23-RA32 need the sshd fixture")
+    OUT = Path(tempfile.mkdtemp(prefix="horos-m3-"))
+    unittest.addModuleCleanup(shutil.rmtree, OUT, True)
+    unittest.addModuleCleanup(subprocess.run, ["docker", "rm", "-f", NAME], capture_output=True)
+    env = {**os.environ, "HOROS_SSHD_NAME": NAME, "HOROS_SSHD_PORT": PORT}
+    subprocess.run(["bash", str(FIX / "run.sh"), str(OUT)], check=True, env=env, capture_output=True)
+
+
+def write_config(path):
+    blocks = []
+    for alias, (user, setenv) in ALIASES.items():
+        blocks.append(f"Host {alias}\n  HostName 127.0.0.1\n  Port {PORT}\n  User {user}\n  IdentitiesOnly yes\n"
+                      f"  ProxyCommand docker exec -i {NAME} /usr/sbin/sshd -i -e\n"
+                      f'  IdentityFile "{OUT}/home/.ssh/id_test"\n'
+                      f'  UserKnownHostsFile "{OUT}/home/.ssh/known_hosts"\n  StrictHostKeyChecking yes\n'
+                      + (f"  SetEnv {setenv}\n" if setenv else ""))
+    path.write_text("\n".join(blocks))
+    path.chmod(0o600)
+
+
+def spawn(argv):
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=os.environ.copy())
+
+    def reap():
+        proc.terminate()
+        proc.wait()
+
+    return agent.Connection(proc.stdout, proc.stdin, reap)
+
+
+class Live(unittest.TestCase):
+    def setUp(self):
+        reset_remote()
+        self.addCleanup(reset_remote)
+        self.tmp = Path(tempfile.mkdtemp(prefix="horos-m3t-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.calls = []
+        write_config(self.tmp / "ssh_config")
+        self.inv = Inventory(self.tmp / "inventory.yaml")
+        self.sha = self.pin(FAKE, "0.1.0")
+        self.audit = self.tmp / "console-audit.jsonl"
+        self.env = lc.LifecycleEnv(str(self.tmp / "ssh_config"), frozenset(ALIASES), self.tmp / "agentd", Audit(self.audit),
+                                   {"user_id": "op", "provider": "test"}, ssh=self.ssh, spawn=spawn, heartbeat_s=20)
+        self.life = lc.Lifecycle(self.inv, self.env)
+
+    def pin(self, payload, version):
+        d = self.tmp / "agentd"
+        d.mkdir(exist_ok=True)
+        (d / "horos-agentd-fake").write_bytes(payload)
+        sha = hashlib.sha256(payload).hexdigest()
+        entry = {"sha256": sha, "file": "horos-agentd-fake"}
+        (d / "PINNED.json").write_text(json.dumps({"version": version, "targets": {
+            "x86_64-unknown-linux-musl": entry, "aarch64-unknown-linux-musl": entry}}))
+        return sha
+
+    def ssh(self, argv, data=None, timeout=60):
+        self.calls.append((argv, data))
+        return subprocess.run(argv, input=data, capture_output=True, env=os.environ.copy(), timeout=timeout)
+
+    def machine(self, name="box", alias="horos-tester"):
+        self.inv.add(name, "board-x", "ssh", type="staging", console={"kinds": ["ssh"], "ssh_alias": alias})
+
+    def linger(self, user="tester"):
+        self.assertEqual(remote(user, f"mkdir -p /tmp/horos-stub-{user} && touch /tmp/horos-stub-{user}/linger").returncode, 0)
+
+    def flag(self, name):
+        self.assertEqual(remote("tester", f"touch ~/.horos-fake-{name}").returncode, 0)
+
+    def listing(self, user="tester"):
+        return remote("root", f"find /home/{user} /tmp/horos-stub-{user} /tmp/horos-agentd-$(id -u {user}) 2>/dev/null | sort").stdout
+
+    def session(self, name="box"):
+        return agent.open_session(self.inv.get(name), agent.BridgeEnv(self.env.cfg, self.env.aliases, spawn=spawn))
+
+    def audit_lines(self):
+        return [json.loads(x) for x in self.audit.read_text().splitlines()] if self.audit.exists() else []
+
+    def uploads(self):
+        return [c for c in self.calls if c[1] is not None]
+
+    def assertCleanFailure(self, machine, before, contact="never"):
+        rec = self.inv.get(machine)
+        self.assertEqual((rec["contact"], rec["agent"]["state"]), (contact, "failed"))
+        self.assertTrue(rec["agent"]["last_error"])
+        self.assertEqual(self.listing(), before)
+
+
+class RA23InstallUserUnit(Live):
+    def test_install_with_linger_runs_the_fixed_argv_and_connects(self):
+        self.machine()
+        self.linger()
+        got = self.life.install("box")
+        rec = self.inv.get("box")
+        d = f"0.1.0-{self.sha[:8]}"
+        part = f"~/.horos/agentd/{d}/horos-agentd.part"
+        prefix = agent.ssh_argv(self.env.cfg, "horos-tester")
+        self.assertEqual([c[0][len(prefix):] for c in self.calls], [
+            ["uname", "-sm"],
+            ["sh", "-c", f"'umask 077; mkdir -p ~/.horos/agentd/{d} && cat > ~/.horos/agentd/{d}/horos-agentd.part"
+                         f" && chmod 700 ~/.horos/agentd/{d}/horos-agentd.part'"],
+            [part, "self-test", "--expect-sha256", self.sha],
+            [part, "install", "--json", "--unit", "auto"]])
+        self.assertEqual((rec["contact"], got["state"], got["unit"], got["run_as"], got["sha256"]),
+                         ("connected", "installed", "user", "tester", self.sha))
+        self.assertEqual(got["bin"], f"/home/tester/.horos/agentd/{d}/horos-agentd")
+        self.assertEqual(got["policy"]["preset"], "operate")
+        self.assertIn("horos-agentd.service", remote("tester", "ls /tmp/horos-stub-tester/user").stdout)
+        with self.session() as s:
+            self.assertIn("ts", s.call("stats.current").result)
+
+
+class RA24SystemUnitFallback(Live):
+    def test_sudo_n_user_gets_a_system_unit(self):
+        self.machine(alias="horos-sudoer")
+        got = self.life.install("box")
+        self.assertEqual(got["unit"], "system")
+        self.assertIn("horos-agentd-sudoer.service", remote("sudoer", "ls /tmp/horos-stub-sudoer/system").stdout)
+
+    def test_neither_linger_nor_sudo_fails_with_the_stated_reason(self):
+        self.machine()
+        before = self.listing()
+        with self.assertRaisesRegex(lc.LifecycleError, "needs linger or passwordless sudo"):
+            self.life.install("box")
+        self.assertCleanFailure("box", before)
+
+
+class RA25UploadAndHash(Live):
+    def test_upload_is_stdin_only(self):
+        self.machine()
+        self.linger()
+        self.life.install("box")
+        up = self.uploads()
+        self.assertEqual([c[1] for c in up], [FAKE])
+        self.assertTrue(all(len(a) < 300 for argv, _ in self.calls for a in argv))
+
+    def test_remote_hash_mismatch_removes_the_part_and_keeps_the_contact(self):
+        self.machine()
+        self.flag("lie")
+        before = self.listing()
+        with self.assertRaisesRegex(lc.LifecycleError, "self-test failed"):
+            self.life.install("box")
+        self.assertCleanFailure("box", before)
+
+    def test_local_file_that_misses_its_pin_is_never_uploaded(self):
+        self.machine()
+        (self.tmp / "agentd" / "horos-agentd-fake").write_bytes(FAKE + b"tampered")
+        with self.assertRaisesRegex(lc.LifecycleError, "does not match its pinned sha256"):
+            self.life.install("box")
+        self.assertEqual(self.uploads(), [])
+        self.assertEqual(self.inv.get("box")["contact"], "never")
+
+
+class RA26UnsupportedPlatform(Live):
+    def test_fails_before_upload(self):
+        self.machine(alias="horos-darwin")
+        before = self.listing()
+        with self.assertRaisesRegex(lc.LifecycleError, "unsupported platform 'Darwin arm64'"):
+            self.life.install("box")
+        self.assertEqual(self.uploads(), [])
+        self.assertCleanFailure("box", before)
+
+
+class RA27HeartbeatDeadline(Live):
+    def test_missed_deadline_fails_and_uninstalls(self):
+        self.machine()
+        self.linger()
+        self.flag("nohb")
+        before = self.listing()
+        self.env = dataclasses.replace(self.env, heartbeat_s=2)
+        with self.assertRaisesRegex(lc.LifecycleError, "no heartbeat within 2 s"):
+            lc.Lifecycle(self.inv, self.env).install("box")
+        self.assertCleanFailure("box", before)
+        self.assertEqual(remote("root", "pgrep -f '[c]adastre-agentd run'").returncode, 1)
+
+
+class RA28Uninstall(Live):
+    def test_removes_unit_state_and_unreferenced_binary_leaving_the_home_as_it_was(self):
+        self.machine()
+        self.linger()
+        before = self.listing()
+        self.life.install("box")
+        self.assertNotEqual(self.listing(), before)
+        out = self.life.uninstall("box")
+        self.assertEqual((out["binary_removed"], out["refs_left"]), (True, 0))
+        self.assertEqual(self.listing(), before)
+        rec = self.inv.get("box")
+        self.assertEqual(rec["contact"], lc.LEFT_CONNECTED)
+        self.assertNotIn("agent", rec)
+        self.assertEqual(remote("root", "pgrep -f '[c]adastre-agentd run'").returncode, 1)
+
+
+class RA29SharedHome(Live):
+    def test_second_host_keeps_running_and_the_binary_stays(self):
+        self.machine("n1")
+        self.machine("n2", "horos-node2")
+        self.linger()
+        before = self.listing()
+        self.life.install("n1")
+        self.life.install("n2")
+        binary = self.inv.get("n2")["agent"]["bin"]
+        self.assertEqual(self.inv.get("n1")["agent"]["bin"], binary)
+        out = self.life.uninstall("n1")
+        self.assertEqual((out["binary_removed"], out["refs_left"]), (False, 1))
+        with self.session("n2") as s:
+            self.assertEqual(s.hello["host"], "node2")
+        self.assertEqual(remote("tester", f"test -x {binary}").returncode, 0)
+        self.assertTrue(self.life.uninstall("n2")["binary_removed"])
+        self.assertEqual(self.listing(), before)
+
+
+class RA30FailedUninstall(Live):
+    def test_leaving_connected_is_refused_until_force_forget(self):
+        self.machine()
+        self.linger()
+        self.life.install("box")
+        remote("tester", f"rm {self.inv.get('box')['agent']['bin']}")
+        with self.assertRaisesRegex(lc.LifecycleError, "the record stays connected"):
+            self.life.uninstall("box")
+        rec = self.inv.get("box")
+        self.assertEqual((rec["contact"], rec["agent"]["state"]), ("connected", "failed"))
+        with self.assertRaises(HorosError):
+            self.inv.set_contact("box", "never", operator=True)
+        out = self.life.uninstall("box", force_forget=True)
+        self.assertTrue(out["forgotten"])
+        self.assertIn("may still run", out["warning"])
+        rec = self.inv.get("box")
+        self.assertEqual(rec["contact"], lc.LEFT_CONNECTED)
+        self.assertNotIn("agent", rec)
+
+
+class RA31Retire(Live):
+    def test_retire_is_uninstall_plus_retire(self):
+        self.machine()
+        self.linger()
+        before = self.listing()
+        self.life.install("box")
+        out = self.life.retire("box")
+        self.assertTrue(out["uninstall"]["binary_removed"])
+        with self.assertRaises(HorosError):
+            self.inv.get("box")
+        self.assertEqual(self.listing(), before)
+
+
+class RA32Audit(Live):
+    def test_clicks_and_refusals_land_in_the_console_audit_and_nothing_else_does(self):
+        from starlette.testclient import TestClient
+        api = gated_app.load_plugin_api()
+        api.has_session_cookie = lambda request: gated_app.COOKIE in request.cookies  # hermes_cli's cookie reader
+        rt = api.reset_runtime()
+        rt.inventory_path, rt.data_dir = self.inv.path, self.tmp
+        rt.agent_env = lambda who: dataclasses.replace(self.env, who=who)
+        asgi, _app, _t = gated_app.make_app(api)
+        self.machine()
+        self.machine("frost")
+        self.inv.set_lock("frost", "frozen")
+        self.linger()
+        base = "/api/plugins/horos/machines"
+        click = TestClient(asgi, base_url="http://testserver")
+        click.cookies.set(gated_app.COOKIE, "tok-alice")
+        bearer = TestClient(asgi, base_url="http://testserver")
+        body = {"confirm": True}
+        self.assertEqual(click.post(f"{base}/box/agent/install", json=body).status_code, 200)
+        self.assertEqual(click.post(f"{base}/frost/agent/install", json=body).status_code, 409)
+        denied = bearer.post(f"{base}/box/agent/uninstall", json=body, headers={"Authorization": "Bearer tok-bob"})
+        self.assertIn(denied.status_code, (401, 403))
+        self.assertEqual(click.get(f"{base}/box/agent/status").json()["agent"]["state"], "installed")
+        with self.session() as s:
+            s.call("stats.current")
+        self.assertEqual(click.post(f"{base}/box/agent/uninstall", json=body).status_code, 200)
+        lines = self.audit_lines()
+        self.assertEqual([x["event"] for x in lines], ["agent_install", "refused", "refused", "agent_uninstall"])
+        self.assertEqual((lines[0]["who"]["user_id"], lines[0]["machine"], lines[0]["ok"]), ("alice", "box", True))
+        self.assertEqual((lines[1]["refusal_reason"], lines[1]["machine"]), ("machine is frozen", "frost"))
+        self.assertEqual((lines[2]["operation"], lines[2]["who"]["user_id"]), ("uninstall", "bob"))
+        self.assertTrue(lines[3]["ok"])
+
+
+class UpgradeFlow(Live):
+    def test_pinned_newer_build_marks_update_available_and_upgrade_replaces_it(self):
+        self.machine()
+        self.linger()
+        self.life.install("box")
+        old = self.inv.get("box")["agent"]["bin"]
+        sha2 = self.pin(FAKE + b"# v2\n", "0.2.0")
+        self.assertEqual(self.life.status("box")["agent"]["state"], "update-available")
+        got = self.life.upgrade("box")
+        self.assertEqual((got["state"], got["sha256"]), ("installed", sha2))
+        self.assertNotEqual(got["bin"], old)
+        self.assertEqual(remote("tester", f"test -e {old}").returncode, 1)
+        with self.session() as s:
+            self.assertEqual(s.hello["sha256"], sha2)
+        self.assertIn("agent_upgrade", [x["event"] for x in self.audit_lines()])
+
+
+if __name__ == "__main__":
+    unittest.main()

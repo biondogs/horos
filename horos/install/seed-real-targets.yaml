@@ -1,0 +1,24 @@
+# Real-target seed for the R1 final proof. Machines are records only; contact is the only thing that lets anything be
+# checked. ssh_alias must be a literal Host in the gateway's $HOME/.ssh/config (see ssh-config.example).
+records:
+  - machine: twin-horos-testbox        # disposable, running -> up
+    board: synthetic-board
+    access: ssh
+    type: test
+    contact: watched
+    console:
+      kinds: [ssh]
+      ssh_alias: twin-horos-testbox
+  - machine: horos-stopped-box         # a STOPPED container -> down
+    board: synthetic-board
+    access: ssh
+    type: test
+    contact: watched
+    console:
+      kinds: [ssh]
+      ssh_alias: horos-stopped-box
+  - machine: horos-unmonitored         # never contacted -> not-monitored
+    board: synthetic-board
+    access: none
+    type: test
+    contact: never

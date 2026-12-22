@@ -1,0 +1,5 @@
+# horos-agentd ZDOTDIR shim (see .zshenv): the last startup file of a login shell hands ZDOTDIR back.
+ZDOTDIR=$__horos_user
+[[ -r $ZDOTDIR/.zlogin ]] && . $ZDOTDIR/.zlogin
+__horos_user=$ZDOTDIR; ZDOTDIR=$__horos_shim
+__horos_restore

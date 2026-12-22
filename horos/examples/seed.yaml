@@ -1,0 +1,11 @@
+# Synthetic example for `hw import`. Fake hosts only.
+records:
+  - machine: example-a
+    board: example-board
+    access: ssh
+    type: test
+    contact: never
+  - machine: example-b
+    board: example-board
+    access: none
+    contact: on-request

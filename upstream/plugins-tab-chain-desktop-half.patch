@@ -1,0 +1,32 @@
+Against stock Hermes v1.0.3 (commit 0d1146454c1f98757ec420f14ab480c29dc8367e), apps/desktop/src/app/capabilities/plugins/plugins-tab.tsx.
+Not applied to any install. Upstream-ready: a package switch must flip its desktop half only when the agent half's
+write succeeded (the detail panel's onAgentToggle already does this), and must surface the failure.
+
+--- a/apps/desktop/src/app/capabilities/plugins/plugins-tab.tsx
++++ b/apps/desktop/src/app/capabilities/plugins/plugins-tab.tsx
+@@ -1087,16 +1087,20 @@
+       const setEnabled = (enable: boolean) => {
+         if (agent?.key) {
+           const agentKey = agent.key
+-          void toggleAgentPlugin(requestGateway, agentKey, enable, p.toggleFailed(agent.name), scope).then(result =>
+-            notifyIfRestartRequired(agentKey, pkg.name, result, enable)
+-          )
++          void toggleAgentPlugin(requestGateway, agentKey, enable, p.toggleFailed(agent.name), scope).then(result => {
++            notifyIfRestartRequired(agentKey, pkg.name, result, enable)
++
++            if (!perAgent && desktop && result.ok) {
++              void setPluginEnabled(desktop.id, enable)
++            }
++          })
++
++          return
+         } else if (desktopOnly && desktop) {
+           toggleListedDesktop(desktop, enable)
+ 
+           return
+         }
+ 
+         if (!perAgent && desktop) {
+           void setPluginEnabled(desktop.id, enable)
+         }
+       }

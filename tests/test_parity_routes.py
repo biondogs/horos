@@ -1,0 +1,322 @@
+"""R2-04 P1: the page's routes for what was CLI-only (and the CLI for what was page-only).
+
+GET /ssh-hosts, ssh_alias on POST/PATCH /machines, POST /machines/{id}/credentials/adopt, GET /bindings,
+PUT/DELETE /machines/{id}/bindings/{profile} and bound_agents on /entities are operator clicks on the other machine
+routes' rule: a signed-in browser cookie session only. hw agent policy / hw agent log run the code the policy and log
+routes run. Synthetic machines, fake vaults (names only) and the fake daemon; no real hermes is run.
+"""
+
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import gated_app  # noqa: E402
+import test_bindings  # noqa: E402
+import test_console  # noqa: E402
+from horos import agent, agent_lifecycle as lc, agent_policy as ap  # noqa: E402
+from horos.console import Audit  # noqa: E402
+from horos.store import Inventory  # noqa: E402
+from tests.fake_agentd import FakeDaemon  # noqa: E402
+from starlette.testclient import TestClient  # noqa: E402
+
+API = "/api/plugins/horos"
+TOKENS = ({"Authorization": "Bearer tok-alice"}, {"X-Hermes-Session-Token": gated_app.LEGACY_TOKEN})
+SHA = "b" * 64
+
+
+class Base(test_console.Env):
+    def setUp(self):
+        super().setUp()
+        self.c = self.client()
+        self.hroot = self.tmp / "hermes root"  # a space in the path on purpose
+        test_bindings.write_profile(self.hroot, "default", test_bindings.BOUND)
+        test_bindings.write_profile(self.hroot, "coder", {"terminal": {"backend": "local"}})
+        self.hermes = test_bindings.FakeHermes(self.hroot)
+        self.rt.hermes_root, self.rt.hermes_runner = self.hroot, self.hermes
+
+    def refused(self, r, status=409):
+        self.assertEqual(r.status_code, status, r.text)
+        self.assertIsInstance(r.json()["detail"], str)
+        return r.json()["detail"]
+
+    def console_of(self, machine):
+        return self.inv.get(machine).get("console")
+
+    def entity(self, entity_id):
+        return next(e for e in self.c.get(API + "/entities").json()["entities"] if e["id"] == entity_id)
+
+
+class Auth(Base):
+    def test_every_new_route_needs_a_signed_in_browser_session(self):
+        self.inv.add("box-v", "board-x", "ssh", vault=["ref-v"])
+        calls = (("GET", "/ssh-hosts", None), ("GET", "/bindings", None),
+                 ("PUT", "/machines/box-a/bindings/coder", None), ("DELETE", "/machines/box-a/bindings/default", None),
+                 ("POST", "/machines/box-v/credentials/adopt", {"name": "ref-v", "kind": "token"}),
+                 ("POST", "/machines", {"machine": "box-z", "board": "b", "access": "ssh", "ssh_alias": "box-a"}),
+                 ("PATCH", "/machines/box-a", {"ssh_alias": ""}))
+        anon = self.client(user=None)
+        for method, path, body in calls:
+            with self.subTest(method=method, path=path):
+                self.assertEqual(anon.request(method, API + path, json=body).status_code, 401)
+                for headers in TOKENS:
+                    for c in (anon, self.c):
+                        r = c.request(method, API + path, json=body, headers=headers)
+                        self.assertEqual(self.refused(r, 403), "console_requires_cookie_session")
+        self.assertEqual(self.hermes.calls, [])
+        self.assertEqual(self.console_of("box-a")["ssh_alias"], "box-a")
+        self.assertEqual(self.inv.get("box-v")["credentials"], [])
+        self.assertEqual([r["machine"] for r in self.inv.list() if r["machine"] == "box-z"], [])
+
+
+class SshAlias(Base):
+    def test_alias_is_visible_for_edit_even_when_console_is_hidden(self):
+        self.inv.add("quiet", "board-x", "ssh", contact="never",
+                     console={"kinds": ["ssh"], "ssh_alias": "box-b"})
+        row = self.entity("quiet")
+        self.assertEqual(row["buttons"], [])
+        self.assertEqual(row["ssh_alias"], "box-b")
+
+    def test_ssh_hosts_lists_the_literal_hosts_of_the_gateway_ssh_config(self):
+        r = self.c.get(API + "/ssh-hosts")
+        self.assertEqual((r.status_code, r.json()), (200, {"hosts": ["box-a", "box-b", "box-c", "box-d"]}))  # not "Host *"
+
+    def test_add_with_an_alias_gives_an_enabled_console_button(self):
+        r = self.c.post(API + "/machines", json={"machine": "box-n2", "board": "board-x", "access": "ssh",
+                                                 "contact": "on-request", "ssh_alias": "box-b"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.console_of("box-n2"), {"kinds": ["ssh"], "ssh_alias": "box-b"})
+        self.assertEqual(self.entity(r.json()["id"])["buttons"], [{"kind": "ssh", "alias": "box-b", "enabled": True}])
+
+    def test_add_without_an_alias_has_no_console(self):
+        r = self.c.post(API + "/machines", json={"machine": "box-n3", "board": "board-x", "access": "ssh"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(self.console_of("box-n3"))
+        r = self.c.post(API + "/machines", json={"machine": "box-n4", "board": "board-x", "access": "ssh", "ssh_alias": ""})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(self.console_of("box-n4"))
+
+    def test_add_with_an_alias_that_is_not_a_host_is_refused_and_adds_nothing(self):
+        r = self.c.post(API + "/machines", json={"machine": "box-n5", "board": "board-x", "access": "ssh",
+                                                 "ssh_alias": "not-a-host"})
+        self.assertIn("not a Host", self.refused(r))
+        self.assertNotIn("box-n5", [x["machine"] for x in self.inv.list()])
+
+    def test_edit_sets_the_alias_and_keeps_the_url_console(self):
+        r = self.c.patch(API + "/machines/box-u", json={"ssh_alias": "box-c"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.console_of("box-u"), {"kinds": ["ssh", "url"], "ssh_alias": "box-c",
+                                                    "url": "https://u.example.invalid/"})
+        self.assertEqual([b["kind"] for b in self.entity("box-u")["buttons"]], ["ssh", "url"])
+
+    def test_edit_with_an_empty_alias_clears_the_ssh_console_only(self):
+        r = self.c.patch(API + "/machines/box-w", json={"ssh_alias": ""})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.console_of("box-w"), {"kinds": ["url"], "url": "https://console.example.invalid/x"})
+        r = self.c.patch(API + "/machines/box-a", json={"ssh_alias": ""})
+        self.assertEqual(self.console_of("box-a"), {"kinds": []})
+        self.assertEqual(self.entity("box-a")["buttons"], [])
+
+    def test_edit_with_an_alias_that_is_not_a_host_changes_nothing(self):
+        r = self.c.patch(API + "/machines/box-a", json={"ssh_alias": "not-a-host", "notes": "changed"})
+        self.assertIn("not a Host", self.refused(r))
+        self.assertEqual((self.console_of("box-a")["ssh_alias"], self.inv.get("box-a")["notes"]), ("box-a", ""))
+
+    def test_a_frozen_machine_refuses_an_alias_edit(self):
+        self.refused(self.c.patch(API + "/machines/box-f", json={"ssh_alias": "box-a"}))
+        self.assertEqual(self.console_of("box-f")["ssh_alias"], "box-d")
+
+
+class CredAdopt(Base):
+    def test_partial_rotation_edit_preserves_schedule_and_can_clear_expiry(self):
+        base = API + "/machines/box-v/credentials"
+        added = self.c.post(base, json={"kind": "token", "id": "ci", "vault_ref": "deploy-token",
+                                        "interval_days": 90, "warn_days": 10, "expires": "2027-03-01"})
+        self.assertEqual(added.status_code, 200, added.text)
+        edited = self.c.put(base + "/ci", json={"warn_days": 5})
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(self.inv.get("box-v")["credentials"][0]["rotation"], {"interval_days": 90, "warn_days": 5})
+        self.refused(self.c.put(base + "/ci", json={"interval_days": 5}))
+        cleared = self.c.put(base + "/ci", json={"expires": ""})
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        row = self.c.get(base).json()["credentials"][0]
+        self.assertEqual((row["expires"], row["interval_days"], row["warn_days"]), (None, 90, 5))
+
+    def setUp(self):
+        super().setUp()
+        self.inv.add("box-v", "board-x", "ssh", vault=["deploy-token", "login-key"])
+
+    def adopt(self, **body):
+        return self.c.post(API + "/machines/box-v/credentials/adopt", json=body)
+
+    def test_adopt_promotes_a_vault_name_to_a_credential(self):
+        r = self.adopt(name="login-key", kind="ssh-key")
+        self.assertEqual(r.status_code, 200, r.text)
+        cred = r.json()["credential"]
+        self.assertEqual((cred["id"], cred["kind"], cred["vault_ref"], cred["machine"]),
+                         ("login-key", "ssh-key", "login-key", "box-v"))
+        self.assertEqual([c["id"] for c in self.c.get(API + "/machines/box-v/credentials").json()["credentials"]], ["login-key"])
+        self.assertEqual(self.inv.get("box-v")["vault"], ["deploy-token", "login-key"])  # the name stays in the vault list
+
+    def test_adopt_with_an_id(self):
+        r = self.adopt(name="deploy-token", kind="token", id="ci")
+        self.assertEqual((r.status_code, r.json()["credential"]["id"]), (200, "ci"))
+
+    def test_adopt_refusals_are_conflicts(self):
+        self.assertIn("vault refs", self.refused(self.adopt(name="not-a-ref", kind="token")))
+        self.assertEqual(self.adopt(name="login-key", kind="ssh-key").status_code, 200)
+        self.assertIn("already exists", self.refused(self.adopt(name="login-key", kind="ssh-key")))
+        self.refused(self.c.post(API + "/machines/nope/credentials/adopt", json={"name": "x", "kind": "token"}))
+        self.assertEqual(self.c.post(API + "/machines/box-v/credentials/adopt", json={"name": "x"}).status_code, 422)
+
+
+class Bindings(Base):
+    def test_get_lists_every_profile_and_entities_carry_bound_agents(self):
+        r = self.c.get(API + "/bindings")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["bindings"], [
+            {"profile": "default", "backend": "horos", "machine": "box-a", "bound": True},
+            {"profile": "coder", "backend": "local", "machine": None, "bound": False}])
+        self.assertEqual(self.entity("box-a")["bound_agents"], ["default"])
+        self.assertEqual(self.entity("box-w")["bound_agents"], [])
+
+    def test_put_binds_through_hermes_and_audits(self):
+        r = self.c.put(API + "/machines/box-w/bindings/coder")
+        self.assertEqual((r.status_code, r.json()),
+                         (200, {"profile": "coder", "machine": "box-w", "backend": "horos", "bound": True}))
+        self.assertEqual(self.hermes.calls[0], ["hermes", "-p", "coder", "config", "set", "terminal.backend", "horos"])
+        self.assertEqual(self.entity("box-w")["bound_agents"], ["coder"])
+        line = json.loads(self.rt.audit().path.read_text().splitlines()[-1])
+        self.assertEqual((line["event"], line["profile"], line["machine"], line["who"]["user_id"]),
+                         ("agent_bound", "coder", "box-w", "alice"))
+
+    def test_delete_unbinds_and_audits(self):
+        r = self.c.delete(API + "/machines/box-a/bindings/default")
+        self.assertEqual((r.status_code, r.json()["bound"]), (200, False))
+        self.assertEqual(self.hermes.calls[0], ["hermes", "-p", "default", "config", "unset", "terminal.backend"])
+        self.assertEqual(self.entity("box-a")["bound_agents"], [])
+        line = json.loads(self.rt.audit().path.read_text().splitlines()[-1])
+        self.assertEqual((line["event"], line["profile"], line["machine"]), ("agent_unbound", "default", "box-a"))
+
+    def test_unknown_profile_or_machine_and_a_wrong_machine_are_refused_without_running_hermes(self):
+        for method, path in (("PUT", "/machines/box-a/bindings/nope"), ("PUT", "/machines/nope/bindings/coder"),
+                             ("DELETE", "/machines/box-w/bindings/default"), ("DELETE", "/machines/box-a/bindings/coder"),
+                             ("DELETE", "/machines/box-a/bindings/nope")):
+            with self.subTest(method=method, path=path):
+                self.refused(self.c.request(method, API + path))
+        self.assertEqual(self.hermes.calls, [])
+
+    def test_a_hermes_failure_is_a_conflict_with_its_text(self):
+        self.rt.hermes_runner = test_bindings.FakeHermes(self.hroot, fail_on=1)
+        self.assertIn("boom", self.refused(self.c.put(API + "/machines/box-w/bindings/coder")))
+
+
+class AgentCli(unittest.TestCase):
+    """hw agent policy / hw agent log against the same fake daemon the routes use; one inventory, one env."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="horos p1 "))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.inv = Inventory(self.tmp / "inventory.yaml")
+        self.daemons, self.spawned = [], []
+
+        def spawn(argv):  # a fresh fake daemon per bridge: one fake serves one connection
+            self.spawned.append(argv)
+            daemon = FakeDaemon(SHA)
+            daemon.start()
+            self.daemons.append(daemon)
+            r, w, closer = daemon.client_files()
+            return agent.Connection(r, w, closer)
+
+        self.env = lc.LifecycleEnv(str(self.tmp / "ssh_config"), frozenset({"box-a"}), self.tmp / "agentd",
+                                   Audit(self.tmp / "console-audit.jsonl"), {"user_id": "op", "provider": "test"},
+                                   spawn=spawn, heartbeat_s=1)
+        api = gated_app.load_plugin_api()
+        api.has_session_cookie = lambda request: gated_app.COOKIE in request.cookies
+        rt = api.reset_runtime()
+        rt.inventory_path, rt.data_dir = self.inv.path, self.tmp
+        rt.agent_env = lambda who: self.env
+        self.asgi, _app, _t = gated_app.make_app(api)
+        self.web = TestClient(self.asgi, base_url="http://testserver")
+        self.web.cookies.set(gated_app.COOKIE, "tok-alice")
+        self.base = "/api/plugins/horos/machines/box-a/agent"
+        self.inv.add("box-a", "board-x", "ssh", type="staging", console={"kinds": ["ssh"], "ssh_alias": "box-a"})
+        self.inv.set_agent("box-a", {"state": "installed", "version": "0.1.0", "sha256": SHA,
+                                     "target": "x86_64-unknown-linux-musl",
+                                     "bin": f"/home/u/.horos/agentd/0.1.0-{SHA[:8]}/horos-agentd",
+                                     "unit": "user", "run_as": "u", "policy": ap.preset_policy("staging")})
+        self.inv.set_contact("box-a", "connected", operator=True)
+        self.cli = test_bindings.hw_cli(self.inv.path)
+        patcher = mock.patch.object(lc, "make_env", return_value=self.env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def requests(self, method):
+        return [x for d in self.daemons for x in d.requests if x["method"] == method]
+
+    def test_policy_without_a_flag_prints_what_the_get_route_returns(self):
+        rc, out = self.cli("agent", "policy", "box-a")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out), self.web.get(self.base + "/policy").json())
+        self.assertEqual(json.loads(out)["preset"], "operate")
+
+    def test_policy_preset_stores_and_pushes_like_the_put_route(self):
+        rc, out = self.cli("agent", "policy", "box-a", "--preset", "full")
+        self.assertEqual(rc, 0, out)
+        cli_out = json.loads(out)
+        self.assertEqual((cli_out["saved"], cli_out["pushed"], cli_out["preset"]), (True, True, "full"))
+        self.assertEqual(self.inv.get("box-a")["agent"]["policy"], ap.preset_policy("test"))
+        self.assertEqual(self.requests("sys.set_policy")[0]["params"]["policy"], ap.preset_policy("test"))
+        self.assertEqual(self.web.put(self.base + "/policy", json={"preset": "full", "confirm": True}).json(), cli_out)
+
+    def test_policy_file_validates_and_stores(self):
+        edited = {**ap.preset_policy("staging"), "groups": {**ap.preset_policy("staging")["groups"], "pty": True}}
+        good = self.tmp / "my policy.json"  # a space in the path on purpose
+        good.write_text(json.dumps(edited))
+        rc, out = self.cli("agent", "policy", "box-a", "--file", str(good))
+        self.assertEqual((rc, json.loads(out)["policy"]), (0, edited), out)
+        self.assertEqual(self.inv.get("box-a")["agent"]["policy"], edited)
+
+    def test_policy_refusals_exit_1_and_store_nothing(self):
+        before = self.inv.get("box-a")["agent"]["policy"]
+        bad = self.tmp / "bad.json"
+        bad.write_text(json.dumps({"preset": "bogus"}))
+        for argv in (("--file", str(bad)), ("--file", str(self.tmp / "missing.json")),
+                     ("--file", str(bad), "--preset", "full")):
+            with self.subTest(argv=argv):
+                rc, out = self.cli("agent", "policy", "box-a", *argv)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("hw:", out)
+        self.assertEqual(self.inv.get("box-a")["agent"]["policy"], before)
+        self.assertEqual(self.cli("agent", "policy", "nope")[0], 1)
+
+    def test_log_prints_the_daemon_tail_the_get_route_returns(self):
+        rc, out = self.cli("agent", "log", "box-a", "--lines", "7")
+        self.assertEqual(rc, 0, out)
+        routed = self.web.get(self.base + "/log?lines=7").json()["lines"]
+        self.assertEqual(out.splitlines(), [e if isinstance(e, str) else json.dumps(e, sort_keys=True) for e in routed])
+        self.assertEqual(len(routed), 7)
+        tail = self.requests("sys.log_tail")
+        self.assertEqual(tail[0]["params"], {"lines": 7})
+        self.assertEqual(tail[0]["ctx"]["caller"]["kind"], "operator")
+
+    def test_log_lines_out_of_range_and_a_machine_not_connected_exit_1_without_a_daemon_call(self):
+        spawned = len(self.spawned)
+        for n in ("0", "501"):
+            self.assertEqual(self.cli("agent", "log", "box-a", "--lines", n)[0], 1)
+        self.inv.add("box-b", "board-x", "ssh", type="staging", contact="on-request")
+        self.inv.set_agent("box-b", {"state": "installed", "version": "0.1.0", "sha256": SHA})
+        rc, out = self.cli("agent", "log", "box-b")
+        self.assertEqual(rc, 1)
+        self.assertIn("connected", out)
+        self.assertEqual(len(self.spawned), spawned)
+
+
+if __name__ == "__main__":
+    unittest.main()

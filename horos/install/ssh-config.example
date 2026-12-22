@@ -1,0 +1,18 @@
+# Goes in $HOME/.ssh/config of the GATEWAY PROCESS (check: docker exec GW sh -c 'echo $HOME').
+# Fill <...> from the real boxes. Absolute paths only (ssh resolves ~ and relative Includes against the passwd home).
+# BatchMode and ConnectTimeout are added by the runner; the check runs `true` and nothing else.
+Host twin-horos-testbox
+  HostName <testbox address reachable from the gateway container, e.g. its docker-network name>
+  User <testbox user>
+  IdentityFile <absolute path of a key the gateway may read>
+  IdentitiesOnly yes
+  UserKnownHostsFile <absolute path of a known_hosts that pins the testbox host key>
+  StrictHostKeyChecking yes
+
+Host horos-stopped-box
+  HostName <the stopped container's name/address: same network, container stopped>
+  User <user>
+  IdentityFile <absolute key path>
+  IdentitiesOnly yes
+  UserKnownHostsFile <absolute known_hosts path>
+  StrictHostKeyChecking yes

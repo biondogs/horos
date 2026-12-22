@@ -1,0 +1,89 @@
+name: horos
+label: Horos
+version: "2.0.0"
+manifest_version: 2
+tags: [hardware, inventory, ssh, health]
+description: "Hardware inventory. One YAML file of machines (board, access, type, lock, contact, watched, vault refs), hw_* tools and an hw CLI, a report in md/json. Mutations touch the inventory file only; a machine is contacted only as its per-entity contact policy allows (default never)."
+kind: standalone
+requires_hermes: ">=1.0.0"
+provides_tools:
+  - hw_list
+  - hw_add
+  - hw_retire
+  - hw_type
+  - hw_board
+  - hw_lock
+  - hw_watch
+  - hw_contact
+  - hw_report
+  - hw_cred_list
+  - hw_cred_due
+  - hw_cred_plan
+  - hw_stats
+  - hw_exec
+  - hw_script
+  - hw_read
+  - hw_write
+  - hw_patch
+  - hw_ls
+  - hw_search
+  - hw_proc_start
+  - hw_proc_poll
+  - hw_proc_read
+  - hw_proc_kill
+  - hw_pty_open
+  - hw_pty_run
+  - hw_pty_send
+  - hw_pty_screen
+  - hw_pty_close
+provides_hooks:
+  - pre_tool_call
+config_schema:
+  inventory_path:
+    type: str
+    label: Inventory file (empty = <plugin data dir>/inventory.yaml)
+    default: ""
+  discovery:
+    type: bool
+    label: Enable read-only discovery of machines whose contact is watched
+    default: false
+  probe_runner:
+    type: str
+    label: Health-check transport (empty = ssh to the console alias, 5 s connect timeout; none = off, checks report unknown; or module:function)
+    default: ""
+  health_interval_s:
+    type: int
+    label: Seconds between scheduled health checks of watched machines (0 = scheduler off; minimum 30)
+    default: 300
+  ssh_guard:
+    type: bool
+    label: Refuse Hermes terminal/code calls that ssh, scp or rsync to an inventory machine (they are pointed at hw_exec/hw_script)
+    default: true
+  terminal_machine:
+    type: str
+    label: Inventory machine this agent profile's terminal lives on when terminal.backend is horos (empty = none)
+    default: ""
+  bw_session:
+    type: secret
+    env: BW_SESSION
+    label: Bitwarden/Vaultwarden session for the vault backend (only for credential rotation; read through Hermes' secret route)
+  notify_target:
+    type: str
+    label: Notification URL for `hw report --notify` (empty = nothing is ever sent)
+    default: ""
+  console.idle_timeout_s:
+    type: int
+    label: Console idle timeout in seconds (config may only lower the 900 s default)
+    default: 900
+  console.max_session_s:
+    type: int
+    label: Console max session length in seconds (config may only lower the 14400 s default)
+    default: 14400
+  console.max_sessions_per_user:
+    type: int
+    label: Max concurrent console sessions per user (config may only lower the 2 default)
+    default: 2
+  console.max_sessions_global:
+    type: int
+    label: Max concurrent console sessions globally (config may only lower the 4 default)
+    default: 4

@@ -1,0 +1,15 @@
+# Scrape config for the Horos /metrics export (R2 item 5).
+global:
+  scrape_interval: 30s
+scrape_configs:
+  - job_name: horos
+    metrics_path: /api/plugins/horos/metrics
+    # Placeholder gateway host: point this at the Hermes webapp that serves the plugin.
+    # The route is gated like every other dashboard read route: a gated gateway needs the
+    # session cookie (bearer where the gateway allows it), e.g.
+    #   authorization:
+    #     type: Bearer
+    #     credentials: <token>
+    # or a cookie leg via a reverse proxy that injects hermes_session_*.
+    static_configs:
+      - targets: ["hermes-gateway.example.invalid:8080"]

@@ -1,0 +1,20 @@
+# Optional self-hosted monitoring (R2 item 5; operator rule: self-hosted). Loopback-only ports:
+# nothing here is reachable from outside the host unless the operator rebinds it on purpose.
+services:
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+  grafana:
+    image: grafana/grafana:11.3.1
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: changeme
+volumes:
+  prometheus-data:

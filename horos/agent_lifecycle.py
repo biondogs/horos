@@ -1,0 +1,260 @@
+"""Horos agent lifecycle (R2-01 M3): install 7.1, upgrade 7.2, uninstall / decommission 7.3.
+
+Operator path only (CLI, dashboard click). Every remote step is a fixed ssh argv: the only variable tokens are
+Horos-built paths matching TOKEN_RE, the daemon does the rest, and file bytes travel over stdin.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from . import agent_pins
+from .agent import GATEWAY, AgentError, RpcFailure, access_refusal, bridge_argv, handshake, spawn_bridge, ssh_argv
+from .agent_policy import preset_for
+from .console import Audit, AuditError, spawn_env, ssh_config_aliases
+from .health import SshRunner
+from .store import AGENT_LIVE, BIN_RE, CONNECTED, HorosError, Inventory, data_dir
+
+log = logging.getLogger("horos.agent")
+TOKEN_RE = re.compile(r"^[A-Za-z0-9._/~-]+$")
+AGENTD_REL = ".horos/agentd"  # relative to the home dir, where every ssh command starts
+HOME_AGENTD = "~/" + AGENTD_REL
+UPLOAD_S, STEP_S = 300, 60
+LEFT_CONNECTED = "on-request"  # 7.3: the record leaves connected; the least contact that keeps Check now working
+
+
+class LifecycleError(AgentError):
+    """An install / upgrade / uninstall step failed or was refused; the message is what the operator sees."""
+
+
+def run_ssh(argv, data=None, timeout=STEP_S):
+    return subprocess.run(argv, input=data, capture_output=True, env=spawn_env(), timeout=timeout)
+
+
+@dataclass(frozen=True)
+class LifecycleEnv:
+    cfg: str
+    aliases: frozenset
+    pins_dir: Path
+    audit: Audit
+    who: dict
+    ssh: Callable = run_ssh
+    spawn: Callable = spawn_bridge
+    heartbeat_s: float = 30.0
+
+
+def make_env(who: dict, data=None, home=None, **over) -> LifecycleEnv:
+    """The operator's ssh config (the one the health runner checks), the plugin data dir, the console audit."""
+    data = Path(data) if data else data_dir()
+    cfg = SshRunner(home).config_file()
+    aliases = frozenset(ssh_config_aliases(cfg.parent.parent))
+    return LifecycleEnv(str(cfg), aliases, data / "agentd", Audit(data / "console-audit.jsonl"), who, **over)
+
+
+def _tok(value: str) -> str:
+    if not TOKEN_RE.fullmatch(value):
+        raise LifecycleError(f"refusing remote token {value!r}")
+    return value
+
+
+def _tail(raw: bytes) -> str:
+    return raw.decode(errors="replace").strip()[-300:]
+
+
+class Lifecycle:
+    def __init__(self, inv: Inventory, env: LifecycleEnv):
+        self.inv, self.env = inv, env
+
+    # -- audit and gating -------------------------------------------------------
+    def _audit(self, event, rec, **fields):
+        base = {"entity_id": rec.get("id"), "machine": rec.get("machine"), "who": self.env.who,
+                "alias": (rec.get("console") or {}).get("ssh_alias")}
+        try:
+            self.env.audit.write(event, durable=event != "refused", **base, **fields)
+        except AuditError:
+            log.error("horos agent: %s audit write failed", event)
+
+    def _refuse(self, rec, op, reason):
+        self._audit("refused", rec, operation=op, refusal_reason=reason)
+        raise LifecycleError(reason)
+
+    def _checked(self, machine, op, states=None):
+        """7.1 step 1: valid record, access ssh, a literal alias, not frozen; plus the states this operation needs."""
+        rec = self.inv.get(machine)
+        why = access_refusal(rec, self.env.aliases, op)
+        state = (rec.get("agent") or {}).get("state", "none")
+        if not why and states is not None and state not in states:
+            why = f"agent state is {state}; {op} needs {' or '.join(states)}"
+        if why:
+            self._refuse(rec, op, why)
+        return rec
+
+    # -- remote steps -------------------------------------------------------------
+    def _remote(self, alias, argv, data=None, timeout=STEP_S):
+        try:
+            return self.env.ssh(ssh_argv(self.env.cfg, alias, *argv), data, timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise LifecycleError(f"ssh {argv[0]}: {exc}") from exc
+
+    def _json_step(self, alias, tokens, timeout=STEP_S) -> dict:
+        proc = self._remote(alias, [_tok(t) for t in tokens], timeout=timeout)
+        try:
+            out = json.loads(proc.stdout)
+        except ValueError:
+            raise LifecycleError(f"{tokens[1]} printed no JSON (exit {proc.returncode}): {_tail(proc.stderr)}") from None
+        if proc.returncode != 0 or not out.get("ok"):
+            reasons = out.get("failures") or [out.get("error") or f"exit {proc.returncode}"]
+            raise LifecycleError(f"{tokens[1]} failed: {'; '.join(map(str, reasons))}")
+        return out
+
+    def _quiet(self, alias, script):
+        """Best-effort cleanup: failures are logged, never raised over the original error."""
+        try:
+            self._remote(alias, ["sh", "-c", f"'{script}'"])
+        except LifecycleError as exc:
+            log.warning("horos agent: cleanup on %s failed: %s", alias, exc)
+
+    def _heartbeat(self, bin_path, alias, sha, policy):
+        """7.1 step 6: policy push (the handshake does it), then stats.current until a sample or the deadline."""
+        conn = self.env.spawn(bridge_argv(self.env.cfg, alias, bin_path))
+        box: dict = {}
+        stop = threading.Event()
+
+        def go():
+            try:
+                handshake(conn, sha, policy)
+                while not stop.is_set():
+                    try:
+                        conn.call("stats.current", caller=GATEWAY)
+                        box["ok"] = True
+                        return
+                    except RpcFailure as exc:
+                        box["err"] = exc
+                        stop.wait(0.25)
+            except Exception as exc:  # noqa: BLE001 - reported to the operator below
+                box["err"] = exc
+
+        worker = threading.Thread(target=go, daemon=True)
+        worker.start()
+        worker.join(self.env.heartbeat_s)
+        stop.set()
+        conn.close()
+        worker.join(5)
+        if not box.get("ok"):
+            raise LifecycleError(f"no heartbeat within {self.env.heartbeat_s:g} s: {box.get('err') or 'no reply'}")
+
+    # -- install / upgrade ------------------------------------------------------
+    def install(self, machine, unit="auto"):
+        rec = self._checked(machine, "install", ("none", "failed", "installing"))
+        return self._deploy("agent_install", rec, unit)
+
+    def upgrade(self, machine, unit="auto"):
+        rec = self._checked(machine, "upgrade", AGENT_LIVE)
+        return self._deploy("agent_upgrade", rec, unit)
+
+    def _deploy(self, event, rec, unit):
+        machine, alias = rec["machine"], rec["console"]["ssh_alias"]
+        prior = rec.get("agent") or {}
+        self.inv.set_agent(machine, {"state": "installing", "last_error": ""})
+        stage = {"dir": None, "installed": None}
+        try:
+            fields = self._steps(rec, alias, unit, stage)
+        except (AgentError, HorosError, OSError, KeyError) as exc:
+            reason = f"daemon report lacks field {exc}" if isinstance(exc, KeyError) else str(exc)
+            self._failed(event, rec, prior, stage, reason)
+            raise LifecycleError(reason) from exc
+        self.inv.set_agent(machine, fields)
+        if rec["contact"] != CONNECTED:
+            self.inv.set_contact(machine, CONNECTED, operator=True)
+        self._audit(event, rec, ok=True, version=fields["version"], unit=fields["unit"], run_as=fields["run_as"])
+        return self.inv.get(machine)["agent"]
+
+    def _steps(self, rec, alias, unit, stage) -> dict:
+        uname = self._remote(alias, ["uname", "-sm"])  # 7.1 step 2
+        if uname.returncode != 0:
+            raise LifecycleError(f"uname -sm failed: {_tail(uname.stderr)}")
+        art = agent_pins.load_artifact(self.env.pins_dir, agent_pins.target_for(uname.stdout.decode(errors="replace")))
+        place = f"{HOME_AGENTD}/{_tok(art.dirname)}"
+        stage["dir"] = f"{AGENTD_REL}/{art.dirname}"
+        script = f"umask 077; mkdir -p {place} && cat > {place}/horos-agentd.part && chmod 700 {place}/horos-agentd.part"
+        up = self._remote(alias, ["sh", "-c", f"'{script}'"], art.data, UPLOAD_S)  # step 3: bytes on stdin only
+        if up.returncode != 0:
+            raise LifecycleError(f"upload failed: {_tail(up.stderr)}")
+        part = f"{place}/horos-agentd.part"
+        report = self._json_step(alias, [part, "self-test", "--expect-sha256", art.sha256])  # step 4
+        done = self._json_step(alias, [part, "install", "--json", "--unit", unit])  # step 5
+        if not BIN_RE.fullmatch(done["bin"]):
+            raise LifecycleError(f"install reported a bin outside {BIN_RE.pattern}")
+        stage["installed"] = done["bin"]
+        if done.get("sha256") != art.sha256:
+            raise LifecycleError("install reported a different binary than the pinned one")
+        policy = (rec.get("agent") or {}).get("policy") or preset_for(rec)  # upgrades keep the operator's edits
+        self._heartbeat(done["bin"], alias, art.sha256, policy)
+        return {"state": "installed", "version": done["version"], "sha256": art.sha256, "target": art.target,
+                "bin": done["bin"], "unit": done["unit_kind"], "run_as": report["user"], "last_error": "",
+                "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "policy": policy}
+
+    def _failed(self, event, rec, prior, stage, error):
+        """7.1 step 7: the previous contact stays; the record says why. An upgrade that never reached the unit
+        swap keeps its old daemon (and state); anything later is uninstalled best-effort."""
+        alias = rec["console"]["ssh_alias"]
+        if stage["installed"]:
+            self._quiet(alias, f"{stage['installed']} uninstall --json")
+        elif stage["dir"]:
+            self._quiet(alias, f"rm -f {stage['dir']}/horos-agentd.part; rmdir {stage['dir']} {AGENTD_REL} .horos 2>/dev/null; true")
+        kept = stage["installed"] is None and prior.get("state") in AGENT_LIVE
+        self.inv.set_agent(rec["machine"], {"state": prior["state"] if kept else "failed", "last_error": error})
+        self._audit(event, rec, ok=False, error=error)
+
+    # -- uninstall / retire -----------------------------------------------------
+    def uninstall(self, machine, force_forget=False):
+        rec = self._checked(machine, "uninstall", ("installed", "update-available", "failed", "removing", "installing"))
+        alias, agent = rec["console"]["ssh_alias"], rec["agent"]
+        result = {"removed": [], "binary_removed": False, "refs_left": 0, "forgotten": False}
+        if agent.get("bin"):
+            self.inv.set_agent(machine, {"state": "removing"})
+            try:
+                out = self._json_step(alias, [agent["bin"], "uninstall", "--json"])
+                result.update({k: out[k] for k in ("removed", "binary_removed", "refs_left") if k in out})
+            except AgentError as exc:
+                if not force_forget:
+                    self.inv.set_agent(machine, {"state": "failed", "last_error": f"uninstall failed: {exc}"})
+                    self._audit("agent_uninstall", rec, ok=False, error=str(exc))
+                    raise LifecycleError(f"uninstall failed, the record stays connected: {exc}") from exc
+                result.update(forgotten=True, warning=f"agent block dropped; the daemon may still run on the box ({exc})")
+        if rec["contact"] == CONNECTED:
+            self.inv.set_contact(machine, LEFT_CONNECTED, operator=True, force_forget=True)
+        else:
+            self.inv.set_agent(machine, None)
+        self._audit("agent_uninstall", rec, ok=True, **result)
+        return result
+
+    def retire(self, machine, force_forget=False):
+        """7.3: retire = uninstall (when there is an agent) + retire."""
+        removed = None
+        if (self.inv.get(machine).get("agent") or {}).get("state", "none") != "none":
+            removed = self.uninstall(machine, force_forget)
+        out = self.inv.retire(machine)
+        return out if removed is None else {**out, "uninstall": removed}
+
+    # -- status -----------------------------------------------------------------
+    def status(self, machine):
+        rec = self.inv.get(machine)
+        agent = rec.get("agent") or {"state": "none"}
+        pinned = None
+        if agent.get("target"):
+            try:
+                pinned = agent_pins.pinned_sha256(self.env.pins_dir, agent["target"])
+            except agent_pins.PinError:
+                pass
+        if agent["state"] == "installed" and pinned and pinned != agent.get("sha256"):
+            agent = self.inv.set_agent(machine, {"state": "update-available"})["agent"]
+        return {"machine": machine, "contact": rec["contact"], "agent": agent, "pinned_sha256": pinned}

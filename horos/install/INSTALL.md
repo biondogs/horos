@@ -1,0 +1,256 @@
+# Horos: install, upgrade, rollback
+
+Plugin id `horos`, version from `plugin.yaml`. Placeholders: `GW` = the gateway host or container, `HH` = its
+`HERMES_HOME`, `<src>` = the Git checkout root, `<tag>` = a label of your choice for the backup.
+Plugin paths are relative to `horos/` in the checkout or `HH/plugins/horos/` after installation.
+Nothing here is required beyond step 1-3; steps 4-6 are optional.
+
+## 0. Before you start
+Record the gateway's home split (the health check reads `$HOME/.ssh/config` of the gateway process, not the passwd home):
+```
+docker exec GW sh -c 'echo HOME=$HOME; echo HERMES_HOME=$HERMES_HOME; id -u; getent passwd $(id -u)'
+```
+(Without a container, run the same commands as the gateway user.)
+
+## 1. Install the plugin files (staged, byte-identical)
+Export only the catalog subdirectory (`subdir: horos`) from git into a fresh staging directory:
+```
+stage=$(mktemp -d /tmp/horos-install.XXXXXX) &&
+git -C "<src>" archive "<ref>" horos/ | tar -x -C "$stage"
+```
+Check that `"$stage/horos/plugin.yaml"` exists before continuing.
+
+Install it STAGED. A plain `docker cp` onto an existing `HH/plugins/horos` nests the new copy
+(`plugins/horos/horos`) and the old code keeps loading. A backup left under `plugins/` is also discovered as a
+plugin named `horos`, so the backup goes OUTSIDE `plugins/`:
+```
+# 1a. move any installed copy out of plugins/ (kept for rollback)
+docker exec GW sh -c "mkdir -p HH/plugin-backups && if test -e HH/plugins/horos; then mv HH/plugins/horos HH/plugin-backups/horos.bak-<tag> && echo BACKED-UP; else echo NOTHING-TO-BACK; fi"
+# 1b. copy the new plugin (the target no longer exists, so it cannot nest)
+docker cp "$stage/horos" GW:HH/plugins/horos
+# 1c. byte-identical readback into a new directory
+docker cp GW:HH/plugins/horos "$stage/check" && diff -r "$stage/horos" "$stage/check" && echo IDENTICAL
+```
+Proceed only if `IDENTICAL` printed. Without a container, the same flow is `mv` + `cp -R` + `diff -r` on `HH/plugins/`.
+
+Dependencies come from `pyproject.toml` (`pyyaml, ptyprocess, fastapi, pydantic`, all bounded and compatible with Hermes's own pins). Check them once:
+```
+hermes plugins validate HH/plugins/horos --install-deps
+hermes plugins doctor HH/plugins/horos
+```
+
+## 2. Enable
+`hermes plugins enable horos`, then one gateway restart. The dashboard half (inventory page, Console, `/metrics`)
+and the `hw_*` tools, `hw` CLI and bundled skill load from this.
+
+**Desktop half (opt-in).** On the stock webapp the plugin's `desktop/` half is copied to
+`HH/desktop-plugins/horos/` and loads disabled (stock default). Enable it with ONE deliberate switch in
+Capabilities -> Plugins (the Horos row), then reload desktop plugins. Until then the sidebar entry and
+`/horos` route do not appear. The decision is stored per browser origin (localStorage), by Hermes design. No
+standalone copy of `desktop/plugin.js` is needed or supported.
+
+## 3. Config (optional)
+Nothing is required. Defaults: `probe_runner` empty (the shipped ssh runner), `health_interval_s` 300, discovery
+off, nothing notified, inventory at `HH/plugin-data/horos/inventory.yaml`. Anything you set goes only under
+`plugins.entries.horos.settings` in `HH/config.yaml`; keys are listed in `README.md`.
+
+Seed records (optional): fill in `seed-real-targets.yaml`, then `hermes hw import <file>`. It validates the whole
+file first and is idempotent by machine. Contact is `never` unless a record says otherwise; set it with
+`hermes hw contact <machine> on-request|watched`.
+
+ssh config the health check and the Console read: `$HOME/.ssh/config` of the gateway process. Take the aliases from
+`ssh-config.example` here, with absolute paths for `IdentityFile`, `UserKnownHostsFile` and `Include` (ssh resolves
+`~` and relative Includes against the passwd home). Each record needs `console.ssh_alias` equal to a literal `Host`
+there: `hermes hw console <machine> --kind ssh --ssh-alias <alias>`.
+
+Existing files from before the `contact` field: `hermes hw migrate-contact` (dry run), then `--write`.
+
+## 4. Monitoring (optional)
+Self-hosted Prometheus + Grafana, loopback-only:
+1. Edit `deploy/monitoring/prometheus.yml`: set the target to your gateway host and give it a credential the gated
+   `/api/plugins/horos/metrics` route accepts (session cookie, or a bearer where the gateway allows it).
+2. Change `GF_SECURITY_ADMIN_PASSWORD` in `deploy/monitoring/docker-compose.yml`.
+3. `docker compose -f deploy/monitoring/docker-compose.yml up -d` (Prometheus `127.0.0.1:9090`, Grafana `127.0.0.1:3000`).
+Alert on an absent `horos_machine_up` series (unknown / not monitored) as well as on `0`.
+
+## 5. MCP server for agents (optional)
+The bundled skill is already available as `skill_view("horos:horos")` once the plugin is enabled. To give an
+MCP client the same `hw_*` tools, add to `HH/config.yaml`:
+```yaml
+mcp_servers:
+  horos:
+    command: python3
+    args: ["-m", "horos.mcp_server", "--inventory", "HH/plugin-data/horos/inventory.yaml"]
+    cwd: HH/plugins   # the directory that contains the `horos` package
+```
+Writes are refused unless the machine's level has `agent_actions: propose` (test, dev, prototype).
+
+## 6. Remote agent (R2-01)
+Opt-in: a machine runs `horos-agentd` only when its contact is `connected`, which only the operator sets (the
+page's contact drop-down with its install confirm, or the CLI below). The daemon runs as the ssh login user, opens
+no TCP port, and agent tool calls reach it as argv arrays and raw bytes, never a shell string.
+
+**Prerequisites, per machine.**
+- Linux: v1 supports `x86_64` and `aarch64` (static musl builds); any other `uname -sm` fails before upload.
+- ssh from the gateway as the login user, with the record's `console.ssh_alias` a literal `Host` in the ssh config
+  the gateway reads (step 3).
+- A unit to run under: a systemd **user** unit needs linger for the ssh user (`sudo loginctl enable-linger <user>`);
+  otherwise a **system** unit `horos-agentd-<user>.service` with `User=<user>`, installed via passwordless sudo.
+  Neither works and the install fails with `needs linger or passwordless sudo`.
+
+**Pinned artifacts.** Run `cargo build --release` in the repository's `agentd/` (not shipped with the plugin).
+Linux boxes want the `x86_64-unknown-linux-musl`
+or `aarch64-unknown-linux-musl` target; setting `HOROS_AGENTD_BUILD_TAG=<tag>` at compile time appends `+<tag>` to
+the version. To make installs possible, place the pinned builds in the gateway's plugin data dir:
+- `<HH>/plugin-data/horos/agentd/PINNED.json`:
+  `{"version": "<version>", "targets": {"x86_64-unknown-linux-musl": {"sha256": "<sha256>", "file": "<binary name>"}}}`
+- the binaries beside it, named exactly as in `file`. A file whose bytes do not hash to its pin is refused before
+  anything is uploaded; the pin is re-checked in every handshake.
+
+**Install, upgrade, uninstall and status**, per machine, from the gateway host:
+```
+hermes hw agent install <machine> [--unit auto|user|system] [--yes]
+hermes hw agent upgrade <machine> [--unit auto|user|system] [--yes]
+hermes hw agent uninstall <machine> [--force-forget] [--yes]
+hermes hw agent status <machine>
+```
+The same three actions are dashboard routes (`POST /api/plugins/horos/machines/<id>/agent/install|upgrade|
+uninstall` with `{"confirm": true}`, optional `unit` and `force_forget`, plus `GET .../agent/status`), and the
+Horos page installs the agent when you set a machine's contact to `connected` and uninstalls it when you
+leave `connected` or retire the machine (each behind a confirm). A frozen machine refuses the install.
+
+**Agent policy.** Each level installs with a preset: `observe` (restricted, production, untagged), `operate`
+(staging) or `full` (test, dev, prototype — `operate` plus `pty` and `sudo`). On a connected machine the Horos
+page's details row has an **Agent policy** section: the preset select, one toggle per group, read/write/deny path
+lists and the limits, plus **Reset to preset** and **Save** (each behind a confirm). Saving stores the policy on
+the record and pushes it to the running daemon; a frozen or no-access machine stores without pushing. The same
+actions are routes: `GET /api/plugins/horos/machines/<id>/agent/policy` (current policy, the level's default and
+whether they differ) and `PUT .../agent/policy` with `{policy | preset, confirm: true}`, signed-in session only.
+
+Unit choice: `auto` picks a per-user unit when linger is on for the ssh user (`loginctl show-user <user> -p
+Linger` reads `Linger=yes`), else a system unit when that user has passwordless sudo, else the install fails
+with `needs linger or passwordless sudo`. `--unit user|system` forces one. After an uninstall the record's contact
+drops to `on-request`; `--force-forget` drops the agent block even when the box cannot be reached.
+
+**What the operator sees on a connected machine.** The page's health column reads `up` while the daemon's
+heartbeat arrives (within 3 x the health interval), `degraded` when heartbeats go stale or the daemon is not
+running (handshake fails, bridge cannot reach the socket), and `down` with ssh's last error when ssh itself
+fails; recovery follows a reconnect backoff (5 s doubling to 5 min). The details row
+carries an **Agent panel**: state, version, run-as, unit, last heartbeat and live stats (disks sorted % full
+first, CPU, memory, GPUs when present), a **Log tail** button (50 lines of the daemon log; operator-only — the
+route `GET .../agent/log` opens a bridge as the operator caller, and a machine that is not connected answers
+409), and the Upgrade / Uninstall confirms. The same stats appear in `hw report` and in `/metrics` (a
+degraded machine exports `horos_machine_up 0`).
+
+**Production guidance.**
+- The agent is opt-in and never default. On production and restricted machines keep the `observe` preset
+  (stats + reads) and `sudo: false`: policy is a guardrail for well-behaved agents, the boundary is the Unix
+  login user and its sudoers.
+- Give each box a dedicated login user with scoped sudoers. The daemon is persistent remote execution as that
+  user for anything holding the gateway's ssh key for the alias.
+- `lock: frozen` refuses install, upgrade, uninstall and every agent tool (stats and heartbeat continue).
+- The binary is pinned by sha256 in `PINNED.json` and checked in every handshake; a replaced binary disables
+  agent tools and the page shows the mismatch.
+- Shared homes (HPC): the binary directory is refcounted by per-host state dirs, so uninstalling one node keeps
+  the binary while another host still references it; each node keeps its own state under
+  `~/.horos/agentd/hosts/<hostname>/` and a node-local socket.
+- A hung network mount shows as a `stale` disk; the stats sampler keeps its interval.
+- Logs: the daemon writes `~/.horos/agentd/hosts/<hostname>/log/agentd.jsonl` on the node (0600, rotated
+  10 MiB x 5; no command bodies, file contents or env values); operator lifecycle clicks and refusals land in
+  `<HH>/plugin-data/horos/console-audit.jsonl` on the gateway.
+- Decommission: leave `connected` on the page, retire the machine, or `hermes hw agent uninstall <machine> --yes`.
+  Then verify nothing is left on the node: the unit file is gone (`~/.config/systemd/user/horos-agentd.service`
+  for a user unit, `/etc/systemd/system/horos-agentd-<user>.service` for a system unit), `~/.horos` is gone,
+  the socket is gone (`$XDG_RUNTIME_DIR/horos-agentd.sock`, else `/tmp/horos-agentd-<uid>/agentd.sock`) and
+  no `horos-agentd` process runs. On a shared home the binary version dir stays while another host refs it.
+
+## Credentials (R2-03)
+Opt-in per machine: Horos tracks the credentials that open it (ssh keys, ssh certificates, passwords, API tokens) as
+metadata plus a Vaultwarden reference. **Horos stores references, never values**: a credential record holds an id,
+kind (`ssh-key` | `ssh-cert` | `password` | `token`), purpose, the vault reference **name** (`horos/login-key`,
+optionally `#field`), login user, `also_on` machines, a public fingerprint, dates, state and a rotation policy. No
+reveal path exists: no route, tool or flag prints, accepts or logs a secret value.
+
+**Vault backend.** The gateway needs the Bitwarden CLI `bw` and an unlocked session: `BW_SESSION`, declared as the
+plugin's `bw_session` secret setting (Hermes Desktop Settings -> Plugins -> Horos, or the profile's `.env`) and read
+through Hermes' secret route, so each profile gets its own (passed to the `bw` child as an env var, never argv). Settings under `plugins.entries.horos.settings`
+(flat `vault.<key>` also read):
+```yaml
+vault:
+  backend: vaultwarden      # or bitwarden
+  server: https://vault.example    # required for vaultwarden (your self-hosted URL)
+  region: com                # bitwarden only: com (bitwarden.com) or eu (bitwarden.eu); default com
+```
+Absent or malformed config fails closed: every operation refuses with `vault_not_configured` until a backend is set.
+A locked vault is `vault_locked`, an unreachable one (or a missing `bw`) `vault_unreachable`, a server that does not
+match the profile `vault_server_mismatch`; each stops before any remote change. The page banner and
+`GET /api/plugins/horos/vault/status` show `ready` / `locked` / `unreachable` / `not_configured` / `server_mismatch`.
+
+**Commands** (`hermes hw cred ...`; exit codes 0 ok, 2 usage, 3 refused by a gate, 4 failed and rolled back,
+5 failed and not rolled back):
+```
+hw cred list [machine] [--status S] [--kind K]      due/overdue view: names, dates, status, ref name
+hw cred due [--within DAYS]                        only due/overdue/expiring/expired rows
+hw cred add <machine> <id> --kind K --ref NAME [--purpose T] [--interval-days N] [--expires D]
+        [--login-user U] [--also-on M ...]         register a credential (ref is a name, never a value)
+hw cred adopt <machine> <vault-name> --kind K [--id ID]   promote an R1 vault name to a credential
+hw cred edit <machine> <id> [--purpose T] [--ref NAME] [--expires D] [--interval-days N] [--warn-days N]
+hw cred retire <machine> <id>
+hw cred mark-rotated <machine> <id> [--date D]     password/token: record that you rotated it elsewhere
+hw cred plan <machine> <id> [--offline]            print the rotation plan
+hw cred rotate <machine> <id> [--yes] [--confirm-id MACHINE] [--dry-run]
+hw cred resume|rollback <machine> <id> [--yes] [--confirm-id MACHINE]
+hw cred issue <machine> <id> [--yes] [--host]      issue a short-lived ssh certificate (ssh-cert)
+hw cred ca-check <machine> [--id ID]               print the operator CA checklist (read-only)
+```
+
+**Rotation** is two-phase: plan, then the operator's explicit yes, then apply. A plan is offline by default (a pure
+function of the inventory, always allowed); when the machine has a connected agent the online form adds a read-only
+preflight through the agent's key-list read. Apply needs the machine's **agent** (contact `connected`): a machine
+without one refuses with `needs_agent` (there is no ssh fallback). Gates, refused with their token: `frozen` on any
+touched machine; `contact_never`; `restricted` unless the credential carries `rotation.allow_restricted: true`;
+production (and untagged) needs `--yes --confirm-id <machine>` (page: the typed machine id); a stale plan, a bad nonce,
+a locked vault or a concurrent apply refuse too. Apply adds the new key, proves it logs in on a fresh connection, then
+revokes the old one, and rolls back on any failure (the old key keeps working until the revoke is proven). An
+interrupted rotation leaves state `rotating`; `resume` continues it and `rollback` restores the snapshot, both
+confirm-gated. The new private key **replaces the file at `delivery.path` in place** (atomic, 0600); the previous file
+is kept beside it as `<path>.horos-prev` and removed only after the old key's revoke is verified.
+
+**SSH CA** (short-lived certificates instead of long-lived keys): the CA key lives in the vault (a secure note named
+by the credential's ref) or behind an operator signer command; Horos never writes it to disk and never creates it.
+`hw cred issue` is additive (nothing is revoked; production's extra gates do not apply). The machine-side trust is the
+operator's: `hw cred ca-check <machine>` prints the checklist — the CA public key line for the sshd `TrustedUserCAKeys`
+file, an `AuthorizedPrincipalsFile` example, the ssh-config `CertificateFile` line for the gateway identity, and a
+read-only probe of whether the remote sshd already trusts the CA. Horos changes nothing on the machine.
+
+**Due and overdue** are computed on read: `expired`, `expiring`, `overdue`, `due`, `ok`, `unscheduled` (retired hidden).
+`/metrics` exports `horos_credential_days_remaining{machine,credential,kind}` (names only, negative when past);
+`hw report` gains a Credentials section. Every plan, refusal, step, verify, rollback and issue appends an audit line
+(`cred_plan`, `cred_denied`, `cred_apply_start`, `cred_step`, `cred_verify`, `cred_rollback`, `cred_end`, `cred_issue`,
+`cred_mark`) to `console-audit.jsonl`; lines carry names, dates and public fingerprints, never values.
+
+**What agents can and cannot do.** Agents get three read-only tools: `hw_cred_list`, `hw_cred_due` and `hw_cred_plan`
+(offline, `bindable: false` — an agent plan can never be applied); the MCP server exposes the same three and refuses
+every other `hw_cred_*` name. There is no apply, issue, mark or reveal tool, and the agent daemon refuses `cred.*`
+methods for agent callers. Rotation, issue and mark-rotated exist only on the dashboard routes (signed-in session plus
+single-use nonce) and the CLI above.
+
+## 7. Check it worked
+- `hermes hw list` prints your machines with `console=` and `agent=` columns.
+- The Horos page loads; a `never` machine reads *not monitored* and its Check now answers 403.
+- A `watched` or `on-request` machine reads up/down after a check (`HH/plugin-data/horos/health.json` holds the result).
+- Process evidence the shipped runner was used: `ps -eo args | grep "[s]sh -F"` while a check runs.
+
+## Upgrade
+Repeat steps 1-2 with the new ref: 1a moves the running copy to `HH/plugin-backups/`, 1b-1c install and verify the
+new one, then restart the gateway. Inventory, `health.json` and `console-audit.jsonl` live in the plugin data dir
+and are untouched. The desktop-half switch persists in the browser; reload desktop plugins after the restart.
+
+## Rollback
+```
+hermes plugins disable horos
+docker exec GW sh -c "rm -rf HH/plugins/horos && mv HH/plugin-backups/horos.bak-<tag> HH/plugins/horos"
+```
+then restart the gateway. If 1a printed `NOTHING-TO-BACK` there is no backup: just remove `HH/plugins/horos`.
+To drop only the desktop half, disable it in Capabilities -> Plugins; the dashboard page and inventory are untouched.
+If you ran step 4, `docker compose -f deploy/monitoring/docker-compose.yml down` removes it (add `-v` to drop the data volumes).

@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Stand-in horos-agentd for the sshd fixture: the M3 interface contract (self-test, install, uninstall, run,
+bridge) over a stub service manager, because a container has no systemd. Test double only; never shipped."""
+
+import glob
+import hashlib
+import json
+import os
+import pwd
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+SELF = os.path.realpath(sys.argv[0])
+VERSION = "0.0.0-fake"
+USER = pwd.getpwuid(os.getuid()).pw_name
+HOME = pwd.getpwuid(os.getuid()).pw_dir
+HOST = os.environ.get("HOROS_FAKE_HOSTNAME") or socket.gethostname()
+AGENTD = os.path.join(HOME, ".horos", "agentd")
+STATE = os.path.join(AGENTD, "hosts", HOST)
+VERDIR = os.path.dirname(SELF)
+SOCKDIR = f"/tmp/horos-agentd-{os.getuid()}"
+SOCK = os.path.join(SOCKDIR, f"agentd-{HOST}.sock")
+STUB = (os.environ.get("HOROS_AGENTD_SERVICE_MANAGER") or "").removeprefix("stub:")
+PIDFILE = os.path.join(STUB, f"pid-{HOST}")
+
+
+def sha256():
+    if os.path.exists(os.path.join(HOME, ".horos-fake-lie")):
+        return "0" * 64
+    with open(SELF, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def sudo_n():
+    return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+
+
+def linger():
+    return os.path.exists(os.path.join(STUB, "linger"))
+
+
+def self_test(args):
+    expect = args[1] if args[:1] == ["--expect-sha256"] else None
+    sha = sha256()
+    failures = [f"sha256 {sha} is not the expected {expect}"] if expect and sha != expect else []
+    hosts = os.path.join(AGENTD, "hosts")
+    print(json.dumps({"ok": not failures, "sha256": sha, "version": VERSION, "user": USER, "uid": os.getuid(),
+                      "home": HOME, "hostname": HOST, "xdg_runtime_dir": os.environ.get("XDG_RUNTIME_DIR"),
+                      "systemd": {"user_manager": False, "linger": linger()}, "sudo_n": sudo_n(),
+                      "shared_home_hint": os.path.isdir(hosts) and bool(os.listdir(hosts)), "socket": SOCK,
+                      "state_dir": STATE, "warnings": [], "failures": failures}))
+    return 1 if failures else 0
+
+
+def alive(pid):
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+    except OSError:
+        return False
+
+
+def stop_daemon():
+    try:
+        pid = int(open(PIDFILE).read())
+    except (OSError, ValueError):
+        return False
+    if alive(pid):
+        os.kill(pid, signal.SIGTERM)
+    for _ in range(100):
+        if not alive(pid):
+            break
+        time.sleep(0.05)
+    for path in (PIDFILE, SOCK):
+        if os.path.exists(path):
+            os.unlink(path)
+    return True
+
+
+def pick_unit(want):
+    if want == "user" or (want == "auto" and linger()):
+        return ("user", None) if linger() else (None, "user unit needs linger")
+    if want in ("auto", "system"):
+        return ("system", None) if sudo_n() else (None, "needs linger or passwordless sudo")
+    return None, f"unknown unit {want!r}"
+
+
+def read_ref(state_dir):
+    try:
+        with open(os.path.join(state_dir, "version")) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def other_refs():
+    return [read_ref(d) for d in glob.glob(os.path.join(AGENTD, "hosts", "*")) if d != STATE]
+
+
+def install(args):
+    global SELF
+    kind, why = pick_unit(args[args.index("--unit") + 1] if "--unit" in args else "auto")
+    if why:
+        print(json.dumps({"ok": False, "error": why}))
+        return 1
+    bin_path = os.path.join(VERDIR, "horos-agentd")
+    if SELF.endswith(".part"):
+        os.replace(SELF, bin_path)
+        SELF = bin_path
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    previous = read_ref(STATE)
+    with open(os.path.join(STATE, "version"), "w") as f:
+        f.write(os.path.basename(VERDIR) + "\n")
+    name = "horos-agentd.service" if kind == "user" else f"horos-agentd-{USER}.service"
+    unit_dir = os.path.join(STUB, kind)
+    os.makedirs(unit_dir, exist_ok=True)
+    unit_path = os.path.join(unit_dir, f"{HOST}.{name}")
+    with open(unit_path, "w") as f:
+        f.write(f"[Service]\nExecStart={bin_path} run\n")
+    stop_daemon()
+    proc = subprocess.Popen([bin_path, "run"], start_new_session=True, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(PIDFILE, "w") as f:
+        f.write(str(proc.pid))
+    for _ in range(200):
+        if os.path.exists(SOCK):
+            break
+        time.sleep(0.05)
+    else:
+        print(json.dumps({"ok": False, "error": "socket never appeared"}))
+        return 1
+    if previous and previous != os.path.basename(VERDIR) and previous not in other_refs():
+        shutil.rmtree(os.path.join(AGENTD, previous), ignore_errors=True)
+    print(json.dumps({"ok": True, "unit_kind": kind, "unit_name": name, "unit_path": unit_path, "bin": bin_path,
+                      "version": VERSION, "sha256": sha256(), "state_dir": STATE, "socket": SOCK}))
+    return 0
+
+
+def rmdir_if_empty(path):
+    try:
+        os.rmdir(path)
+        return True
+    except OSError:
+        return False
+
+
+def uninstall(args):
+    removed = []
+    stop_daemon()
+    for path in glob.glob(os.path.join(STUB, "*", f"{HOST}.horos-agentd*.service")) + [SOCK, PIDFILE]:
+        if os.path.exists(path):
+            os.unlink(path)
+            removed.append(path)
+    for kind in ("user", "system"):
+        rmdir_if_empty(os.path.join(STUB, kind))
+    rmdir_if_empty(SOCKDIR)
+    if os.path.isdir(STATE):
+        shutil.rmtree(STATE)
+        removed.append(STATE)
+    mine = os.path.basename(VERDIR)
+    refs = [p for p in glob.glob(os.path.join(AGENTD, "hosts", "*", "version")) if open(p).read().strip() == mine]
+    binary_removed = not refs and os.path.isdir(VERDIR)
+    if binary_removed:
+        shutil.rmtree(VERDIR)
+        removed.append(VERDIR)
+    for path in (os.path.join(AGENTD, "hosts"), AGENTD, os.path.join(HOME, ".horos")):
+        rmdir_if_empty(path)
+    print(json.dumps({"ok": True, "removed": removed, "binary_removed": binary_removed, "refs_left": len(refs)}))
+    return 0
+
+
+def read_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def policy_hash(policy):
+    return hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def stored_policy():
+    try:
+        return json.load(open(os.path.join(STATE, "policy.json")))
+    except (OSError, ValueError):
+        return None
+
+
+def handle(req):
+    method, params = req["method"], req["params"]
+    if method == "sys.hello":
+        policy = stored_policy()
+        return {"protocol": 1, "build": VERSION, "sha256": sha256(), "host": HOST, "user": USER, "uid": os.getuid(),
+                "home": HOME, "caps": [], "policy_sha256": policy_hash(policy) if policy is not None else None,
+                "started_at": 0}
+    if method == "sys.set_policy":
+        with open(os.path.join(STATE, "policy.json"), "w") as f:
+            json.dump(params["policy"], f)
+        return {"sha256": policy_hash(params["policy"])}
+    if method == "stats.current":
+        if os.path.exists(os.path.join(HOME, ".horos-fake-nohb")):
+            raise LookupError("no sample yet")
+        return {"ts": time.time(), "load": [0, 0, 0]}
+    return {"echo": method}
+
+
+def serve(conn):
+    while (head := read_exact(conn, 9)) is not None:
+        length, kind, _stream = struct.unpack(">IBI", head)
+        body = read_exact(conn, length - 5)
+        if kind != 0 or body is None:
+            continue
+        req = json.loads(body)
+        try:
+            reply = {"id": req["id"], "result": handle(req)}
+        except LookupError as exc:
+            reply = {"id": req["id"], "error": {"code": "internal", "message": str(exc)}}
+        data = json.dumps(reply).encode()
+        conn.sendall(struct.pack(">IBI", len(data) + 5, 0, 0) + data)
+    conn.close()
+
+
+def run(_args):
+    os.makedirs(SOCKDIR, mode=0o700, exist_ok=True)
+    if os.path.exists(SOCK):
+        os.unlink(SOCK)
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(SOCK)
+    srv.listen(8)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=serve, args=(conn,), daemon=True).start()
+
+
+def bridge(_args):
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect(SOCK)
+
+    def pump_out():
+        while data := sock.recv(65536):
+            os.write(1, data)
+        os._exit(0)
+
+    threading.Thread(target=pump_out, daemon=True).start()
+    while data := os.read(0, 65536):
+        sock.sendall(data)
+    return 0
+
+
+if __name__ == "__main__":
+    cmd = {"self-test": self_test, "install": install, "uninstall": uninstall, "run": run, "bridge": bridge}
+    sys.exit(cmd[sys.argv[1]](sys.argv[2:]))

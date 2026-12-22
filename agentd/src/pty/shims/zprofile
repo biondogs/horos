@@ -1,0 +1,4 @@
+# horos-agentd ZDOTDIR shim (see .zshenv).
+ZDOTDIR=$__horos_user
+[[ -r $ZDOTDIR/.zprofile ]] && . $ZDOTDIR/.zprofile
+__horos_user=$ZDOTDIR; ZDOTDIR=$__horos_shim

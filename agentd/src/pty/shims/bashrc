@@ -1,0 +1,35 @@
+# horos-agentd shell integration (spec 8.3): sources the user's startup files, then marks each prompt and
+# command with OSC 133 A/B/C/D;exit. Written by the daemon; edits are overwritten.
+if [ -n "$HOROS_PTY_LOGIN" ]; then
+    unset HOROS_PTY_LOGIN
+    [ -r /etc/profile ] && . /etc/profile
+    for __horos_f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+        if [ -r "$__horos_f" ]; then . "$__horos_f"; break; fi
+    done
+    unset __horos_f
+elif [ -r "$HOME/.bashrc" ]; then
+    . "$HOME/.bashrc"
+fi
+
+__horos_first=1
+__horos_status() { return "$__horos_rc"; }
+__horos_prompt() {
+    [ -n "$__horos_first" ] || printf '\033]133;D;%s\007' "$__horos_rc"
+    __horos_first=
+    case "$PS1" in *'133;B'*) ;; *) __horos_ps1=$PS1 ;; esac
+    PS1='\[\033]133;A\007\]'"$__horos_ps1"'\[\033]133;B\007\]'
+    __horos_armed=1
+}
+# $? is taken first and handed on to the user's hooks; the marks go last, after hooks that rewrite PS1.
+PROMPT_COMMAND='__horos_rc=$?;__horos_status;'"${PROMPT_COMMAND:+$PROMPT_COMMAND;}"'__horos_prompt'
+if [ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 4 ]; }; then
+    PS0='\033]133;C\007'
+else
+    # bash < 4.4 has no PS0: the first DEBUG trap after a prompt marks the command start.
+    __horos_preexec() {
+        [ -n "$__horos_armed" ] || return 0
+        __horos_armed=
+        printf '\033]133;C\007'
+    }
+    trap '__horos_preexec' DEBUG
+fi
