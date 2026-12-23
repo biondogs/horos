@@ -1,14 +1,50 @@
-# Horos
+<p align="center"><img src="docs/media/banner.jpg" alt="Horos: hardware inventory plugin for Hermes Agent" width="100%"></p>
 
-![Horos](docs/media/banner.jpg)
+# Horos for Hermes Agent
 
-Horos is a Hermes plugin for machine inventory, health checks and operator consoles.
-See the [plugin guide](horos/README.md) and [installation instructions](horos/install/INSTALL.md).
+Community plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent), by biondogs. Not an
+official plugin: no Nous branding, catalog entry at `tier: community`.
 
-The catalog installs only `horos/` (`subdir: horos`). It contains the Python package,
-both UI surfaces, the skill, examples and operator files. `tests/` holds the unittest suite
-and fixtures, `e2e/` the [Hermes Docker harness](e2e/README.md), and `agentd/` the optional
-Rust daemon sources. Developer notes and upstream patches live in `docs/` and `upstream/`.
+Horos is a hardware inventory and a measured, policed way for agents to work on your machines. It
+keeps one YAML register of every machine (board, type, lock, contact policy, health, vault
+references), watches their health, and gives Hermes agents `hw_*` tools that run commands, files,
+processes and terminals on a machine through a small agent daemon — instead of free-hand ssh. A
+`pre_tool_call` guard refuses an agent's own ssh/scp/rsync to an inventory machine. It provides:
+
+1. **Inventory page and Console:** a webapp page (`#/horos`) with the machine table, inline
+   details/edit, health, and an operator-confirmed, audited ssh Console (single or multi-terminal).
+2. **29 `hw_*` tools and an `hw` CLI:** nine inventory tools, three read-only credential tools and
+   seventeen agent tools for `connected` machines, plus the operator `hw` CLI.
+3. **Remote agent (`agentd`):** an opt-in Rust daemon per machine (stats, exec, fs, proc, pty),
+   pinned by sha256, built by this repo's public CI.
+4. **Skill, MCP server and guardrails:** a registered `horos:horos` skill, a stdio MCP server with
+   level-aware write gates, and the ssh guard.
+
+```bash
+hermes plugins install horos
+```
+
+Inventory page · operator Console · 29 `hw_*` tools · `hw` CLI · skill + MCP server · Linux agents
+
+## What it touches
+
+- **Network:** ssh from the gateway to inventory machines only, and only as each machine's
+  `contact` allows (`never` is the default). Optional `bw` calls to your Bitwarden/Vaultwarden
+  server. `hw report --notify` POSTs to `notify_target` only when set and passed. No telemetry.
+- **On your machines:** `hw agent install` copies the pinned `horos-agentd` binary and starts a
+  systemd unit (you confirm); credential rotation changes the login user's SSH key list.
+- **On the gateway:** reads the ssh config and the keys ssh uses; writes its own data dir;
+  binding a profile edits that profile's `config.yaml` through `hermes config set`.
+- **Secrets:** vault reference names only, never values; the `bw` session is the `bw_session`
+  secret setting, read through Hermes' secret route.
+
+## Documentation
+
+- [Plugin guide](horos/README.md) — tools, CLI, levels, contact policy, Console, agent, teams.
+- [Install, upgrade, rollback](horos/install/INSTALL.md) — staged install, monitoring, MCP wiring.
+- [Roadmap](ROADMAP.md) and [roadmap candidates](docs/ROADMAP-CANDIDATES.md).
+- [Catalog submission](docs/catalog/PR-DESCRIPTION.md), [e2e harness](e2e/README.md),
+  [daemon decisions](agentd/DECISIONS.md).
 
 ## Development
 

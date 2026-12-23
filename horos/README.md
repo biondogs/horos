@@ -1,4 +1,9 @@
-# Horos — hardware inventory plugin
+<p align="center"><img src="../docs/media/banner.jpg" alt="Horos: hardware inventory plugin for Hermes Agent" width="100%"></p>
+
+# Horos for Hermes Agent
+
+Community plugin by biondogs; catalog entry at `tier: community`. This is the full plugin guide;
+the short front page is the [repo README](../README.md).
 
 One YAML file lists your machines: `machine, board, access (ssh|tailscale|none),
 type (restricted|production|staging|test|dev|prototype), lock (none|frozen), contact
