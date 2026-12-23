@@ -236,6 +236,13 @@ class Model(Base):
 
 class Cli(Base):
     def test_due_view_filters_and_within(self):
+        class Dec21(datetime.date):  # the CLI reads today's date: pin it, or the 12-day edge drifts into --within 10
+            @classmethod
+            def today(cls):
+                return cls(2026, 12, 21)
+        patch = mock.patch.object(datetime, "date", Dec21)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.machine()
         self.inv.cred_add("m1", self.cred(rotation={"interval_days": 180}))  # created 2026-01-01: overdue
         self.inv.cred_add("m1", self.cred(id="soon", expires="2026-12-25"))
