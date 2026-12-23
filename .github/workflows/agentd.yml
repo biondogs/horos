@@ -56,6 +56,9 @@ jobs:
           sha=$(cut -d' ' -f1 "$out.sha256")
           "./$out" self-test --expect-sha256 "$sha"
           docker run --rm -v "$PWD:/w:ro" centos:7 "/w/$out" self-test --expect-sha256 "$sha"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: agentd/horos-agentd-${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
           name: horos-agentd-${{ matrix.target }}

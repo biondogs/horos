@@ -36,7 +36,7 @@ bound terminal environment; a `pre_tool_call` guard refuses an agent's own ssh/s
   - `agent_policy.py:24` (`ssh_dir_access`, `gpg_dir_access`): a **deny list** — the default policy refuses agent
     reads/writes of `~/.ssh` and `~/.gnupg` on managed machines.
   - `console.py:89` (`ssh_dir_access`): reads the gateway's ssh config to list Host aliases for the Console.
-  - `skills/.../SKILL.md:70` (`ssh_dir_access`): the skill tells the agent those paths are refused.
+  - `skills/.../SKILL.md:69` (`ssh_dir_access`): the skill tells the agent those paths are refused.
 - Private core imports (rule 9), each with no public equivalent today; seams requested in <link to Hermes issue>:
   - `terminal_backend.py`: `tools.environments.base.FileFetchError` (raised from the provider's `fetch_file`).
   - `dashboard/plugin_api.py`: `hermes_cli.webapp_sign_in.cookie_gateway` (operator routes require the signed-in cookie
