@@ -46,3 +46,7 @@ bound terminal environment; a `pre_tool_call` guard refuses an agent's own ssh/s
 ## Screenshots
 
 Inventory page and an expanded machine, stock Webapp 1.0.8, test fixture machines only (in the entry's `screenshots`).
+
+## Listing artwork
+
+`docs/media/banner.jpg` (2400x1200, the 2:1 catalog banner): HERMES PLUGIN / HOROS / biondogs, no Nous branding.

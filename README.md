@@ -1,5 +1,7 @@
 # Horos
 
+![Horos](docs/media/banner.jpg)
+
 Horos is a Hermes plugin for machine inventory, health checks and operator consoles.
 See the [plugin guide](horos/README.md) and [installation instructions](horos/install/INSTALL.md).
 
