@@ -104,7 +104,7 @@ client (M2) must match.
   filesystems are skipped. Every `statvfs` runs on its own thread under one shared 2 s deadline. A mount whose previous
   probe is still hung reports `stale: true` without spawning another thread.
 - **GPUs:** `nvidia-smi` CSV only, at most every 30 s; memory in MiB, and `[N/A]` becomes null. **`rocm-smi` is
-  deferred to M6** (RA55).
+  not supported in v1** (the RA55 GPU fixture test, done in M7, covers `nvidia-smi` only).
 - `status.failed_units` = `systemctl --failed` system + `--user` (Linux only; null elsewhere). **`slurmd` is null in
   v1** (open item 13.3: it waits for R2 item 5). Under `agentd`, `procs` counts running jobs and `sessions` live PTY shells (M5).
 
@@ -282,5 +282,5 @@ client (M2) must match.
 - Resolved: **13.1** caller profile (Policy section above); **13.2** pinned binaries (`agent_pins.py` reads
   `<plugin data dir>/agentd/PINNED.json` + the binaries beside it; the CI job publishes the per-target sha256
   files it is built from).
-- **13.3** `slurmd` in stats (waits for R2 item 5; null in v1).
+- **13.3** `slurmd` in stats (null in v1; the R2 item 5 tie-in it waited for is done, so this stays an open feature).
 - **13.4** stats sampling interval default (M1 took 15 s, clamped 5-300).

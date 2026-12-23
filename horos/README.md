@@ -41,7 +41,7 @@ Release 2 (v2.0.0):
 |---|---|
 | 1. Remote agent (`agentd/` Rust daemon + `agent.py` client) | M1 (daemon), M2 (client, `connected` contact), M3 (install/upgrade/uninstall lifecycle, `hw agent` CLI, agent routes), M4 (eight `hw_*` agent tools, policy editor on the page, GET/PUT agent policy routes), M5 (daemon-owned `proc.*`/`pty.*` jobs and PTY sessions, nine `hw_proc_*`/`hw_pty_*` agent tools), M6 (connected-machine health `up`/`degraded`/`down` with reconnect backoff, stats in the report and `/metrics`, Agent panel with `GET .../agent/stats` and `GET .../agent/log` routes) and M7 (release docs, RA54 hung-mount and RA55 GPU fixture tests) done. Open: the CI musl release workflow (`.github/workflows/agentd.yml`) has not run on GitHub yet; the operator end-to-end pass and live rollout remain |
 | 2. Levels incl. `restricted` driving policy defaults | done |
-| 3. Credentials management and rotation | done on the stacked R2-03 branches (PRs #11-#16 open: spec, C1 model, C2 resolver, C3 plan engine, C4 page, C2b bw backend; the C5+C6 rotation, C7 SSH CA and C8 agent-surface commits are stacked on the same chain, PRs pending). Open: the operator end-to-end pass and live rollout. Bitwarden Secrets Manager (`bws`) is out of scope |
+| 3. Credentials management and rotation | done (R2-03 chain on main: spec, C1 model, C2 resolver, C3 plan engine, C4 page, C2b bw backend, C5+C6 rotation, C7 SSH CA, C8 agent-surface). Open: the operator end-to-end pass and live rollout. Bitwarden Secrets Manager (`bws`) is out of scope |
 | 4. Skill + MCP server with level-aware guardrails | done |
 | 5. `/metrics` export + optional Prometheus/Grafana compose | done |
 | 6. Multi-terminal Console | done |

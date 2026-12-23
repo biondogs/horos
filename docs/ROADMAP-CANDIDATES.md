@@ -108,13 +108,12 @@ terminal backend (1.1) and the SSH guard (1.2).
 board pin can be forged from inside a tool call. Read `hermes_cli/kanban_worker_env.py` and the multiplexing gateway's
 per-turn scope before designing.
 
-### 1.4 Per-machine notes for agents (S) — built in R2-04 T1 (`notes` record field, `hw notes` CLI, carried in `hw_list` rows), the page's Notes field and the terminal backend's `env_description`; remains: notes in `hw_stats` and the secret-pattern check
+### 1.4 Per-machine notes for agents (S) — built in R2-04 T1 (`notes` record field, `hw notes` CLI, carried in `hw_list` rows), the page's Notes field and the terminal backend's `env_description`; remains: the secret-pattern check
 **What.** A notes field on each record, covering what the machine is for, what not to touch, how to restart its
 services and who owns it. The notes reach the agent whenever it works on that machine.
 
 **Details.**
-- The notes appear in the `hw_list` and `hw_stats` results and in the first `hw_*` result of a session for that
-  machine.
+- The notes appear in the `hw_list` results and in the first `hw_*` result of a session for that machine.
 - With the terminal backend (1.1), the notes go in the backend's `env_description` / prompt hint.
 - The page can edit them.
 - Keep secrets out of them: notes are model-visible. Add a check that refuses anything that looks like a key or

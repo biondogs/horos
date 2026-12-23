@@ -2,7 +2,6 @@
 name: horos
 description: "Use the Horos hardware inventory (hw_* tools): list machines and their levels, read the report, make only the changes the machine's level lets an agent make, and act on connected machines through their agent tools instead of your own terminal or ssh. The inventory tools never contact a machine."
 version: 1.0.0
-license: MIT
 metadata:
   hermes:
     tags: [Hardware, Inventory, Ssh]
@@ -36,7 +35,7 @@ The level is the machine's type. An untagged machine is treated as production.
 
 | Level | agent_actions | Reads | Writes |
 |---|---|---|---|
-| restricted | none | yes | refused |
+| restricted | none | refused | refused |
 | production | observe | yes | refused |
 | staging | observe | yes | refused |
 | untagged | observe | yes | refused |
