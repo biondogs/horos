@@ -50,3 +50,5 @@ Inventory page and an expanded machine, stock Webapp 1.0.8, test fixture machine
 ## Listing artwork
 
 `docs/media/banner.jpg` (2400x1200, the 2:1 catalog banner): HERMES PLUGIN / HOROS / biondogs, no Nous branding.
+`docs/media/icon.jpg` (1200x1200 square, cropped from the banner's left half: statue, sun disc and title) for the
+project icon.
