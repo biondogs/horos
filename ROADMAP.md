@@ -17,8 +17,8 @@
 with OSC 133 bash/zsh shims and vt100 snapshots, both surviving bridge drops and gateway restarts; the nine
 `hw_proc_*`/`hw_pty_*` agent tools; proc_pty e2e suite), M6 done (connected-machine health per spec 9.1: `ConnectedMonitor` with `stats.subscribe` heartbeats, `up`/`degraded`/`down` with ssh's last error, reconnect backoff 5 s-5 min, `stats.since` gap fill; stats in `hw report` and `/metrics`; the spec 9.3 Agent panel with `GET .../agent/stats` and operator-only `GET .../agent/log` routes; health_connected e2e suite), M7 done (release docs: the full Remote agent section and production guidance in
 horos/install/INSTALL.md, the suite list in e2e/README.md, the RA54 statvfs seam and open items in agentd/DECISIONS.md;
-RA54 hung-mount and RA55 GPU fixture tests). Open: the CI musl release workflow has not run on GitHub yet; the
-operator end-to-end pass and live rollout remain.
+RA54 hung-mount and RA55 GPU fixture tests). Open: the operator end-to-end pass and live rollout remain.
+(The CI musl workflow ran green on main 2026-12-23, run 51208235326: test + both musl builds, artifacts uploaded.)
 - **Item 2 — device levels:** done. `restricted` level and the `store.LEVEL_DEFAULTS` policy table (contact, console, agent actions); restricted refuses raised contact off the operator path; retype to restricted is operator-only.
 - **Item 3 — credentials and rotation:** done (R2-03 chain on main: spec, C1 model, C2 resolver, C3 plan engine,
   C4 page, C2b bw backend, C5+C6 rotation, C7 SSH CA, C8 agent-surface). Open: the operator end-to-end pass and live
