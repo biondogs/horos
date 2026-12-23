@@ -195,7 +195,7 @@ def run(ctx):
         out = k.cli("agent", "uninstall", MACHINE, "--yes")
         st["installed"] = False
         after = snap()
-        assert after == st["before"], "remote not clean after the system uninstall:\n" + after
+        assert after == need("before"), "remote not clean after the system uninstall:\n" + after
         return ev("POST .../agent/install {unit: system} with the signed-in session -> 200 %s; system unit: %s; "
                   "uninstall -> %r; remote snapshot == before" % (json.dumps({k_: body[k_] for k_ in ("state", "unit", "version", "run_as")}), unit, out))
 
@@ -208,7 +208,7 @@ def run(ctx):
         finally:
             k.cli("lock", MACHINE, "none")
         assert rc != 0 and "frozen" in err, "frozen install should be refused: rc=%d %s" % (rc, out + err)
-        assert snap() == st["before"], "a refused install left a trace on the remote"
+        assert snap() == need("before"), "a refused install left a trace on the remote"
         new = [ln for ln in audit_lines() if ln["event"] == "refused"][len(before_lines):]
         assert len(new) == 1 and (new[0]["operation"], new[0]["entity_id"]) == ("install", MACHINE), new
         return ev("frozen record: hw agent install -> rc=%d %r; remote snapshot == before; audit line %s" % (
