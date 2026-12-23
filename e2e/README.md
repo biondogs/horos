@@ -12,7 +12,7 @@ signed-in webapp session, and a remote test host reached over ssh. Host side nee
 
 | Env var | Meaning |
 |---|---|
-| `HOROS_E2E_REMOTE` | `user@host` of the remote test host. Never written to a tracked file. Optional: with it unset the container gets no ssh alias or key and the local-only suites (creds_ui) run; the suites that ssh say so. |
+| `HOROS_E2E_REMOTE` | `user@host` of the remote test host. Never written to a tracked file. Optional: with it unset the container gets no ssh alias or key and the suites that need no remote (creds_ui, teams, and parity apart from its remote checks) run; the suites that ssh say so. |
 | `HOROS_E2E_KEY` | Path to the private key authorized on the remote. Copied into the container with mode 0600. |
 | `HOROS_E2E_IMAGE` | Optional image override. |
 | `HOROS_E2E_AGENTD_BIN` | Path to an x86_64-linux `horos-agentd` build for the agent, lifecycle, tools, proc_pty and health_connected suites (`e2e/build_agentd_linux.sh <outdir>` builds one; a `.sha256` beside it is cross-checked). Without it those suites SKIP with the reason. |
@@ -58,8 +58,8 @@ URLs. Without it every container is always removed, even when a check or the sta
 
 ## Suites
 
-- **smoke** (`checks_smoke.py`): plugin enable/list/validate, `hermes hw list`, the 25 `hw_*` tools (the eight M4
-  agent tools plus the nine M5 `hw_proc_*`/`hw_pty_*` tools) and the `horos:horos` skill registered in Hermes'
+- **smoke** (`checks_smoke.py`): plugin enable/list/validate, `hermes hw list`, the 29 `hw_*` tools (nine inventory and three
+  credential tools, the eight M4 agent tools and the nine M5 `hw_proc_*`/`hw_pty_*` tools) and the `horos:horos` skill registered in Hermes'
   plugin manager, `ssh e2e-remote true` from inside the container,
   webapp login, `GET /api/plugins/horos/entities` = 200 with the session and 401 without.
 - **core** (`checks_core.py`, helpers `core_support.py`, `core_health.py`, `core_mcp.py`): every server-side feature,
@@ -228,22 +228,6 @@ URLs. Without it every container is always removed, even when a check or the sta
   switch (or the app's own theme store on a build whose shell does not render the picker), into
   `e2e-out/<ts>/`; retires both machines at the end. Needs no env beyond Docker.
   Command: `python3 -m e2e.run --suite creds_ui`.
-- **credentials** (`checks_credentials.py`, helpers `cred_safety.py`, `cred_vaultwarden.py`): R2-03 C5/C6 key rotation end to end on
-  the real remote, only through the agent daemon (`cred.*`). Needs `HOROS_E2E_REMOTE`, `HOROS_E2E_KEY` and
-  `HOROS_E2E_AGENTD_BIN`. A disposable Vaultwarden (own container and network, unique names) and the real `bw` CLI give
-  the gateway a real vault; every key is a throwaway made in the container, and every remote line carries
-  `horos:horos-e2e-<run id>:...`. The remote's `~/.ssh` is snapshotted first (listing, sha256, line count, mode,
-  `find`) with a recovery copy, and cleanup (in `finally`, also on SIGTERM) removes this run's lines, restores from the
-  copy if the sha256 differs, deletes the copy and puts the directory times back; the last check diffs the two listings.
-  Checks: snapshot, K1 login, plans (offline), apply refused without or with a wrong nonce and for frozen, `never` and
-  agent-less records (`needs_agent`), the page apply rotating K1 -> K2 (K2 works, K1 rejected, record updated, vault item
-  equals the delivered key), the nine-step audit trail and a key-body scan, a locked vault refusing apply, an unwritable
-  delivery path rolling back byte for byte, the agent tool registry holding no credential tool, a direct `cred.ak_add`
-  as the agent caller refused, and the agent uninstalled with the remote diff-clean. Skips with their reason: the online
-  plan preflight (never wired), a poisoned new key (not drivable), `hw_cred_plan` (no such tool) and the CA flow
-  (`HOROS_E2E_CA_REMOTE_OK=1` is only for a disposable host; the flow is covered in C7).
-  Command: `python3 -m e2e.run --suite credentials`.
-
 - **credentials** (`checks_credentials.py`, helpers `cred_safety.py`, `cred_vaultwarden.py`): R2-03's rotation flow against
   the real remote, with no real credential. It starts a disposable Vaultwarden on a private docker network (unique names,
   free port) with the real `bw` CLI, registers the remote's login key as a credential (throwaway key K1, marker
