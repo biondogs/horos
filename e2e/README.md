@@ -283,6 +283,17 @@ A suite is a module `e2e/checks_<name>.py` with `run(ctx)`; `ctx.container` is t
 `e2e-out/<timestamp>/report.json` and `report.md` (area, check, status, evidence, duration). `e2e-out/` is gitignored.
 The exit code is 0 only when nothing failed.
 
+## Human QC environment (`qc_up.py`)
+
+A long-lived copy of the credentials suite's setup for manual checks: a real Hermes container `horos-qc-<rid>` with this
+checkout's plugin, a disposable Vaultwarden, machine e02 registered with throwaway key K1 (marker-tagged on the remote)
+and `horos-agentd` connected. Nothing is torn down; access details go to `$HOROS_QC_DIR/qc-access.json` (0600).
+Command: `HOROS_QC_DIR=<dir> TMPDIR=<dir>/tmp HOROS_E2E_REMOTE=user@host HOROS_E2E_KEY=key
+HOROS_E2E_AGENTD_BIN=<build> python3 -m e2e.qc_up` (TMPDIR must outlive the run: it holds the container's plugin mount).
+Teardown by hand: `hermes hw agent uninstall` each machine, restore the remote's `~/.ssh` key list file from the
+recovery copy named in qc-access.json (`remote_backup`) and delete the copy, then `docker rm -f -v` the QC and vault
+containers and `docker network rm` the vault network.
+
 ## Teardown and removing the key
 
 The container (and its copy of the key) is removed on exit. After the last run, remove the e2e public key from the
