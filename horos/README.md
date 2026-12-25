@@ -25,8 +25,9 @@ source repository root, not part of the install.
 - **On your machines.** `hw agent install` (and setting contact to connected on the page; you confirm first) copies the
   `horos-agentd` binary you pinned to `~/.horos/agentd/` on the machine and starts it: as a systemd unit where the login
   may set one up (it may turn linger on for that login, and says so), otherwise in the background, started again whenever
-  Horos connects and it is not running. Neither sudo nor linger is required. Uninstall removes all of it. Credential rotation (you confirm each plan) changes the login user's SSH key list and installs issued
-  certificates on the machine, through that agent.
+  Horos connects and it is not running. Neither sudo nor linger is required. Uninstall removes all of it, except linger it
+  turned on and, on a shared home, the files other machines still need. Credential rotation (you confirm each plan) changes
+  the login user's SSH key list and installs issued certificates on the machine, through that agent.
 - **On the gateway.** It reads the gateway's ssh config (Host aliases) and the keys ssh uses; it writes its own data
   dir (inventory, health, audit log, plans, certificates). Binding a profile edits that profile's `config.yaml` through
   `hermes config set`. Background work: the health scheduler, one bridge per connected machine, ssh-cert auto-renewal.
@@ -487,6 +488,14 @@ fs, policy, JSONL log, self-test, ssh bridge); build with `cargo build --release
 `agentd/DECISIONS.md`. `agent.py` and `agent_policy.py` are the gateway-side client: frame codec, handshake with
 sha pinning, bridge argv, access checks, connection pool, policy presets per level and a client-side policy
 pre-check. Both are stdlib only.
+
+How it runs on the machine (`--unit auto`, the first that really starts): a systemd **user** unit when linger is on or the
+login may turn it on, else a **system** unit when `sudo -n` works, else in the **background** without systemd. An upgrade
+keeps the way a machine runs now. In background mode:
+- after a reboot or a crash the daemon starts at the next Horos connection, not at boot;
+- there are no stats for the time it was not running;
+- on a machine with `KillUserProcesses=yes` in `logind.conf` it is stopped at logout, along with any background jobs it
+  runs, and starts again at the next connection.
 
 Status: M1 (daemon core), M2 (client, `connected` contact, record `agent` block, tests RA13-RA22), M3
 (lifecycle) and M4 (agent tools + policy editor) are done. M3 ships the install/upgrade/uninstall lifecycle in

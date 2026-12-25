@@ -206,6 +206,12 @@ class InstallStep(Live):
         self.assertEqual((limits["install"], limits["self-test"]), (180, 60))
         self.assertIs(got["linger_enabled"], True)
         self.assertNotIn("linger_enabled", self.inv.get("box")["agent"])  # news of this install, not a field of the machine
+        self.life.uninstall("box")
+
+        self.inv.set_contact("box", "never", operator=True)
+        self.flag("nohb")
+        with self.assertRaisesRegex(lc.LifecycleError, "no heartbeat.*linger was turned on"):
+            lc.Lifecycle(self.inv, dataclasses.replace(self.env, heartbeat_s=1)).install("box")
 
 
 @unittest.skipUnless(REAL_BIN, "HOROS_E2E_AGENTD_BIN is not set: the real daemon over ssh needs an x86_64-linux build")

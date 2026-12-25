@@ -170,6 +170,8 @@ class Lifecycle:
             fields = self._steps(rec, alias, unit, stage)
         except (AgentError, HorosError, OSError, KeyError) as exc:
             reason = f"daemon report lacks field {exc}" if isinstance(exc, KeyError) else str(exc)
+            if stage["linger_enabled"]:
+                reason += "; linger was turned on for the login and is still on"
             self._failed(event, rec, prior, stage, reason)
             raise LifecycleError(reason) from exc
         self.inv.set_agent(machine, fields)

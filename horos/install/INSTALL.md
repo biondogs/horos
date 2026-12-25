@@ -183,7 +183,9 @@ degraded machine exports `horos_machine_up 0`).
   for a user unit, `/etc/systemd/system/horos-agentd-<user>.service` for a system unit), `~/.horos` is gone,
   the socket is gone (`$XDG_RUNTIME_DIR/horos-agentd.sock`, else `/tmp/horos-agentd-<uid>/agentd.sock`; in background mode
   the whole directory `/tmp/horos-agentd-<uid>`) and
-  no `horos-agentd` process runs. On a shared home the binary version dir stays while another host refs it.
+  no `horos-agentd` process runs. On a shared home the user unit file and the binaries other hosts run stay, with a
+  `horos-agentd.service.d/not-on-<hostname>.conf` that makes systemd skip the unit on this machine; the last host removes
+  them. Linger that the install turned on stays on (`loginctl disable-linger <user>` turns it off).
 
 ## Credentials (R2-03)
 Opt-in per machine: Horos tracks the credentials that open it (ssh keys, ssh certificates, passwords, API tokens) as
