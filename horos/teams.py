@@ -71,8 +71,10 @@ class Teams:
     def load(self) -> list:
         try:
             text = self.path.read_text()
-        except FileNotFoundError:  # only a missing file means no teams: one that cannot be read must not lift every limit
-            return []
+        except OSError as exc:  # only a missing file means no teams: one that cannot be read must not lift every limit
+            if isinstance(exc, FileNotFoundError) and not self.path.is_symlink():
+                return []
+            raise HorosError(f"{self.path}: the teams file cannot be read: {exc}") from exc
         data = _load(text) or {}
         raw = data.get("teams", []) if isinstance(data, dict) else None
         if not isinstance(raw, list):

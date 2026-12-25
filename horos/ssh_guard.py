@@ -86,10 +86,10 @@ def _short_option(args, i, value_opts):
 
 
 def _hop_hosts(opt, value, depth):
-    """The hosts an ssh or scp option leads to: -J, or an -o naming a jump host, a HostName or a command ssh runs."""
+    """The hosts an option of ssh, scp or sshfs leads to: -J, or an -o naming a jump host, a HostName or a command to run."""
     if opt == "J":
         return value.split(",")
-    m = re.match(r"(?is)\s*(proxyjump|hostname|proxycommand|remotecommand)(?:\s*=\s*|\s+)(.+)$", value) if opt == "o" else None
+    m = re.match(r"(?is)\s*(proxyjump|hostname|proxycommand|remotecommand|ssh_command)(?:\s*=\s*|\s+)(.+)$", value) if opt == "o" else None
     if m is None:
         return []
     return m.group(2).split(",") if m.group(1).lower() in ("proxyjump", "hostname") else command_hosts(m.group(2), depth + 1)
@@ -109,6 +109,8 @@ def _ssh_hosts(args, depth, value_opts=SSH_VALUE_OPTS):
             destination = True
             i += 2
         elif a.startswith("--"):
+            if a.startswith("--ssh="):  # mosh: the ssh command it connects with
+                hosts.extend(command_hosts(a[len("--ssh="):], depth + 1))
             i += 1
         elif a.startswith("-") and len(a) > 1:
             opt, value, i = _short_option(args, i, value_opts)
@@ -128,31 +130,27 @@ def _ssh_hosts(args, depth, value_opts=SSH_VALUE_OPTS):
 
 def _copy_hosts(prog, args, depth):
     """scp, rsync and sshfs: the [user@]host:path arguments, and the hops in their options or in rsync's remote shell."""
+    end = args.index("--") if "--" in args else len(args)
     hosts, i = [], 0
-
-    def remote_shell(value):
-        argv = shlex.split(value)
-        if argv and os.path.basename(argv[0]) in SSH_PROGS:
-            hosts.extend(_ssh_hosts(argv[1:], depth))
-
-    while i < len(args):
+    while i < end:
         a = args[i]
         if a.startswith("--"):
             name, eq, value = a.partition("=")
             i += 1
             if prog == "rsync" and name == "--rsh":
-                remote_shell(value if eq else " ".join(args[i:i + 1]))
+                hosts.extend(command_hosts(value if eq else " ".join(args[i:i + 1]), depth + 1))
         elif a.startswith("-") and len(a) > 1:
             opt, value, i = _short_option(args, i, COPY_VALUE_OPTS[prog])
             if prog != "rsync":
                 hosts.extend(_hop_hosts(opt, value, depth))
             elif opt == "e":
-                remote_shell(value)
+                hosts.extend(command_hosts(value, depth + 1))
         else:
-            m = USER_REMOTE.match(a) or BARE_REMOTE.match(a) or SSH_URL.match(a)
-            if m:
-                hosts.append(m.group(1))
             i += 1
+    for a in [a for a in args[:end] if not a.startswith("-")] + args[end + 1:]:  # an option's value may look like a remote too
+        m = USER_REMOTE.match(a) or BARE_REMOTE.match(a) or SSH_URL.match(a)
+        if m:
+            hosts.append(m.group(1))
     return hosts
 
 
@@ -207,9 +205,7 @@ def command_hosts(command, depth=0):
     """Every host a shell command line would open an ssh-based connection to (raw tokens, not yet matched)."""
     out = []
     for words in _segments(command) if depth <= MAX_DEPTH else ():
-        while words and words[0] in SHELL_WORDS:
-            words = words[1:]
-        words = _unwrap(words)
+        words = _unwrap(words[next((i for i, w in enumerate(words) if w not in SHELL_WORDS), len(words)):])
         if not words:
             continue
         prog, args = os.path.basename(words[0]), words[1:]
@@ -304,8 +300,9 @@ def _build_targets(inv, cfg):
 
     own = []  # (record, the names Horos itself knows it by)
     for rec in inv.list():
-        alias = (rec.get("console") or {}).get("ssh_alias")
-        own.append((rec, [rec["machine"], alias] if alias else [rec["machine"]]))
+        console = rec.get("console")
+        alias = console.get("ssh_alias") if isinstance(console, dict) else None
+        own.append((rec, [rec["machine"], alias] if alias and isinstance(alias, str) else [rec["machine"]]))
     resolved = {}
     if own and cfg and Path(cfg).exists():
         aliases = ssh_config_aliases(Path(cfg).parent.parent, Path(_passwd_home()) / ".ssh")

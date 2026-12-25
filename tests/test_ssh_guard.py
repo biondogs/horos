@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -30,6 +31,7 @@ BLOCK = ["ssh box-a uptime", "ssh -p 22 -i ~/.ssh/k root@box-a-ssh 'ls -la'", "s
          "ssh -o ProxyJump=box-a host9", "sshpass -p x ssh box-a", "/usr/bin/ssh BOX-A", "ls | xargs -I{} ssh box-a {}",
          "rsync -e 'ssh -p 2222' f box-a:/x", "ssh box-a.example.test id",
          "cd /x\nssh box-b id", "if true; then ssh box-a id; fi", "for i in 1 2; do ssh box-b id; done", "! ssh box-a id",
+         "scp -- -i box-b:/tmp", "rsync -- -e box-b:/tmp", "rsync --rsh='env ssh -J box-b' f other:/tmp",
          "{ ssh box-b id; }", "while ssh box-a true; do sleep 1; done", "ssh -v \\\n  box-a id", "autossh -M 0 box-b", "autossh -M0 -N box-a"]
 ALLOW = ["ls -la", "echo ssh box-a", "ssh other-host", "grep box-a /etc/hosts", "cat notes-box-a.txt", "scp a b",
          "git clone https://github.com/x/box-a", "python3 -c 'print(1)'", "ssh-keygen -t ed25519", "curl http://box-a:8080/",
@@ -190,10 +192,14 @@ class AgentSsh(Base):
         self.inv.set_agent_ssh("box-a", "allowed")
         for cmd in ("scp -J box-b f box-a:/tmp", "scp -rJbox-b f box-a:/tmp", "scp -o ProxyJump=u@box-b:22 f box-a:/tmp",
                     "rsync -e 'ssh -J box-b' f box-a:/tmp", "rsync -avze 'ssh -J box-b' f box-a:/tmp",
-                    "rsync --rsh='ssh -J box-b' f box-a:/tmp", "sftp -J box-b box-a",
+                    "rsync --rsh='ssh -J box-b' f box-a:/tmp", "rsync -e 'env ssh -J box-b' f box-a:/tmp",
+                    "rsync --rsh='sudo ssh -J box-b' f box-a:/tmp", "mosh --ssh='ssh -J box-b' box-a",
+                    "sshfs -o ssh_command='ssh -J box-b' box-a:/ mnt", "sftp -J box-b box-a",
                     "ssh -o ProxyCommand='ssh -W %h:%p box-b' box-a id"):
             with self.subTest(cmd=cmd):
-                self.assertNotIn("box-a", self.refused(cmd))
+                msg = self.refused(cmd)
+                self.assertIn("box-b", msg)
+                self.assertNotIn("box-a", msg)
         for cmd in ("scp -P 22 -i key f box-a:/tmp", "rsync -avz -e 'ssh -p 2222' f box-a:/tmp"):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hook(cmd), cmd)
@@ -243,6 +249,10 @@ class AgentSsh(Base):
         if os.access(path, os.R_OK):
             self.skipTest("running as root: no file is unreadable")
         with self.assertLogs("horos.ssh_guard", "WARNING"):  # no access is not "no teams"
+            self.refused("ssh box-a id")
+        locked.chmod(0o700)
+        (locked / "teams.yaml").unlink()
+        with self.assertLogs("horos.ssh_guard", "WARNING"):  # nor is a link whose target is gone
             self.refused("ssh box-a id")
 
     def test_a_change_takes_effect_on_the_next_call(self):
@@ -304,8 +314,10 @@ class Aliases(Base):
         self.assertEqual(self.reached("ssh from-include id"), ["box-a"])
 
     def test_a_quoted_alias_counts(self):
-        self.ssh_config("Host 'spare' \"spare two\" other\n  HostName box-a.example.test\n")
-        self.assertEqual(self.reached("ssh spare id"), ["box-a"])
+        self.ssh_config("Host 'spare' \"spare#one\" last # it's a comment, not-an-alias\n  HostName box-a.example.test\n")
+        for alias in ("spare", "spare#one", "last"):
+            self.assertEqual(self.reached(f"ssh {alias} id"), ["box-a"], alias)
+        self.assertEqual(self.reached("ssh not-an-alias id"), [])
         self.assertEqual(self.reached("run(['ssh', 'spare'])", "execute_code"), ["box-a"])
 
     def test_an_alias_that_goes_through_a_machine_by_proxy_command_reaches_it(self):
@@ -351,7 +363,7 @@ class Aliases(Base):
         self.assertEqual(self.reached("ssh box-a.example.test id"), ["box-a"])  # resolved before the slow ones
 
     def test_a_name_that_cannot_be_resolved_leaves_the_others_guarded(self):
-        self.edit("box-a", machine="bad\0name", id="box-a")
+        self.edit("box-a", machine="bad\0name", id="box-a", console={"ssh_alias": 123})
         self.refused("ssh box-b id")
         ssh_guard._state["cache"] = None
         with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")), \
@@ -361,11 +373,9 @@ class Aliases(Base):
     def test_the_config_is_resolved_once_per_change(self):
         seen = []
         ssh_guard.configure(resolve=lambda cfg, alias, timeout: seen.append(alias))
-        calls = [threading.Thread(target=self.hook, args=("ssh box-b id",)) for _ in range(4)]
-        for t in calls:
-            t.start()
-        for t in calls:
-            t.join(10)
+        with ThreadPoolExecutor(4) as pool:
+            for r in pool.map(self.hook, ["ssh box-b id"] * 4, timeout=20):
+                self.assertEqual(r["action"], "block")
         self.assertEqual(sorted(seen), ["box-a", "box-a-ssh", "box-b"])
         self.cfg.write_text(self.cfg.read_text() + "Host new-name\n  HostName box-a.example.test\n")
         self.hook("ssh box-b id")

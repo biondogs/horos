@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import glob
+import itertools
 import json
 import os
 import re
@@ -64,11 +65,12 @@ def valid_url(url) -> bool:
 
 
 def _config_words(rest: str) -> list:
-    """The arguments of an ssh config line, quoted as ssh reads them."""
+    """The arguments of an ssh config line, quoted as ssh reads them, up to a word that starts a comment."""
     try:
-        return shlex.split(rest)
-    except ValueError:
-        return rest.split()
+        words = shlex.split(rest)
+    except ValueError:  # an apostrophe in the comment
+        words = [w.strip("\"'") for w in rest.split()]
+    return list(itertools.takewhile(lambda w: not w.startswith("#"), words))
 
 
 def _host_tokens(path: Path, ssh_dir: Path, seen: set, depth: int, out: set):
@@ -80,9 +82,7 @@ def _host_tokens(path: Path, ssh_dir: Path, seen: set, depth: int, out: set):
     except OSError:
         return
     for raw in lines:
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
+        line = raw.strip()
         m = re.match(r"(?i)^(host|include)(?:\s+|\s*=\s*)(.+)$", line)
         if not m:
             continue
@@ -217,7 +217,12 @@ class Audit:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(str(self.path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
-                os.write(fd, line.encode())
+                data = line.encode()
+                while data:  # a short write is not an audit line yet
+                    done = os.write(fd, data)
+                    if not done:
+                        raise OSError("nothing could be written")
+                    data = data[done:]
                 if durable:
                     os.fsync(fd)
             finally:

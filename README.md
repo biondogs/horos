@@ -9,7 +9,7 @@ Horos is a hardware inventory and a measured, policed way for agents to work on 
 keeps one YAML register of every machine (board, type, lock, contact policy, health, vault
 references), watches their health, and gives Hermes agents `hw_*` tools that run commands, files,
 processes and terminals on a machine through a small agent daemon — instead of free-hand ssh. A
-`pre_tool_call` guard refuses an agent's own ssh/scp/rsync to an inventory machine. It provides:
+`pre_tool_call` guard refuses an agent's own ssh/scp/rsync to an inventory machine unless you allow it for that machine. It provides:
 
 1. **Inventory page and Console:** a webapp page (`#/horos`) with the machine table, inline
    details/edit, health, and an operator-confirmed, audited ssh Console (single or multi-terminal).

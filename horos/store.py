@@ -443,12 +443,12 @@ class Inventory:
             if effective_contact(rec) == CONNECTED:  # ...and must not silently leave connected (5.1)
                 raise HorosError("connected machine: decommission the agent before making it restricted")
             rec["contact"], rec["watched"] = "never", False
-            if agent_ssh_of(rec) == "allowed" and changed:
-                changed("allowed", "blocked")
+        old = agent_ssh_of(rec)
+        if type == RESTRICTED:
             rec.pop("agent_ssh", None)
         rec["type"] = type
         rec.pop("proposed_type", None)
-        self.save(records)
+        self._save_agent_ssh(records, old, agent_ssh_of(rec), changed)
         return effective(rec)
 
     @_mutator
@@ -499,10 +499,21 @@ class Inventory:
             rec.pop("agent_ssh", None)
         else:
             rec["agent_ssh"] = value
-        if changed and agent_ssh_of(rec) != old:
-            changed(old, agent_ssh_of(rec))
-        self.save(records)
+        self._save_agent_ssh(records, old, agent_ssh_of(rec), changed)
         return effective(rec)
+
+    def _save_agent_ssh(self, records, old, new, changed):
+        """save(), with ``changed`` told first. When the save then fails it is told the way back, so the audit trail always
+        ends on the stored value."""
+        tell = changed if changed and new != old else None
+        if tell:
+            tell(old, new)
+        try:
+            self.save(records)
+        except BaseException:
+            if tell:
+                tell(new, old)
+            raise
 
     @_mutator
     def set_lock(self, machine, lock):

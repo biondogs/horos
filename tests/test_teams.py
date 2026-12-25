@@ -305,6 +305,15 @@ class CliTests(Base):
         self.assertEqual(self.run_cli("team", "rm", "ops")[0], 1)
         self.assertEqual(self.teams.load(), [])
 
+    def test_a_teams_file_that_cannot_be_read_is_an_error_and_not_an_empty_list(self):
+        path = self.teams.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.unlink()
+        path.symlink_to(path.with_name("gone"))
+        rc, _, err = self.run_cli("team", "list")
+        self.assertEqual((rc, "hw:" in err), (1, True), err)
+
     def test_notes(self):
         self.inv.add("m1", "b", "none")
         self.assertEqual(self.run_cli("notes", "m1")[1], "\n")

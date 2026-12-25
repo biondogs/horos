@@ -490,10 +490,14 @@ def _agent_cli(args, inv) -> int:
     return 0
 
 
+def _operator():
+    """(the audit log, who) of an operator's CLI change."""
+    return console_mod.Audit(data_dir() / "console-audit.jsonl"), {"user_id": getpass.getuser(), "provider": "cli"}
+
+
 def cli(args) -> int:
     cmd = getattr(args, "hw_command", None)
     inv, cfg = _inv(), _state["cfg"]
-    operator = console_mod.Audit(data_dir() / "console-audit.jsonl"), {"user_id": getpass.getuser(), "provider": "cli"}
     try:
         if cmd == "list":
             w = {"yes": True, "no": False, None: None}[args.watched]
@@ -511,7 +515,7 @@ def cli(args) -> int:
             _lifecycle(inv).retire(args.machine, args.force_forget); _health().forget(args.machine)
             print(f"retired {args.machine}")
         elif cmd == "type":
-            inv.set_type(args.machine, args.type, operator=True, changed=agent_ssh_audit(args.machine, *operator)); print("ok")
+            inv.set_type(args.machine, args.type, operator=True, changed=agent_ssh_audit(args.machine, *_operator())); print("ok")
         elif cmd == "board":
             inv.set_board(args.machine, args.board, operator=True); print("ok")
         elif cmd == "lock":
@@ -524,7 +528,7 @@ def cli(args) -> int:
             if args.value is None:
                 print(inv.get(args.machine)["agent_ssh"])
             else:
-                agent_ssh_set(inv, args.machine, {"allow": "allowed", "block": "blocked"}[args.value], *operator)
+                agent_ssh_set(inv, args.machine, {"allow": "allowed", "block": "blocked"}[args.value], *_operator())
                 print("ok")
         elif cmd == "report":
             text = report_mod.render(inv, args.format, _health()); print(text)
@@ -562,7 +566,7 @@ def cli(args) -> int:
         elif cmd == "bindings":
             print(json.dumps({"bindings": bindings_mod.list_bindings(_state.get("hermes_root"))}, sort_keys=True))
         elif cmd in ("bind", "unbind"):
-            audit, who = operator
+            audit, who = _operator()
             kw = {"audit": audit, "who": who, "runner": _state.get("hermes_runner"), "root": _state.get("hermes_root")}
             if cmd == "bind":
                 bindings_mod.bind(inv, args.profile, args.machine, **kw)

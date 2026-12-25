@@ -15,8 +15,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -795,12 +795,15 @@ class AgentSshSetting(Base):
         with mock.patch.object(Audit, "write", side_effect=AuditError("disk full")), self.assertRaisesRegex(HorosError, "audit"):
             horos.agent_ssh_set(self.inv, "box-a", "allowed", audit, {})
         self.assertEqual(self.inv.get("box-a")["agent_ssh"], "blocked")
-        threads = [threading.Thread(target=horos.agent_ssh_set, args=(Inventory(self.path), "box-a", v, audit, {}))
-                   for v in store.AGENT_SSH * 10]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(20)
+        real_write = os.write
+        with mock.patch.object(os, "write", side_effect=lambda fd, data: real_write(fd, data[:10])):  # short writes
+            horos.agent_ssh_set(self.inv, "box-a", "allowed", audit, {})
+        with mock.patch.object(os, "replace", side_effect=OSError("cannot replace")), self.assertRaises(OSError):
+            horos.agent_ssh_set(self.inv, "box-a", "blocked", audit, {})  # not saved: the log must not end on blocked
+        with ThreadPoolExecutor(8) as pool:
+            changes = [pool.submit(horos.agent_ssh_set, Inventory(self.path), "box-a", v, audit, {}) for v in store.AGENT_SSH * 10]
+            for change in changes:
+                change.result(20)
         lines = [json.loads(ln) for ln in audit.path.read_text().splitlines()]
         steps = [("start", "blocked")] + [(x["old"], x["new"]) for x in lines] + [(self.inv.get("box-a")["agent_ssh"], "end")]
         self.assertTrue(all(a[1] == b[0] for a, b in zip(steps, steps[1:])), steps)  # an unbroken chain up to the stored value
