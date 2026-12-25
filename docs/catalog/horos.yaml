@@ -23,7 +23,7 @@ tier: community
 category: tools
 requires_hermes: ">=1.0.0"
 docs_url: https://github.com/biondogs/horos/blob/0000000000000000000000000000000000000000/horos/README.md
-version: "2.2.0"
+version: "2.2.1"
 image: https://raw.githubusercontent.com/biondogs/horos/0000000000000000000000000000000000000000/docs/media/banner.jpg
 screenshots:
   - https://raw.githubusercontent.com/biondogs/horos/0000000000000000000000000000000000000000/docs/media/inventory.png

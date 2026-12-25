@@ -1,6 +1,6 @@
 # plugin-catalog: add horos (community, tools)
 
-Adds `plugin-catalog/horos.yaml`: Horos 2.2.0, pinned to the commit in the entry, `subdir: horos` (38 files, MIT; the
+Adds `plugin-catalog/horos.yaml`: Horos 2.2.1, pinned to the commit in the entry, `subdir: horos` (38 files, MIT; the
 repo root holds tests, the e2e harness and the Rust daemon sources, none installed).
 
 ## What it does
@@ -46,7 +46,7 @@ the operator allows it for that machine (off by default; no agent tool can chang
   - `terminal_backend.py`: `tools.environments.base.FileFetchError` (raised from the provider's `fetch_file`).
   - `dashboard/plugin_api.py`: `hermes_cli.webapp_sign_in.cookie_gateway` (operator routes require the signed-in cookie
     leg; without it only the standalone dashboard's cookie names are read).
-- Tests: 864 unit tests run, 10 skipped, none fails. 93 daemon tests pass in CI. Real-Hermes e2e (smoke, parity):
+- Tests: 867 unit tests run, 10 skipped, none fails. 93 daemon tests pass in CI. Real-Hermes e2e (smoke, parity):
   24 pass, 0 fail, 1 skipped.
 
 ## Screenshots

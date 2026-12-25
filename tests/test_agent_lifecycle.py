@@ -407,10 +407,61 @@ class UpgradeFlow(Live):
         got = self.life.upgrade("box")
         self.assertEqual((got["state"], got["sha256"]), ("installed", sha2))
         self.assertNotEqual(got["bin"], old)
+        self.assertEqual([argv[-2:] for argv, _ in self.calls if "install" in argv],
+                         [["--unit", "auto"], ["--unit", "user"]], "an upgrade keeps the way the machine runs")
         self.assertEqual(remote("tester", f"test -e {old}").returncode, 1)
         with self.session() as s:
             self.assertEqual(s.hello["sha256"], sha2)
         self.assertIn("agent_upgrade", [x["event"] for x in self.audit_lines()])
+
+
+class LateUpgradeFailure(Live):
+    """The new helper starts, but never answers the gateway."""
+
+    def setUp(self):
+        super().setUp()
+        self.machine()
+        self.linger()
+        self.life.install("box")
+        self.old = self.inv.get("box")["agent"]
+        self.before = self.listing()
+        silent = FAKE.replace(b'if os.path.exists(os.path.join(HOME, ".horos-fake-nohb")):', b"if True:")
+        self.assertNotEqual(silent, FAKE)
+        self.pin(silent, "0.2.0")
+        self.env = dataclasses.replace(self.env, heartbeat_s=2)
+        self.life = lc.Lifecycle(self.inv, self.env)
+
+    def assertOldHelperBack(self):
+        agent_block = self.inv.get("box")["agent"]
+        self.assertEqual({k: agent_block[k] for k in ("state", "bin", "sha256", "unit")},
+                         {k: self.old[k] for k in ("state", "bin", "sha256", "unit")})
+        self.assertIn("previous helper is back", agent_block["last_error"])
+        self.assertEqual(self.listing(), self.before)
+        with self.session() as s:
+            self.assertEqual(s.hello["sha256"], self.old["sha256"])
+
+    def test_the_previous_helper_is_put_back(self):
+        with self.assertRaisesRegex(lc.LifecycleError, "no heartbeat.*previous helper is back"):
+            self.life.upgrade("box")
+        self.assertOldHelperBack()
+
+    def test_a_change_of_mode_is_taken_back_too(self):
+        with self.assertRaisesRegex(lc.LifecycleError, "no heartbeat.*previous helper is back"):
+            self.life.upgrade("box", "background")
+        self.assertOldHelperBack()
+
+    def test_when_it_cannot_be_put_back_the_record_says_so_and_install_repairs_it(self):
+        def ssh(argv, data=None, timeout=60):
+            if " mv " in argv[-1]:
+                raise OSError("connection lost")
+            return self.ssh(argv, data, timeout)
+
+        with self.assertRaisesRegex(lc.LifecycleError, "putting the previous helper back failed.*connection lost"):
+            lc.Lifecycle(self.inv, dataclasses.replace(self.env, ssh=ssh)).upgrade("box")
+        self.assertEqual(self.inv.get("box")["agent"]["state"], "failed")
+        self.pin(FAKE, "0.1.0")
+        self.life.install("box")
+        self.assertEqual(self.listing(), self.before)
 
 
 if __name__ == "__main__":

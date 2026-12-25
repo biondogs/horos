@@ -271,7 +271,8 @@ class ModelCase(unittest.TestCase):
 
         self.assertEqual(rule("fs.read", {"path": "~/.ssh/id_ed25519"}), "paths.deny:~/.ssh")
         self.assertEqual(rule("fs.read", {"path": "/tmp/../home/u/.horos/policy.json"}), "paths.deny:~/.horos")
-        self.assertEqual(rule("fs.write", {"path": "/etc/passwd"}), "paths.write")
+        # Only the machine knows where its links lead: a home that is a link has a second name. The daemon decides.
+        check_policy(full, "fs.write", {"path": "/data/user/u/f"}, home="/home/u")
         self.assertEqual(rule("sys.set_policy", {}), "caller:sys.set_policy")
         narrowed = {**full, "profiles": {"w": {"groups": {"exec": False, "pty": True}}}}
         with self.assertRaises(PolicyDenied):
@@ -427,6 +428,10 @@ class RealDaemonTest(unittest.TestCase):
                 except agent.RpcFailure as exc:
                     remote = exc.data["rule"] if exc.code == "policy_denied" else None
                 self.assertEqual(local, remote, (level, name))
+        conn.call("sys.set_policy", {"policy": policy}, caller=agent.GATEWAY)
+        with self.assertRaises(agent.RpcFailure) as cm:  # not refused here: only the daemon knows the real path
+            session.call("fs.write", {"path": "/etc/horos-test", "stream": 99}, streams={99: b"x"})
+        self.assertEqual((cm.exception.code, cm.exception.data["rule"]), ("policy_denied", "paths.write"))
 
 
 if __name__ == "__main__":

@@ -141,6 +141,12 @@ whether they differ) and `PUT .../agent/policy` with `{policy | preset, confirm:
 `--unit user|system|background` forces one: it does not fall back, and fails with its own error. An upgrade with `auto`
 keeps the way the machine runs now. To change it, name the new one: `hermes hw agent upgrade <machine> --unit background`.
 
+If an upgrade fails, the old daemon stays or is put back in its old way, and the error says so. When it cannot be put back
+(ssh was lost, say), the machine's agent state is `failed`: `hermes hw agent install <machine>` repairs it. To go back to an
+older daemon later, pin that build again in `PINNED.json` and upgrade. For 0.1.0, name the way the machine runs now
+(`--unit user` or `--unit system`), because its `auto` chooses anew. It has no `background`: from there, uninstall first and
+then install. An upgrade ends the jobs and PTY sessions that run under the daemon.
+
 In `background` mode:
 - After a reboot or a crash the daemon starts at the next Horos connection, not at boot. Horos keeps a connection to every
   connected machine, so that is normally within its reconnect delay (up to 5 minutes).

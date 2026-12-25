@@ -3,7 +3,7 @@
   "label": "Horos",
   "description": "Hardware inventory with operator-initiated Console buttons (ssh in the browser, or a link to the machine's own web console)",
   "icon": "Server",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "tab": {
     "path": "/horos",
     "position": "after:skills"

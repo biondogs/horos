@@ -6,6 +6,7 @@ Horos-built paths matching TOKEN_RE, the daemon does the rest, and file bytes tr
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -159,21 +160,24 @@ class Lifecycle:
 
     def upgrade(self, machine, unit="auto"):
         rec = self._checked(machine, "upgrade", AGENT_LIVE)
+        if unit == "auto":  # the way it runs now; a 0.1.0 installer would choose again and could leave two daemons
+            unit = rec["agent"].get("unit") or unit
         return self._deploy("agent_upgrade", rec, unit)
 
     def _deploy(self, event, rec, unit):
         machine, alias = rec["machine"], rec["console"]["ssh_alias"]
         prior = rec.get("agent") or {}
         self.inv.set_agent(machine, {"state": "installing", "last_error": ""})
-        stage = {"dir": None, "installed": None, "linger_enabled": False}
+        stage = {"dir": None, "installed": None, "linger_enabled": False, "unit": None, "kept": None}
         try:
             fields = self._steps(rec, alias, unit, stage)
         except (AgentError, HorosError, OSError, KeyError) as exc:
             reason = f"daemon report lacks field {exc}" if isinstance(exc, KeyError) else str(exc)
             if stage["linger_enabled"]:
                 reason += "; linger was turned on for the login and is still on"
-            self._failed(event, rec, prior, stage, reason)
-            raise LifecycleError(reason) from exc
+            raise LifecycleError(self._failed(event, rec, prior, stage, reason)) from exc
+        if prior.get("bin"):
+            self._quiet(alias, f"rm -rf {self._keep_dir(rec)}")
         self.inv.set_agent(machine, fields)
         if rec["contact"] != CONNECTED:
             self.inv.set_contact(machine, CONNECTED, operator=True)
@@ -194,10 +198,16 @@ class Lifecycle:
             raise LifecycleError(f"upload failed: {_tail(up.stderr)}")
         part = f"{place}/horos-agentd.part"
         report = self._json_step(alias, [part, "self-test", "--expect-sha256", art.sha256])  # step 4
+        prior = rec.get("agent") or {}
+        if prior.get("state") in AGENT_LIVE:  # 7.2: the installer deletes the old version, step 6 may still need it
+            keep = self._keep_dir(rec)
+            script = f"umask 077; mkdir -p {keep} && cp {_tok(prior['bin'])} {keep}/horos-agentd"
+            if self._remote(alias, ["sh", "-c", f"'{script}'"]).returncode == 0:
+                stage["kept"] = keep
         done = self._json_step(alias, [part, "install", "--json", "--unit", unit], INSTALL_S)  # step 5
         if not BIN_RE.fullmatch(done["bin"]):
             raise LifecycleError(f"install reported a bin outside {BIN_RE.pattern}")
-        stage["installed"] = done["bin"]
+        stage["installed"], stage["unit"] = done["bin"], done["unit_kind"]
         stage["linger_enabled"] = bool(done.get("linger_enabled"))  # a 0.1.0 daemon does not say
         if done.get("sha256") != art.sha256:
             raise LifecycleError("install reported a different binary than the pinned one")
@@ -207,17 +217,45 @@ class Lifecycle:
                 "bin": done["bin"], "unit": done["unit_kind"], "run_as": report["user"], "last_error": "",
                 "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "policy": policy}
 
-    def _failed(self, event, rec, prior, stage, error):
+    def _keep_dir(self, rec):
+        """Where an upgrade keeps the old binary until the new one has answered; per machine, as homes can be shared."""
+        return f"{HOME_AGENTD}/previous-{hashlib.sha256(str(rec['id']).encode()).hexdigest()[:8]}"
+
+    def _failed(self, event, rec, prior, stage, error) -> str:
         """7.1 step 7: the previous contact stays; the record says why. An upgrade that never reached the unit
-        swap keeps its old daemon (and state); anything later is uninstalled best-effort."""
+        swap keeps its old daemon (and state), and one that did gets it back; a fresh install is uninstalled
+        best-effort. Returns the error with what became of the old daemon."""
         alias = rec["console"]["ssh_alias"]
-        if stage["installed"]:
+        live, fields = stage["installed"] is None and prior.get("state") in AGENT_LIVE, {}
+        if stage["kept"] and stage["installed"]:
+            try:
+                self._restore(rec, alias, prior, stage)
+                live, error = True, f"{error}; the previous helper is back"
+            except (AgentError, OSError, KeyError) as exc:
+                fields = {"bin": stage["installed"]}  # what an uninstall must run
+                error += f"; putting the previous helper back failed: {exc}. Run `hw agent install` for this machine"
+        elif stage["installed"]:
             self._quiet(alias, f"{stage['installed']} uninstall --json")
         elif stage["dir"]:
-            self._quiet(alias, f"rm -f {stage['dir']}/horos-agentd.part; rmdir {stage['dir']} {AGENTD_REL} .horos 2>/dev/null; true")
-        kept = stage["installed"] is None and prior.get("state") in AGENT_LIVE
-        self.inv.set_agent(rec["machine"], {"state": prior["state"] if kept else "failed", "last_error": error})
+            script = f"rm -f {stage['dir']}/horos-agentd.part; rmdir {stage['dir']} {AGENTD_REL} .horos 2>/dev/null; true"
+            self._quiet(alias, f"rm -rf {stage['kept']}; {script}" if stage["kept"] else script)
+        self.inv.set_agent(rec["machine"], {"state": prior["state"] if live else "failed", "last_error": error, **fields})
         self._audit(event, rec, ok=False, error=error)
+        return error
+
+    def _restore(self, rec, alias, prior, stage):
+        """Back to the daemon an upgrade replaced: its own installer takes the machine over again, in its old way."""
+        if stage["unit"] != prior["unit"]:  # an old installer does not know the new way, so that one goes first
+            self._json_step(alias, [stage["installed"], "uninstall", "--json"])
+        place = _tok(prior["bin"]).rpartition("/")[0]
+        part = f"{place}/horos-agentd.part"
+        script = f"umask 077; mkdir -p {place} && mv {stage['kept']}/horos-agentd {part} && rmdir {stage['kept']}"
+        moved = self._remote(alias, ["sh", "-c", f"'{script}'"])
+        if moved.returncode != 0:
+            raise LifecycleError(_tail(moved.stderr))
+        stage["installed"] = prior["bin"]
+        self._json_step(alias, [part, "install", "--json", "--unit", prior["unit"]], INSTALL_S)
+        self._heartbeat(prior["bin"], alias, prior["sha256"], prior.get("policy") or preset_for(rec))
 
     # -- uninstall / retire -----------------------------------------------------
     def uninstall(self, machine, force_forget=False):

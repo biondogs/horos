@@ -2,7 +2,8 @@
 
 The pre-check mirrors agentd/src/policy.rs + paths.rs + exec.rs (group, then sudo, then paths) so the same call is
 refused before it is sent. It is a guardrail, not the boundary: paths are checked lexically here, and the daemon
-(which also resolves symlinks on the node) stays authoritative.
+(which also resolves symlinks on the node) stays authoritative. So a path outside the allowed roots is sent on: it may
+be another name for one inside them (a home that is a link), and the daemon refuses it when it is not.
 """
 
 from __future__ import annotations
@@ -145,8 +146,7 @@ def _check_path(paths, raw, access, home):
         root = _expand(rule, home)
         if root is not None and _under(expanded, root):
             raise PolicyDenied(f"paths.deny:{rule}")
-    roots = [r for r in (_expand(x, home) for x in paths.get(access, [])) if r is not None]
-    if not any(_under(expanded, r) for r in roots):
+    if not paths.get(access):
         raise PolicyDenied(f"paths.{access}")
 
 
