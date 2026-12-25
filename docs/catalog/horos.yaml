@@ -1,20 +1,31 @@
+# The catalog entry (plugin-catalog/horos.yaml in hermes-agent). A commit cannot name itself, so the zeros below are
+# replaced by the pinned commit in the catalog PR.
 name: horos
 title: Horos
 repo: https://github.com/biondogs/horos
-sha: "b467f295fa3579677e555fde48c7c9e7ccc04a8f"
+sha: "0000000000000000000000000000000000000000"
 subdir: horos
-version: "2.2.0"
-description: "Hardware inventory for agents: one YAML register of machines (board, type, lock, contact policy, health, vault references), an inventory page, a Console, hw_* tools and an hw CLI. Disclosure - ssh from the gateway to inventory machines only as each machine's contact policy allows (default never); on request installs and removes a small daemon (horos-agentd in ~/.horos/agentd, run by systemd or in the background) on a machine; reads the gateway's ssh config; optional Bitwarden/Vaultwarden via the bw CLI with BW_SESSION read through Hermes' secret route, storing reference names only; credential rotation changes the machine login user's SSH key list after you confirm a plan; binding a profile edits that profile's config.yaml; background health scheduler, one bridge per connected machine and ssh-cert renewal; notify POSTs a report only when notify_target is set and --notify is passed; no telemetry."
+description: >-
+  Hardware inventory for agents: one YAML register of machines (board, type, lock, contact policy,
+  health, vault references), an inventory page, an operator-confirmed ssh Console, 29 hw_* tools, an
+  hw CLI and a skill. Agents act on machines only through the hw_* tools under a per-level policy, or a
+  bound terminal environment; a pre_tool_call guard refuses an agent's own ssh/scp/rsync to an
+  inventory machine unless the operator allows it for that machine. Disclosure: ssh from the gateway to
+  inventory machines only, and only as each machine's contact policy allows (never is the default); optional bw CLI calls to the operator's
+  Bitwarden/Vaultwarden server; hw report --notify POSTs to notify_target only when set and passed;
+  reads the gateway's ssh config and the keys ssh uses; binding a profile edits that profile's
+  config.yaml through hermes config set; stores vault reference names only, never values; the vault
+  session is the bw_session secret setting read through Hermes' secret route; the optional agent daemon
+  (installed on a machine only on request, run by systemd or in the background) is Rust source in this
+  repo, built and attested by this repo's public CI and pinned by sha256 at install time.
 maintainer: biondogs
 tier: community
 category: tools
 requires_hermes: ">=1.0.0"
-docs_url: https://github.com/biondogs/horos/blob/b467f295fa3579677e555fde48c7c9e7ccc04a8f/horos/README.md
-screenshots:
-  - https://raw.githubusercontent.com/biondogs/horos/b467f295fa3579677e555fde48c7c9e7ccc04a8f/docs/media/inventory.png
-  - https://raw.githubusercontent.com/biondogs/horos/b467f295fa3579677e555fde48c7c9e7ccc04a8f/docs/media/machine-details.png
-readme: true
-platforms: [linux]
+docs_url: https://github.com/biondogs/horos/blob/0000000000000000000000000000000000000000/horos/README.md
+version: "2.2.0"
+image: https://raw.githubusercontent.com/biondogs/horos/0000000000000000000000000000000000000000/docs/media/banner.jpg
+platforms: []
 known_issues:
   - "The remote agent (horos-agentd) runs on Linux machines only; macOS and Windows machines are inventory and ssh Console only."
 capabilities:
