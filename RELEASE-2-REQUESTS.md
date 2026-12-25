@@ -5,7 +5,6 @@ R1 shipped 2026-12-17; the six items below are worked on main. Status per item i
 1. **Remote agent environment per machine.** Hermes can use it as its local connection to the machine, which removes the complex quoting and output parsing that SSH needs today.
    HNIC notes: check first what stock Hermes already offers (Machines connections: ssh/remote host agents, terminal backends, peer gateways) before building anything new.
    Status: done (M1-M7) on main. Open: the operator end-to-end pass and live rollout remain.
-   (The CI musl workflow ran green on main 2026-12-23, run 51208235326.)
 2. **Device type categories / system level**, e.g. dev, test, prod, restricted.
    HNIC notes: R1 already has `type` (production|staging|test|dev|prototype), and untagged machines are treated as production and capped at L0. R2 adds `restricted` and lets the level drive policy defaults (contact, console, agent actions).
    Status: done — `restricted` level and `store.LEVEL_DEFAULTS` on main.

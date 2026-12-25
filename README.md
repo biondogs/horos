@@ -16,7 +16,7 @@ processes and terminals on a machine through a small agent daemon — instead of
 2. **29 `hw_*` tools and an `hw` CLI:** nine inventory tools, three read-only credential tools and
    seventeen agent tools for `connected` machines, plus the operator `hw` CLI.
 3. **Remote agent (`agentd`):** an opt-in Rust daemon per machine (stats, exec, fs, proc, pty),
-   pinned by sha256, built by this repo's public CI.
+   built from the source in `agentd/` and pinned by sha256.
 4. **Skill, MCP server and guardrails:** a registered `horos:horos` skill, a stdio MCP server with
    level-aware write gates, and the ssh guard.
 
@@ -57,7 +57,12 @@ hermes plugins validate ./horos --install-deps
 env -u HOROS_E2E_REMOTE -u HOROS_E2E_KEY -u HOROS_E2E_AGENTD_BIN python3 -m e2e.run --suite smoke,parity
 ```
 
-Run `cargo test` from `agentd/` for the daemon.
+The daemon is tested and built locally too (Docker needed). This lints and tests it on Linux, then writes both Linux
+binaries and their `PINNED.json`:
+
+```sh
+e2e/build_agentd_linux.sh --test <outdir>
+```
 
 ## License
 

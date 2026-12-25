@@ -17,7 +17,7 @@ description: >-
   config.yaml through hermes config set; stores vault reference names only, never values; the vault
   session is the bw_session secret setting read through Hermes' secret route; the optional agent daemon
   (installed on a machine only on request, run by systemd or in the background) is Rust source in this
-  repo, built and attested by this repo's public CI and pinned by sha256 at install time.
+  repo that the operator builds and pins by sha256; the plugin ships and downloads no binary.
 maintainer: biondogs
 tier: community
 category: tools

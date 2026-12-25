@@ -222,7 +222,7 @@ running, and it stays when the connection ends.
 
 ## Background jobs and PTYs (M5: proc.*, pty.*)
 - **Dependencies:** `portable-pty` 0.9 and `vt100` 0.18, as the plan names. Both build for
-  `x86_64-unknown-linux-musl` with cargo-zigbuild (`e2e/build_agentd_linux.sh`) and for `aarch64-apple-darwin`, so
+  both Linux musl targets (`e2e/build_agentd_linux.sh`) and for `aarch64-apple-darwin`, so
   there is no hand-written forkpty. The runtime stays std threads: each job has one waiter thread, and each
   session has a reader thread and a waiter thread.
 - **Ownership:** jobs and sessions live in daemon-wide tables, not on a connection, so a bridge drop or a gateway

@@ -34,10 +34,10 @@ the operator allows it for that machine (off by default; no agent tool can chang
 
 - `hermes plugins validate --install-deps` at the pinned sha (stock `nousresearch/hermes-agent:latest`, 1.0.8):
   Validation passed. Dependencies pinned with upper bounds; no committed binaries: the daemon is
-  Rust source in the repo, built by the repo's public `agentd` workflow with a GitHub build attestation for the pinned
-  commit, and the operator pins the built binary by sha256; no self-update; the Desktop page stays inside the plugin SDK.
+  Rust source in the repo. The plugin neither ships nor downloads a binary (rule 17): the operator builds the daemon with
+  `e2e/build_agentd_linux.sh` and pins it by sha256; no self-update; the Desktop page stays inside the plugin SDK.
 - Security scan cautions (rule 7), all intentional:
-  - `agent_policy.py:24` (`ssh_dir_access`, `gpg_dir_access`): a **deny list** — the default policy refuses agent
+  - `agent_policy.py:25` (`ssh_dir_access`, `gpg_dir_access`): a **deny list** — the default policy refuses agent
     reads/writes of `~/.ssh` and `~/.gnupg` on managed machines.
   - `console.py:100` (`ssh_dir_access`): reads the gateway's ssh config to list Host aliases for the Console.
   - `skills/.../SKILL.md:76` (`ssh_dir_access`): the skill tells the agent those paths are refused.
@@ -46,7 +46,7 @@ the operator allows it for that machine (off by default; no agent tool can chang
   - `terminal_backend.py`: `tools.environments.base.FileFetchError` (raised from the provider's `fetch_file`).
   - `dashboard/plugin_api.py`: `hermes_cli.webapp_sign_in.cookie_gateway` (operator routes require the signed-in cookie
     leg; without it only the standalone dashboard's cookie names are read).
-- Tests: 867 unit tests run, 10 skipped, none fails. 93 daemon tests pass in CI. Real-Hermes e2e (smoke, parity):
+- Tests: 867 unit tests run, 10 skipped, none fails. 93 daemon tests pass on Linux. Real-Hermes e2e (smoke, parity):
   24 pass, 0 fail, 1 skipped.
 
 ## Screenshots

@@ -13,7 +13,7 @@ type (restricted|production|staging|test|dev|prototype), lock (none|frozen), con
 The plugin id is `horos`; the `hw` command name is unchanged.
 
 The catalog installs `horos/` (`subdir: horos`). Plugin paths here are relative to that
-directory. `agentd/`, `tests/`, `e2e/`, `.github/`, `docs/` and `upstream/` are paths in the
+directory. `agentd/`, `tests/`, `e2e/`, `docs/` and `upstream/` are paths in the
 source repository root, not part of the install.
 
 ## What Horos touches (read before installing)

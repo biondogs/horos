@@ -103,10 +103,9 @@ no TCP port, and agent tool calls reach it as argv arrays and raw bytes, never a
 - Nothing else: neither sudo nor linger nor systemd is required. Where the login has them the daemon runs always-on
   under systemd; otherwise it runs in the background (see *How it runs* below).
 
-**Pinned artifacts.** Run `cargo build --release` in the repository's `agentd/` (not shipped with the plugin).
-Linux boxes want the `x86_64-unknown-linux-musl`
-or `aarch64-unknown-linux-musl` target; setting `HOROS_AGENTD_BUILD_TAG=<tag>` at compile time appends `+<tag>` to
-the version. To make installs possible, place the pinned builds in the gateway's plugin data dir:
+**Pinned artifacts.** The plugin ships no binary: you build the daemon from its source. In a checkout of the repository
+(Docker needed), `e2e/build_agentd_linux.sh --test <outdir>` tests it and writes both Linux builds with their `PINNED.json`;
+setting `HOROS_AGENTD_BUILD_TAG=<tag>` appends `+<tag>` to the version. Place the three files in the gateway's plugin data dir:
 - `<HH>/plugin-data/horos/agentd/PINNED.json`:
   `{"version": "<version>", "targets": {"x86_64-unknown-linux-musl": {"sha256": "<sha256>", "file": "<binary name>"}}}`
 - the binaries beside it, named exactly as in `file`. A file whose bytes do not hash to its pin is refused before
