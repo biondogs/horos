@@ -23,8 +23,9 @@ source repository root, not part of the install.
   and confirm. With a vault configured, the `bw` CLI talks to your Bitwarden/Vaultwarden server. `hw report --notify`
   POSTs the report to `notify_target` only when that is set and you pass `--notify`. No telemetry, no other calls.
 - **On your machines.** `hw agent install` (and setting contact to connected on the page; you confirm first) copies the
-  `horos-agentd` binary you pinned to `~/.horos/agentd/` on the machine and starts it as a systemd unit; uninstall
-  removes both. Credential rotation (you confirm each plan) changes the login user's SSH key list and installs issued
+  `horos-agentd` binary you pinned to `~/.horos/agentd/` on the machine and starts it: as a systemd unit where the login
+  may set one up (it may turn linger on for that login, and says so), otherwise in the background, started again whenever
+  Horos connects and it is not running. Neither sudo nor linger is required. Uninstall removes all of it. Credential rotation (you confirm each plan) changes the login user's SSH key list and installs issued
   certificates on the machine, through that agent.
 - **On the gateway.** It reads the gateway's ssh config (Host aliases) and the keys ssh uses; it writes its own data
   dir (inventory, health, audit log, plans, certificates). Binding a profile edits that profile's `config.yaml` through
@@ -142,7 +143,7 @@ CLI (`hw <command>`): `list` (`--board --type --watched yes|no --contact`), `add
 (`--id --type --vault --contact`), `retire`, `type`, `lock`, `watch <machine> on|off`, `contact`, `report`
 (`--format md|json`, `--notify`), `ssh <machine> [allow|block]` (no value prints the current one; no tool), `import <file>`, `migrate-contact` (`--write`), `console <machine>`
 (`--kind ssh|url --ssh-alias --url`; no tool), `agent <install|upgrade|uninstall|status|policy|log> <machine>`
-(`--yes`, `--unit auto|user|system`, `--force-forget` on uninstall; `--preset observe|operate|full` or `--file PATH`
+(`--yes`, `--unit auto|user|system|background`, `--force-forget` on uninstall; `--preset observe|operate|full` or `--file PATH`
 on policy; `--lines N` on log; CLI and dashboard routes only, no tool), `bindings`, `bind <profile> <machine>`,
 `unbind <profile>` (see *Bound agents*), `discover`, `probe <machine>`. The CLI is the operator
 path: it may set `restricted`, raise contact on restricted machines and set `connected` (only once an agent is
@@ -523,7 +524,8 @@ Live check (C14): `tests/fixtures/sshd/run.sh "<dir>"` builds a disposable sshd 
 In Bash, `source "<dir>/env.sh"` then `python3 -m unittest tests.test_console.C14Live`; tear down with
 `docker rm -f "$HOROS_SSHD_NAME"`. Production argv stays exactly `["ssh","--",alias]` (C1).
 Browser check: `tests/harness/serve.py` + `tests/harness/browser_session.py` (headless Chromium over CDP).
-Daemon tests: `cargo test` in `agentd/`.
+Daemon tests: `cargo test` in `agentd/`. With `HOROS_E2E_AGENTD_BIN=<x86_64-linux build>`, `tests/test_agent_lifecycle.py` also
+runs the real daemon in background mode over ssh, on a fixture login with no systemd, sudo or linger.
 
 End-to-end verification: see e2e/README.md
 

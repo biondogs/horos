@@ -3,8 +3,8 @@ title: Horos
 repo: https://github.com/biondogs/horos
 sha: "cb66e0b7bd643c62f80f8666550e660b01153188"
 subdir: horos
-version: "2.1.0"
-description: "Hardware inventory for agents: one YAML register of machines (board, type, lock, contact policy, health, vault references), an inventory page, a Console, hw_* tools and an hw CLI. Disclosure - ssh from the gateway to inventory machines only as each machine's contact policy allows (default never); on request installs and removes a small daemon (horos-agentd, systemd unit under ~/.horos/agentd) on a machine; reads the gateway's ssh config; optional Bitwarden/Vaultwarden via the bw CLI with BW_SESSION read through Hermes' secret route, storing reference names only; credential rotation changes the machine login user's SSH key list after you confirm a plan; binding a profile edits that profile's config.yaml; background health scheduler, one bridge per connected machine and ssh-cert renewal; notify POSTs a report only when notify_target is set and --notify is passed; no telemetry."
+version: "2.2.0"
+description: "Hardware inventory for agents: one YAML register of machines (board, type, lock, contact policy, health, vault references), an inventory page, a Console, hw_* tools and an hw CLI. Disclosure - ssh from the gateway to inventory machines only as each machine's contact policy allows (default never); on request installs and removes a small daemon (horos-agentd in ~/.horos/agentd, run by systemd or in the background) on a machine; reads the gateway's ssh config; optional Bitwarden/Vaultwarden via the bw CLI with BW_SESSION read through Hermes' secret route, storing reference names only; credential rotation changes the machine login user's SSH key list after you confirm a plan; binding a profile edits that profile's config.yaml; background health scheduler, one bridge per connected machine and ssh-cert renewal; notify POSTs a report only when notify_target is set and --notify is passed; no telemetry."
 maintainer: biondogs
 tier: community
 category: tools

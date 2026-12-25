@@ -20,7 +20,7 @@ maintainer: biondogs
 tier: community
 category: tools
 requires_hermes: ">=1.0.0"
-version: "2.1.0"
+version: "2.2.0"
 image: https://raw.githubusercontent.com/biondogs/horos/f77a7037de97d729129bca80e5292e3b67fe80d6/docs/media/banner.jpg
 platforms: []
 capabilities:

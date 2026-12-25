@@ -100,9 +100,8 @@ no TCP port, and agent tool calls reach it as argv arrays and raw bytes, never a
 - Linux: v1 supports `x86_64` and `aarch64` (static musl builds); any other `uname -sm` fails before upload.
 - ssh from the gateway as the login user, with the record's `console.ssh_alias` a literal `Host` in the ssh config
   the gateway reads (step 3).
-- A unit to run under: a systemd **user** unit needs linger for the ssh user (`sudo loginctl enable-linger <user>`);
-  otherwise a **system** unit `horos-agentd-<user>.service` with `User=<user>`, installed via passwordless sudo.
-  Neither works and the install fails with `needs linger or passwordless sudo`.
+- Nothing else: neither sudo nor linger nor systemd is required. Where the login has them the daemon runs always-on
+  under systemd; otherwise it runs in the background (see *How it runs* below).
 
 **Pinned artifacts.** Run `cargo build --release` in the repository's `agentd/` (not shipped with the plugin).
 Linux boxes want the `x86_64-unknown-linux-musl`
@@ -115,8 +114,8 @@ the version. To make installs possible, place the pinned builds in the gateway's
 
 **Install, upgrade, uninstall and status**, per machine, from the gateway host:
 ```
-hermes hw agent install <machine> [--unit auto|user|system] [--yes]
-hermes hw agent upgrade <machine> [--unit auto|user|system] [--yes]
+hermes hw agent install <machine> [--unit auto|user|system|background] [--yes]
+hermes hw agent upgrade <machine> [--unit auto|user|system|background] [--yes]
 hermes hw agent uninstall <machine> [--force-forget] [--yes]
 hermes hw agent status <machine>
 ```
@@ -133,9 +132,24 @@ the record and pushes it to the running daemon; a frozen or no-access machine st
 actions are routes: `GET /api/plugins/horos/machines/<id>/agent/policy` (current policy, the level's default and
 whether they differ) and `PUT .../agent/policy` with `{policy | preset, confirm: true}`, signed-in session only.
 
-Unit choice: `auto` picks a per-user unit when linger is on for the ssh user (`loginctl show-user <user> -p
-Linger` reads `Linger=yes`), else a system unit when that user has passwordless sudo, else the install fails
-with `needs linger or passwordless sudo`. `--unit user|system` forces one. After an uninstall the record's contact
+**How it runs.** `--unit auto` tries three ways in this order and keeps the first that really starts:
+1. `user`: a systemd user unit, when linger is on for the ssh user (`loginctl show-user <user> -p Linger` reads
+   `Linger=yes`) or the login may turn it on itself. If the install turned it on, it says so.
+2. `system`: the unit `horos-agentd-<user>.service` with `User=<user>`, when that user has passwordless sudo.
+3. `background`: no unit. The install starts the daemon, and after that each Horos connection starts it if it is not running.
+
+`--unit user|system|background` forces one: it does not fall back, and fails with its own error. An upgrade with `auto`
+keeps the way the machine runs now. To change it, name the new one: `hermes hw agent upgrade <machine> --unit background`.
+
+In `background` mode:
+- After a reboot or a crash the daemon starts at the next Horos connection, not at boot. Horos keeps a connection to every
+  connected machine, so that is normally within its reconnect delay (up to 5 minutes).
+- There are no stats for the time it was not running.
+- On a machine with `KillUserProcesses=yes` in `logind.conf` it is stopped at logout, along with any background jobs it
+  runs. It starts again at the next connection.
+- If it does not start, the bridge names `~/.horos/agentd/hosts/<hostname>/log/background.log` and quotes its last line.
+
+After an uninstall the record's contact
 drops to `on-request`; `--force-forget` drops the agent block even when the box cannot be reached.
 
 **What the operator sees on a connected machine.** The page's health column reads `up` while the daemon's
@@ -167,7 +181,8 @@ degraded machine exports `horos_machine_up 0`).
 - Decommission: leave `connected` on the page, retire the machine, or `hermes hw agent uninstall <machine> --yes`.
   Then verify nothing is left on the node: the unit file is gone (`~/.config/systemd/user/horos-agentd.service`
   for a user unit, `/etc/systemd/system/horos-agentd-<user>.service` for a system unit), `~/.horos` is gone,
-  the socket is gone (`$XDG_RUNTIME_DIR/horos-agentd.sock`, else `/tmp/horos-agentd-<uid>/agentd.sock`) and
+  the socket is gone (`$XDG_RUNTIME_DIR/horos-agentd.sock`, else `/tmp/horos-agentd-<uid>/agentd.sock`; in background mode
+  the whole directory `/tmp/horos-agentd-<uid>`) and
   no `horos-agentd` process runs. On a shared home the binary version dir stays while another host refs it.
 
 ## Credentials (R2-03)

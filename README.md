@@ -31,8 +31,8 @@ Inventory page · operator Console · 29 `hw_*` tools · `hw` CLI · skill + MCP
 - **Network:** ssh from the gateway to inventory machines only, and only as each machine's
   `contact` allows (`never` is the default). Optional `bw` calls to your Bitwarden/Vaultwarden
   server. `hw report --notify` POSTs to `notify_target` only when set and passed. No telemetry.
-- **On your machines:** `hw agent install` copies the pinned `horos-agentd` binary and starts a
-  systemd unit (you confirm); credential rotation changes the login user's SSH key list.
+- **On your machines:** `hw agent install` copies the pinned `horos-agentd` binary and starts it (you
+  confirm), under systemd or, without linger or sudo, in the background; credential rotation changes the login user's SSH key list.
 - **On the gateway:** reads the ssh config and the keys ssh uses; writes its own data dir;
   binding a profile edits that profile's `config.yaml` through `hermes config set`.
 - **Secrets:** vault reference names only, never values; the `bw` session is the `bw_session`
