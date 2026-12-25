@@ -57,6 +57,7 @@ jobs:
           "./$out" self-test --expect-sha256 "$sha"
           docker run --rm -v "$PWD:/w:ro" centos:7 "/w/$out" self-test --expect-sha256 "$sha"
       - uses: actions/attest-build-provenance@v2
+        if: ${{ !github.event.repository.private }} # needs a public repo, and then id-token and attestations: write
         with:
           subject-path: agentd/horos-agentd-${{ matrix.target }}
       - uses: actions/upload-artifact@v4
