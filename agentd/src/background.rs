@@ -5,18 +5,22 @@
 use crate::host::{self, Host};
 use crate::runner;
 use crate::service::UnitKind;
-use nix::fcntl::{fcntl, FcntlArg, FdFlag, Flock, FlockArg};
+use nix::errno::Errno;
+use nix::fcntl::{fcntl, open, FcntlArg, FdFlag, Flock, FlockArg, OFlag};
 use nix::sys::signal::{kill, Signal};
+use nix::sys::socket::{connect, socket, AddressFamily, SockFlag, SockType, UnixAddr};
 use nix::sys::stat::{umask, Mode};
-use nix::unistd::{getuid, setsid, Pid};
+use nix::unistd::{getpid, getuid, read, setsid, write, Pid};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
-use std::os::fd::{BorrowedFd, RawFd};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -24,6 +28,8 @@ use std::time::{Duration, Instant};
 pub const START_DEADLINE: Duration = Duration::from_secs(30);
 const STOP_GRACE: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(5);
+/// Longer than a bridge holds the lock: waiting for a helper that starts, stopping it and starting another.
+const LOCK_DEADLINE: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(50);
 const LOG_MAX: u64 = 1024 * 1024;
 const QUOTE_MAX: usize = 300;
@@ -33,6 +39,21 @@ const TICKS_PER_S: u64 = 100;
 
 /// The right to start or stop the helper. Dropping it lets the next one in.
 pub struct Lock(Flock<File>);
+
+pub enum NoLock {
+    /// Somebody else kept it for longer than any start or install takes.
+    Busy(String),
+    /// The socket directory cannot be used, so no bridge starts a helper there either.
+    Unusable(String),
+}
+
+impl NoLock {
+    pub fn why(self) -> String {
+        match self {
+            NoLock::Busy(why) | NoLock::Unusable(why) => why,
+        }
+    }
+}
 
 /// This login on this host: its state directory and its background socket directory.
 pub struct Site {
@@ -45,6 +66,14 @@ pub struct Site {
 struct Process {
     pid: i32,
     start: u64,
+}
+
+#[derive(PartialEq)]
+enum Role {
+    Helper,
+    /// It has given its memory back, but its last threads still end.
+    Ending,
+    Other,
 }
 
 struct Stat {
@@ -65,8 +94,38 @@ fn stat(pid: i32) -> Option<Stat> {
     Some(Stat { name: text[open + 1..close].to_string(), start, is_over: matches!(state, "Z" | "X") && threads <= 1 })
 }
 
+/// What a try to connect finds. Busy: somebody listens there, but its queue is full.
+enum Answer {
+    Open(UnixStream),
+    Busy,
+    Nobody,
+}
+
+/// Connects without waiting: a helper that hangs with a full queue would hold a plain `connect` for ever.
+pub fn dial(path: &Path) -> io::Result<UnixStream> {
+    let stream = UnixStream::from(socket(AddressFamily::Unix, SockType::Stream, SockFlag::empty(), None)?);
+    fcntl(&stream, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    stream.set_nonblocking(true)?;
+    connect(stream.as_raw_fd(), &UnixAddr::new(path)?)?;
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+/// Whether a daemon that a unit started from this home (`<bin> run`) runs here, whatever socket it listens on.
+pub fn unit_daemon_runs(host: &Host) -> bool {
+    let ours = host.home.join(".horos/agentd");
+    let is_one = |dir: PathBuf| {
+        let line = fs::read(dir.join("cmdline")).unwrap_or_default();
+        line.ends_with(b"\0run\0")
+            && line.split(|b| *b == 0).any(|arg| Path::new(OsStr::from_bytes(arg)).starts_with(&ours))
+            && fs::metadata(&dir).is_ok_and(|m| m.uid() == host.uid)
+    };
+    let numbered = |e: &fs::DirEntry| e.file_name().as_bytes().iter().all(u8::is_ascii_digit);
+    fs::read_dir("/proc").into_iter().flatten().flatten().filter(numbered).any(|e| is_one(e.path()))
+}
+
 impl Process {
-    /// Alive, and the very process that was recorded: same start time, owner and program.
+    /// Alive, and the very process that was recorded: same start time, owner and program name.
     fn is_alive(&self, uid: u32) -> bool {
         let owned = fs::metadata(format!("/proc/{}", self.pid)).is_ok_and(|m| m.uid() == uid);
         owned && stat(self.pid).is_some_and(|s| s.start == self.start && s.name == PROCESS_NAME && !s.is_over)
@@ -93,7 +152,7 @@ impl Site {
         host::read_mode(&self.state_dir)
     }
 
-    fn is_background(&self) -> bool {
+    pub fn is_background(&self) -> bool {
         self.mode() == Some(UnitKind::Background)
     }
 
@@ -134,11 +193,29 @@ impl Site {
         Err(format!("refusing the socket directory {}: {why}", dir.display()))
     }
 
-    fn connect(&self) -> Result<Option<UnixStream>, String> {
-        Ok(if self.socket_dir_is_private()? { UnixStream::connect(self.socket()).ok() } else { None })
+    fn knock(&self) -> Result<Answer, String> {
+        if !self.socket_dir_is_private()? {
+            return Ok(Answer::Nobody);
+        }
+        Ok(match dial(&self.socket()) {
+            Ok(stream) => Answer::Open(stream),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Answer::Busy,
+            Err(_) => Answer::Nobody,
+        })
     }
 
-    pub fn lock(&self) -> Result<Lock, String> {
+    /// A connection to the helper, waiting for a busy one until `deadline`.
+    fn connect(&self, deadline: Instant) -> Result<Option<UnixStream>, String> {
+        loop {
+            match self.knock()? {
+                Answer::Open(stream) => return Ok(Some(stream)),
+                Answer::Busy if Instant::now() < deadline => sleep(POLL),
+                Answer::Busy | Answer::Nobody => return Ok(None),
+            }
+        }
+    }
+
+    pub fn lock(&self) -> Result<Lock, NoLock> {
         loop {
             if let Some(lock) = self.lock_while(|| true)? {
                 return Ok(lock);
@@ -148,22 +225,32 @@ impl Site {
 
     /// Waits for the lock for as long as `wanted` holds. Uninstall removes the lock file with its directory, so a lock on
     /// a file that is no longer the one at the path is worth nothing and is taken again.
-    fn lock_while(&self, wanted: impl Fn() -> bool) -> Result<Option<Lock>, String> {
+    fn lock_while(&self, wanted: impl Fn() -> bool) -> Result<Option<Lock>, NoLock> {
         let (dir, path) = (self.socket_dir(), self.lock_file());
-        let failed = |e: io::Error| format!("{}: {e}", path.display());
+        let failed = |e: io::Error| NoLock::Unusable(format!("{}: {e}", path.display()));
+        let started = Instant::now();
         while wanted() {
-            if !self.socket_dir_is_private()? {
+            if !self.socket_dir_is_private().map_err(NoLock::Unusable)? {
                 match DirBuilder::new().mode(0o700).create(&dir) {
-                    Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(format!("{}: {e}", dir.display())),
+                    Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(NoLock::Unusable(format!("{}: {e}", dir.display()))),
                     _ => continue,
                 }
             }
-            let file = match OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&path) {
+            let no_link = OFlag::O_NOFOLLOW.bits();
+            let file = match OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).custom_flags(no_link).open(&path) {
                 Ok(file) => file,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(failed(e)),
             };
-            let lock = Lock(Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, e)| failed(e.into()))?);
+            let lock = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+                Ok(lock) => Lock(lock),
+                Err((_, Errno::EWOULDBLOCK)) if started.elapsed() < LOCK_DEADLINE => {
+                    sleep(POLL);
+                    continue;
+                }
+                Err((_, Errno::EWOULDBLOCK)) => return Err(NoLock::Busy(format!("another start, install or uninstall still holds {}", path.display()))),
+                Err((_, e)) => return Err(failed(e.into())),
+            };
             let held = lock.0.metadata().map_err(failed)?;
             if !fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino())) {
                 continue;
@@ -187,7 +274,20 @@ impl Site {
         let text = fs::read_to_string(self.pid_file()).ok()?;
         let (pid, start) = text.trim().split_once(' ')?;
         let process = Process { pid: pid.parse().ok().filter(|p| *p > 1)?, start: start.parse().ok()? };
-        process.is_alive(self.uid).then_some(process)
+        (process.is_alive(self.uid) && self.role(&process) != Role::Other).then_some(process)
+    }
+
+    /// What the process does, by its command line. The name alone is not proof: anyone can call a program horos-agentd.
+    fn role(&self, process: &Process) -> Role {
+        let line = fs::read(format!("/proc/{}/cmdline", process.pid)).unwrap_or_default();
+        let ours = [b"\0run\0--socket\0", self.socket().as_os_str().as_bytes(), b"\0"].concat();
+        if line.is_empty() {
+            Role::Ending
+        } else if line.ends_with(&ours) {
+            Role::Helper
+        } else {
+            Role::Other
+        }
     }
 
     pub fn has_record(&self) -> bool {
@@ -200,7 +300,9 @@ impl Site {
             if !process.is_alive(self.uid) {
                 return Ok(());
             }
-            let _ = kill(Pid::from_raw(process.pid), signal);
+            if self.role(process) == Role::Helper {
+                let _ = kill(Pid::from_raw(process.pid), signal);
+            }
             let sent = Instant::now();
             while process.is_alive(self.uid) && sent.elapsed() < grace {
                 sleep(POLL);
@@ -218,8 +320,8 @@ impl Site {
             self.stop(&process)?;
         }
         let _ = fs::remove_file(self.pid_file());
-        match self.connect() {
-            Ok(Some(_)) => Err(format!("a helper that {} does not name still answers on {}", self.pid_file().display(), self.socket().display())),
+        match self.knock() {
+            Ok(Answer::Open(_) | Answer::Busy) => Err(format!("a helper that {} does not name still answers on {}", self.pid_file().display(), self.socket().display())),
             _ => Ok(()),
         }
     }
@@ -230,18 +332,19 @@ impl Site {
         if !self.is_background() {
             return Ok(None);
         }
-        if let Some(stream) = self.connect()? {
+        let deadline = Instant::now() + START_DEADLINE;
+        if let Some(stream) = self.connect(deadline)? {
             return Ok(Some(stream));
         }
-        let Some(lock) = self.lock_while(|| self.is_background())? else { return Ok(None) };
-        if let Some(stream) = self.connect()? {
+        let Some(lock) = self.lock_while(|| self.is_background()).map_err(NoLock::why)? else { return Ok(None) };
+        if let Some(stream) = self.connect(deadline)? {
             return Ok(Some(stream)); // another bridge started it while this one waited for the lock
         }
         if let Some(process) = self.recorded() {
             // Its bridge may have been killed while it was starting. Past the deadline it has lost its socket.
             let waited = Instant::now();
             while process.is_alive(self.uid) && process.age().max(waited.elapsed()) < START_DEADLINE {
-                if let Some(stream) = self.connect()? {
+                if let Some(stream) = self.connect(Instant::now())? {
                     return Ok(Some(stream));
                 }
                 sleep(POLL);
@@ -251,7 +354,7 @@ impl Site {
         let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
         match self.start(&exe, &lock) {
             Ok(stream) => Ok(Some(stream)),
-            Err(why) => self.connect().ok().flatten().map(Some).ok_or(why),
+            Err(why) => self.connect(Instant::now()).ok().flatten().map(Some).ok_or(why),
         }
     }
 
@@ -266,38 +369,37 @@ impl Site {
         keep_open_files_here();
         let mut cmd = Command::new(bin);
         cmd.args(["run", "--socket"]).arg(&socket).current_dir(&self.home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
-        let mut child = detach(&mut cmd).spawn().map_err(|e| format!("cannot start {}: {e}", bin.display()))?;
+        let record = CString::new(self.pid_file().as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        let mut child = detach(&mut cmd, record).spawn().map_err(|e| failed(format!("cannot start {}: {e}", bin.display())))?;
         let started = Instant::now();
-        let pid = child.id() as i32;
-        let recorded = stat(pid).ok_or_else(|| format!("/proc/{pid} cannot be read")).and_then(|s| {
-            let line = format!("{pid} {}\n", s.start);
-            host::replace_file(&self.pid_file(), &line).map_err(|e| format!("{}: {e}", self.pid_file().display()))?;
-            Ok(Process { pid, start: s.start })
-        });
-        let process = match recorded {
-            Ok(process) => process,
-            Err(why) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(why);
-            }
-        };
         let what = loop {
-            if let Ok(stream) = UnixStream::connect(&socket) {
-                return Ok(stream);
+            match self.knock() {
+                Ok(Answer::Open(stream)) => return Ok(stream),
+                Ok(Answer::Busy | Answer::Nobody) => {}
+                Err(why) => {
+                    self.end(&mut child);
+                    break why;
+                }
             }
             if let Ok(Some(status)) = child.try_wait() {
                 break format!("the helper ended before it answered ({status})");
             }
             if started.elapsed() > START_DEADLINE {
-                let _ = self.stop(&process);
-                let _ = child.wait();
+                self.end(&mut child);
                 break format!("the helper did not answer within {}s", START_DEADLINE.as_secs());
             }
             sleep(POLL);
         };
         let _ = fs::remove_file(self.pid_file());
         Err(failed(what))
+    }
+
+    fn end(&self, child: &mut Child) {
+        if let Some(process) = self.recorded() {
+            let _ = self.stop(&process);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// The helper's stderr, and where this start's part of it begins.
@@ -339,14 +441,41 @@ fn keep_open_files_here() {
     }
 }
 
-/// A session of its own, so the end of the ssh session does not reach the helper, and private files.
-fn detach(cmd: &mut Command) -> &mut Command {
-    // SAFETY: setsid and umask are async-signal-safe, so they may run between fork and exec.
+/// A session of its own, so the end of the ssh session does not reach the helper, and private files. The helper writes its
+/// own record before it runs: until then it shares the bridge's lock, so even when the bridge is killed at this moment,
+/// whoever gets the lock next finds the record.
+fn detach(cmd: &mut Command, record: CString) -> &mut Command {
+    // SAFETY: only async-signal-safe calls and no allocation, so this may run between fork and exec.
     unsafe {
-        runner::unblock_signals(cmd).pre_exec(|| {
+        runner::unblock_signals(cmd).pre_exec(move || {
             setsid()?;
             umask(Mode::from_bits_truncate(0o077));
-            Ok(())
+            record_self(&record)
         })
     }
+}
+
+fn record_self(path: &CStr) -> io::Result<()> {
+    let mut buf = [0u8; 1024];
+    // Not /proc/self/stat: qemu's user emulation makes that one up, with a start time that is a little off.
+    let mut stat = [0u8; 64];
+    write!(&mut stat[..], "/proc/self/task/{}/stat\0", getpid())?;
+    let stat = CStr::from_bytes_until_nul(&stat).map_err(|_| ErrorKind::InvalidData)?;
+    let len = read(open(stat, OFlag::O_RDONLY | OFlag::O_CLOEXEC, Mode::empty())?, &mut buf)?;
+    let (pid, start) = pid_and_start(&buf[..len]).ok_or(ErrorKind::InvalidData)?;
+    let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_CLOEXEC;
+    let file = open(path, flags, Mode::from_bits_truncate(0o600))?;
+    for part in [pid, b" ", start, b"\n"] {
+        if write(&file, part)? != part.len() {
+            return Err(ErrorKind::WriteZero.into());
+        }
+    }
+    Ok(())
+}
+
+/// The first and the 22nd field of /proc/<pid>/stat. The program's name, in parentheses, may hold spaces.
+fn pid_and_start(stat: &[u8]) -> Option<(&[u8], &[u8])> {
+    let after_name = &stat[stat.iter().rposition(|b| *b == b')')? + 1..];
+    let start = after_name.split(|b| *b == b' ').filter(|f| !f.is_empty()).nth(19)?;
+    Some((stat.split(|b| *b == b' ').next()?, start))
 }

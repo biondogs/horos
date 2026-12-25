@@ -1,6 +1,6 @@
 use horos_agentd::state::{Daemon, Options, VERSION};
 use horos_agentd::background::Site;
-use horos_agentd::service::{UnitChoice, UnitKind};
+use horos_agentd::service::UnitChoice;
 use horos_agentd::{bridge, install, selftest, server};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -88,7 +88,7 @@ fn main() -> ExitCode {
     match Cli::parse().cmd {
         // A unit file shared through the home may outlive this host's switch to background mode. Exit 0, so that
         // Restart=on-failure leaves the unit stopped.
-        Cmd::Run { socket: None, .. } if Site::here().is_ok_and(|s| s.mode() == Some(UnitKind::Background)) => {
+        Cmd::Run { socket: None, .. } if Site::here().is_ok_and(|s| s.is_background()) => {
             eprintln!("horos-agentd: this host runs in background mode, where the bridge starts the helper; nothing to do");
             ExitCode::SUCCESS
         }

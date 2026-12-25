@@ -9,6 +9,7 @@ use clap::ValueEnum;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -56,6 +57,10 @@ pub enum Manager {
 }
 
 fn exec(argv: &[&str], stdin: Option<Vec<u8>>, runtime_dir: Option<&Path>) -> Result<(), String> {
+    output(argv, stdin, runtime_dir).map(drop)
+}
+
+fn output(argv: &[&str], stdin: Option<Vec<u8>>, runtime_dir: Option<&Path>) -> Result<Vec<u8>, String> {
     let (program, args) = argv.split_first().expect("argv is never empty");
     let path = probe::which(program).ok_or_else(|| format!("{program} not found on PATH"))?;
     let mut cmd = Command::new(path);
@@ -63,10 +68,11 @@ fn exec(argv: &[&str], stdin: Option<Vec<u8>>, runtime_dir: Option<&Path>) -> Re
     if let Some(dir) = runtime_dir {
         cmd.env("XDG_RUNTIME_DIR", dir);
     }
-    let limits = Limits { timeout: CMD_TIMEOUT, max_output: 4096, spool: None };
+    let limits = Limits { timeout: CMD_TIMEOUT, max_output: 64 * 1024, spool: None };
     let out = runner::run(cmd, stdin, &limits).map_err(|e| format!("`{}`: {e}", argv.join(" ")))?;
     if out.exit_code() == Some(0) {
-        return Ok(());
+        let whole = !out.stdout.truncated();
+        return whole.then_some(out.stdout.head).ok_or_else(|| format!("`{}` printed too much", argv.join(" ")));
     }
     let how = out.exit_code().map_or_else(|| "killed or timed out".to_string(), |c| format!("exit {c}"));
     Err(format!("`{}` failed ({how}): {}", argv.join(" "), String::from_utf8_lossy(&out.stderr.head).trim()))
@@ -156,16 +162,60 @@ impl Manager {
         }
     }
 
-    pub fn write_unit(&self, unit: &Unit, content: &str) -> Result<(), String> {
+    /// The unit file's bytes; `None` when there is no file. Sudo reads a system unit that only root may read.
+    pub fn read_unit(&self, unit: &Unit) -> Result<Option<Vec<u8>>, String> {
+        match (fs::read(&unit.path), self, unit.kind) {
+            (Ok(bytes), ..) => Ok(Some(bytes)),
+            (Err(e), ..) if e.kind() == ErrorKind::NotFound => Ok(None),
+            (Err(e), Manager::Systemd, UnitKind::System) if e.kind() == ErrorKind::PermissionDenied => {
+                output(&["sudo", "-n", "cat", "--", &unit.path.to_string_lossy()], None, None).map(Some)
+            }
+            (Err(e), ..) => Err(format!("{}: {e}", unit.path.display())),
+        }
+    }
+
+    pub fn write_unit(&self, unit: &Unit, content: &[u8]) -> Result<(), String> {
         match (self, unit.kind) {
             (Manager::Systemd, UnitKind::System) => {
                 let path = unit.path.to_string_lossy();
-                exec(&["sudo", "-n", "tee", &path], Some(content.as_bytes().to_vec()), None)
+                exec(&["sudo", "-n", "tee", &path], Some(content.to_vec()), None)
             }
             _ => {
                 let dir = unit.path.parent().expect("unit paths have a parent");
                 fs::create_dir_all(dir).and_then(|()| fs::write(&unit.path, content)).map_err(|e| format!("{}: {e}", unit.path.display()))
             }
+        }
+    }
+
+    /// On a shared home the user unit is one file for every node. Whether systemd skips it on this one: a condition, so it
+    /// holds whatever version of the daemon the unit starts.
+    pub fn is_skipped_here(&self, unit: &Unit, host: &Host) -> bool {
+        skip_file(unit, host).exists()
+    }
+
+    pub fn skip_here(&self, unit: &Unit, host: &Host, skip: bool) -> Result<(), String> {
+        if skip == self.is_skipped_here(unit, host) {
+            return Ok(());
+        }
+        let file = skip_file(unit, host);
+        let dir = file.parent().expect("it lies in the unit's drop-in directory");
+        if skip {
+            let text = format!("[Unit]\nConditionHost=!{}\n", host.hostname);
+            fs::create_dir_all(dir).and_then(|()| fs::write(&file, text)).map_err(|e| format!("{}: {e}", file.display()))?;
+        } else {
+            fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let _ = fs::remove_dir(dir);
+        }
+        if let (Manager::Systemd, Err(e)) = (self, self.reload(unit, host)) {
+            eprintln!("horos-agentd: {e}"); // no user manager runs here: the next one reads the file
+        }
+        Ok(())
+    }
+
+    fn reload(&self, unit: &Unit, host: &Host) -> Result<(), String> {
+        match self {
+            Manager::Stub(_) => Ok(()),
+            Manager::Systemd => systemctl(unit.kind, host, &["daemon-reload"]),
         }
     }
 
@@ -185,6 +235,7 @@ impl Manager {
     /// Stops the service; `disable` also removes its enable link (skipped while other hosts share a user unit).
     pub fn deactivate(&self, unit: &Unit, host: &Host, disable: bool) -> Result<(), String> {
         match self {
+            Manager::Stub(dir) if dir.join("fail-stop").exists() => Err("stub: fail-stop is set".into()),
             Manager::Stub(dir) => stop_stub(dir, host),
             Manager::Systemd if disable => systemctl(unit.kind, host, &["disable", "--now", &unit.name]),
             Manager::Systemd => systemctl(unit.kind, host, &["stop", &unit.name]),
@@ -192,6 +243,10 @@ impl Manager {
     }
 
     pub fn remove_unit(&self, unit: &Unit, host: &Host) -> Result<(), String> {
+        for skip in fs::read_dir(drop_ins(unit)).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(SKIP_PREFIX)) {
+            fs::remove_file(skip.path()).map_err(|e| format!("{}: {e}", skip.path().display()))?;
+        }
+        let _ = fs::remove_dir(drop_ins(unit));
         match (self, unit.kind) {
             (Manager::Systemd, UnitKind::System) => {
                 let path = unit.path.to_string_lossy();
@@ -212,6 +267,16 @@ impl Manager {
             }
         }
     }
+}
+
+const SKIP_PREFIX: &str = "not-on-";
+
+fn drop_ins(unit: &Unit) -> PathBuf {
+    unit.path.with_file_name(format!("{}.d", unit.name))
+}
+
+fn skip_file(unit: &Unit, host: &Host) -> PathBuf {
+    drop_ins(unit).join(format!("{SKIP_PREFIX}{}.conf", host.hostname))
 }
 
 fn stub_files(dir: &Path, host: &Host) -> (PathBuf, PathBuf) {

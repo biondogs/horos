@@ -2,14 +2,13 @@
 //! exists. Layout: `<home>/.horos/agentd/<ver>-<sha8>/horos-agentd` (shared, refcounted) and
 //! `<home>/.horos/agentd/hosts/<hostname>/` with a `version` ref naming the version dir this host runs.
 
-use crate::background::{Lock, Site, START_DEADLINE};
+use crate::background::{self, Lock, NoLock, Site, START_DEADLINE};
 use crate::host::{self, Host};
 use crate::service::{self, Manager, Unit, UnitChoice, UnitKind};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -66,7 +65,7 @@ fn other_refs(hosts: &Path, me: &str) -> Vec<String> {
 
 fn wait_for_socket(socket: &Path) -> Result<(), String> {
     let deadline = Instant::now() + START_DEADLINE;
-    while UnixStream::connect(socket).is_err() {
+    while background::dial(socket).is_err() {
         if Instant::now() > deadline {
             return Err(format!("the daemon socket {} did not appear within {}s", socket.display(), START_DEADLINE.as_secs()));
         }
@@ -82,15 +81,53 @@ fn check_bin_path(bin: &Path) -> Result<(), String> {
 }
 
 /// Stops a unit. A user manager that is gone took its services with it, so failing to reach it matters only while the
-/// daemon still answers.
+/// daemon still runs.
 fn stop_unit(manager: &Manager, unit: &Unit, host: &Host, disable: bool) -> Result<(), String> {
     manager.deactivate(unit, host, disable).or_else(|e| {
-        if UnixStream::connect(host::socket_path(Some(unit.kind), host.uid)).is_ok() {
+        if background::unit_daemon_runs(host) {
             return Err(e);
         }
         eprintln!("horos-agentd: {e}");
         Ok(())
     })
+}
+
+/// The lock that bridges, installs and uninstalls share, taken before any state is read. A login whose socket directory
+/// cannot be used gets none: background mode is out then, and the ways that need no such directory still work.
+fn lock_host(site: &Site) -> Result<Option<Lock>, String> {
+    match site.lock() {
+        Ok(lock) => Ok(Some(lock)),
+        Err(NoLock::Busy(why)) => Err(why),
+        Err(NoLock::Unusable(why)) => {
+            eprintln!("horos-agentd: {why}");
+            Ok(None)
+        }
+    }
+}
+
+/// On a shared home the user unit file stays for the other hosts. When the version it starts was removed, it gets the
+/// version of a host that still has one, first of those that run it as a unit.
+fn point_unit_at_a_kept_version(manager: &Manager, host: &Host, layout: &Layout) -> Result<(), String> {
+    let unit = manager.unit(UnitKind::User, host).expect("a user unit has a file");
+    let Some(text) = manager.read_unit(&unit)? else { return Ok(()) };
+    let text = String::from_utf8_lossy(&text).into_owned();
+    let bin = text.lines().find_map(|l| l.strip_prefix("ExecStart=")?.strip_suffix(" run")).map(Path::new);
+    if !bin.is_some_and(|b| b.starts_with(&layout.agentd) && !b.exists()) {
+        return Ok(());
+    }
+    let mut kept: Vec<(bool, PathBuf)> = fs::read_dir(&layout.hosts)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name() != host.hostname.as_str())
+        .filter_map(|e| Some((host::read_mode(&e.path()) == Some(UnitKind::Background), layout.agentd.join(read_ref(&e.path())?).join(BIN_NAME))))
+        .filter(|(_, bin)| bin.exists())
+        .collect();
+    kept.sort();
+    match kept.first() {
+        Some((_, bin)) => manager.write_unit(&unit, service::render(UnitKind::User, bin, host, None).as_bytes()),
+        None => Ok(()),
+    }
 }
 
 /// One run of `install`: what goes in place, and what it replaces.
@@ -101,17 +138,27 @@ struct Install {
     layout: Layout,
     /// How this host ran the daemon until now, and the unit file it had if that way has already been taken down.
     was: Option<UnitKind>,
-    taken_down: Option<String>,
-    /// Held from the first touch of background mode to the end, so no bridge starts a helper meanwhile.
+    taken_down: Option<Vec<u8>>,
+    /// Held to the end, so no bridge starts a helper meanwhile and no other install or uninstall runs.
     lock: Option<Lock>,
 }
 
 impl Install {
     fn hold_lock(&mut self) -> Result<(), String> {
         if self.lock.is_none() {
-            self.lock = Some(self.site.lock()?);
+            self.lock = Some(self.site.lock().map_err(NoLock::why)?);
         }
         Ok(())
+    }
+
+    /// A user unit file that is there belongs to other hosts on this home unless this one runs in that way. Its daemon must
+    /// not run here beside ours, now or after the next login.
+    fn keep_user_unit_out(&self, out: bool) -> Result<(), String> {
+        let unit = self.manager.unit(UnitKind::User, &self.host).expect("a user unit has a file");
+        if out && self.was != Some(UnitKind::System) && background::unit_daemon_runs(&self.host) {
+            stop_unit(&self.manager, &unit, &self.host, false)?;
+        }
+        self.manager.skip_here(&unit, &self.host, out && unit.path.exists())
     }
 
     fn set_mode(&self, mode: Option<UnitKind>) -> Result<(), String> {
@@ -129,6 +176,7 @@ impl Install {
         if let Some(was) = self.was.filter(|was| *was != kind) {
             self.take_down(was)?;
         }
+        self.keep_user_unit_out(kind != UnitKind::User)?;
         self.start(kind, &self.layout.bin())
     }
 
@@ -139,11 +187,11 @@ impl Install {
             self.site.stop_helper(Some(lock))?;
             return self.site.start(bin, lock).map(drop);
         };
-        let before = fs::read_to_string(&unit.path).ok();
+        let before = self.manager.read_unit(&unit)?;
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir());
         let started = self
             .manager
-            .write_unit(&unit, &service::render(kind, bin, &self.host, runtime.as_deref()))
+            .write_unit(&unit, service::render(kind, bin, &self.host, runtime.as_deref()).as_bytes())
             .and_then(|()| self.manager.activate(&unit, &self.host, bin))
             .and_then(|()| wait_for_socket(&host::socket_path(Some(kind), self.host.uid)));
         if started.is_err() && unit.path.exists() {
@@ -158,13 +206,9 @@ impl Install {
 
     fn take_down(&mut self, was: UnitKind) -> Result<(), String> {
         let Some(unit) = self.manager.unit(was, &self.host) else {
-            self.site.stop_helper(self.lock.as_ref())?;
-            if let Some(lock) = self.lock.take() {
-                self.site.leave(&lock);
-            }
-            return Ok(());
+            return self.site.stop_helper(self.lock.as_ref());
         };
-        let Ok(text) = fs::read_to_string(&unit.path) else { return Ok(()) };
+        let Some(text) = self.manager.read_unit(&unit)? else { return Ok(()) };
         // A user unit on a shared home is one file for every node: it stays while another host has a ref (7.4).
         let last = was == UnitKind::System || other_refs(&self.layout.hosts, &self.host.hostname).is_empty();
         stop_unit(&self.manager, &unit, &self.host, last)?;
@@ -177,15 +221,19 @@ impl Install {
 
     /// After a failed install: the state files as they were, and the old way running again. Errors are only reported,
     /// because the one that made the install fail is the one to return.
-    fn undo(&mut self, version: Option<&str>, mode: Option<UnitKind>, state_dir_is_new: bool) {
+    fn undo(&mut self, version: Option<&str>, mode: Option<UnitKind>, state_dir_is_new: bool, was_skipped: bool) {
         let state_dir = self.host.state_dir();
         report(self.set_mode(mode));
+        if let Some(unit) = self.manager.unit(UnitKind::User, &self.host) {
+            report(self.manager.skip_here(&unit, &self.host, was_skipped));
+        }
         if let Some(version) = version {
             report(write_ref(&state_dir, version));
             if let Some(was) = self.was {
                 let old_bin = self.layout.agentd.join(version).join(BIN_NAME);
                 let unit = self.manager.unit(was, &self.host);
                 report(match (unit, self.taken_down.take()) {
+                    (Some(_), None) if background::unit_daemon_runs(&self.host) => Ok(()), // it was never stopped
                     (Some(unit), text) => text
                         .map_or(Ok(()), |text| self.manager.write_unit(&unit, &text))
                         .and_then(|()| self.manager.activate(&unit, &self.host, &old_bin))
@@ -198,9 +246,6 @@ impl Install {
         }
         let mut removed = Vec::new();
         if state_dir_is_new {
-            if let Some(lock) = self.lock.take() {
-                self.site.leave(&lock);
-            }
             report(remove_tree(&state_dir, &mut removed));
         }
         if version != Some(self.layout.version_name.as_str()) {
@@ -208,6 +253,14 @@ impl Install {
         }
         for dir in [&self.layout.hosts, &self.layout.agentd, &self.host.home.join(".horos")] {
             report(prune_empty(dir, &mut removed));
+        }
+        self.unlock(self.was);
+    }
+
+    /// Lets the next one in. Without background mode nothing stays in the socket directory.
+    fn unlock(&mut self, kind: Option<UnitKind>) {
+        if let Some(lock) = self.lock.take().filter(|_| kind != Some(UnitKind::Background)) {
+            self.site.leave(&lock);
         }
     }
 
@@ -227,7 +280,7 @@ fn report(result: Result<(), String>) {
 }
 
 fn write_ref(state_dir: &Path, version: &str) -> Result<(), String> {
-    fs::write(state_dir.join(REF_FILE), format!("{version}\n")).map_err(io_err(state_dir))
+    host::replace_file(&state_dir.join(REF_FILE), &format!("{version}\n")).map_err(io_err(state_dir))
 }
 
 pub fn install(choice: UnitChoice) -> Result<Value, String> {
@@ -241,8 +294,10 @@ pub fn install(choice: UnitChoice) -> Result<Value, String> {
         return Err(format!("install runs from {BIN_NAME}{PART_SUFFIX} (or {BIN_NAME}), not {file_name}"));
     }
     let state_dir = host.state_dir();
-    let state_dir_is_new = !state_dir.exists();
     let site = Site::of(&host);
+    let lock = lock_host(&site)?;
+    let state_dir_is_new = !state_dir.exists();
+    let was_skipped = manager.unit(UnitKind::User, &host).is_some_and(|u| manager.is_skipped_here(&u, &host));
     let (previous, mode) = (read_ref(&state_dir), site.mode());
     let was = previous.as_ref().and_then(|_| mode.or_else(|| manager.installed(&host)));
 
@@ -255,7 +310,7 @@ pub fn install(choice: UnitChoice) -> Result<Value, String> {
     }
     write_ref(&state_dir, &layout.version_name)?;
 
-    let mut run = Install { host, site, manager, layout, was, taken_down: None, lock: None };
+    let mut run = Install { host, site, manager, layout, was, taken_down: None, lock };
     // An upgrade never moves a machine to another way by itself.
     let candidates = match (choice, was) {
         (UnitChoice::User, _) => vec![UnitKind::User],
@@ -278,12 +333,21 @@ pub fn install(choice: UnitChoice) -> Result<Value, String> {
                 running = Some(kind);
                 break;
             }
-            Err(why) if several => errors.push(format!("{}: {why}", kind.as_str())),
+            Err(why) if several => {
+                errors.push(format!("{}: {why}", kind.as_str()));
+                if background::unit_daemon_runs(&run.host) {
+                    errors.push("its daemon still runs, so no other way was tried".into());
+                    break;
+                }
+            }
             Err(why) => errors.push(why),
         }
     }
     let Some(kind) = running else {
-        run.undo(previous.as_deref(), mode, state_dir_is_new);
+        run.undo(previous.as_deref(), mode, state_dir_is_new, was_skipped);
+        if linger_enabled {
+            errors.push(format!("linger was turned on for {} and is still on", run.host.user));
+        }
         return Err(errors.join("; "));
     };
 
@@ -291,6 +355,10 @@ pub fn install(choice: UnitChoice) -> Result<Value, String> {
     if let Some(old) = previous.filter(|old| *old != run.layout.version_name) {
         report(run.drop_version(&old));
     }
+    if kind != UnitKind::User {
+        report(point_unit_at_a_kept_version(&run.manager, &run.host, &run.layout));
+    }
+    run.unlock(Some(kind));
     let unit = run.manager.unit(kind, &run.host);
     Ok(json!({
         "ok": true,
@@ -327,11 +395,9 @@ fn prune_empty(dir: &Path, removed: &mut Vec<PathBuf>) -> Result<(), String> {
 
 /// In background mode the order matters, because Horos's health monitor may be connecting at this moment: with the lock
 /// held, the mode goes first so that no bridge can start the helper again, then the helper, then the socket directory.
-fn end_background(site: &Site, state_dir: &Path, removed: &mut Vec<PathBuf>) -> Result<(), String> {
-    // A socket directory that is not ours to trust gives no lock. Bridges refuse it too, so none can start a helper.
-    let lock = site.lock().map_err(|e| eprintln!("horos-agentd: {e}")).ok();
+fn end_background(site: &Site, lock: Option<&Lock>, state_dir: &Path, removed: &mut Vec<PathBuf>) -> Result<(), String> {
     host::write_mode(state_dir, None).map_err(io_err(state_dir))?;
-    site.stop_helper(lock.as_ref())?;
+    site.stop_helper(lock)?;
     if lock.is_some() {
         remove_tree(&site.socket_dir(), removed)?;
     }
@@ -342,13 +408,15 @@ pub fn uninstall() -> Result<Value, String> {
     let host = Host::detect().map_err(|e| format!("cannot identify host: {e}"))?;
     let manager = Manager::from_env()?;
     let layout = Layout::of(&host)?;
+    let site = Site::of(&host);
+    let lock = lock_host(&site)?;
     let others = other_refs(&layout.hosts, &host.hostname);
+    let current = read_ref(&host.state_dir()).filter(|v| *v != layout.version_name);
     let mut removed = Vec::new();
 
-    let site = Site::of(&host);
     let mode = site.mode();
     if mode == Some(UnitKind::Background) || site.has_record() {
-        end_background(&site, &host.state_dir(), &mut removed)?;
+        end_background(&site, lock.as_ref(), &host.state_dir(), &mut removed)?;
     }
     for unit in [UnitKind::User, UnitKind::System].into_iter().filter_map(|k| manager.unit(k, &host)) {
         if !unit.path.exists() {
@@ -356,13 +424,15 @@ pub fn uninstall() -> Result<Value, String> {
         }
         // A user unit on a shared home is one file for every node: it goes with the last host (7.4).
         let last = others.is_empty() || unit.kind == UnitKind::System;
-        // One left there by another host is not running here, and this login may have no user manager to ask.
-        if mode != Some(UnitKind::Background) || unit.kind == UnitKind::System {
+        // In background mode a user unit is another host's, and this login may have no user manager to ask.
+        if mode != Some(UnitKind::Background) || unit.kind == UnitKind::System || background::unit_daemon_runs(&host) {
             stop_unit(&manager, &unit, &host, last)?;
         }
         if last {
             manager.remove_unit(&unit, &host)?;
             removed.push(unit.path);
+        } else {
+            manager.skip_here(&unit, &host, true)?;
         }
     }
     remove_tree(&host.state_dir(), &mut removed)?;
@@ -375,8 +445,18 @@ pub fn uninstall() -> Result<Value, String> {
     if refs_left == 0 {
         remove_tree(&layout.version_dir, &mut removed)?;
     }
+    // An upgrade may have come between: this binary is then not the version the host ran.
+    if let Some(current) = current.filter(|v| !others.contains(v)) {
+        remove_tree(&layout.agentd.join(current), &mut removed)?;
+    }
+    if !others.is_empty() {
+        point_unit_at_a_kept_version(&manager, &host, &layout)?;
+    }
     for dir in [&layout.hosts, &layout.agentd, &host.home.join(".horos")] {
         prune_empty(dir, &mut removed)?;
+    }
+    if let Some(lock) = lock {
+        site.leave(&lock);
     }
     Ok(json!({"ok": true, "removed": removed, "binary_removed": refs_left == 0, "refs_left": refs_left}))
 }

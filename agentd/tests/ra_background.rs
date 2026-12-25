@@ -4,10 +4,13 @@ mod common;
 
 use common::bridge::Bridge;
 use common::lab::{files, listing, wait_until, Lab, VER};
+use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal};
+use nix::sys::socket::{connect, socket, AddressFamily, SockFlag, SockType, UnixAddr};
 use nix::unistd::{getsid, Pid};
 use serde_json::{json, Value};
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -117,6 +120,18 @@ fn linger_that_install_turned_on_is_reported() {
     let lab = Lab::new();
     lab.stub_flag("linger-off");
     assert_eq!(lab.installed(&lab.upload(VER), "alpha", &[])["linger_enabled"], true);
+}
+
+#[test]
+fn a_failed_install_still_says_that_it_turned_linger_on() {
+    let lab = Lab::new();
+    for flag in ["linger-off", "fail-user", "no-system"] {
+        lab.stub_flag(flag);
+    }
+    let dir = lab.background_dir("alpha");
+    symlink(&lab.root, &dir).unwrap(); // background mode refuses this directory
+    let (ok, report) = lab.json(&lab.upload(VER), "alpha", &["install", "--json"]);
+    assert!(!ok && report["error"].as_str().unwrap().contains("linger was turned on"), "{report}");
 }
 
 #[test]
@@ -472,4 +487,165 @@ fn a_user_unit_another_host_still_needs_stays_and_cannot_start_a_second_helper_h
     assert!(lab.json(&bin, "alpha", &["uninstall"]).0);
     assert!(!unit.exists(), "the last host removes it");
     assert!(lab.helpers().is_empty());
+}
+
+#[test]
+fn a_bridge_killed_right_after_the_start_leaves_a_helper_that_uninstall_finds() {
+    let (lab, bin) = background_lab("alpha");
+    for _ in 0..15 {
+        crash(&lab);
+        let mut b = lab.command(&bin, "alpha", &["bridge"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lab.helpers().is_empty() {
+            assert!(Instant::now() < deadline, "no helper was started");
+        }
+        b.kill().unwrap();
+        b.wait().unwrap();
+        let pid = lab.only_helper();
+        let record = fs::read_to_string(lab.state_dir("alpha").join("background.pid")).unwrap_or_default();
+        assert_eq!(record.split(' ').next(), Some(pid.to_string().as_str()), "background.pid names it");
+    }
+    let (ok, report) = lab.json(&bin, "alpha", &["uninstall", "--json"]);
+    assert!(ok, "{report}");
+    assert!(lab.helpers().is_empty());
+}
+
+#[test]
+fn a_shared_unit_skips_a_host_that_left_it_and_never_names_a_deleted_binary() {
+    let lab = Lab::new();
+    let unit = lab.stub.join("user/horos-agentd.service");
+    let skips_beta = lab.stub.join("user/horos-agentd.service.d/not-on-beta.conf");
+    let old = install(&lab, "alpha", VER, "user");
+    install(&lab, "beta", VER, "user");
+    install(&lab, "beta", NEWER, "background");
+    assert_eq!(fs::read_to_string(&skips_beta).unwrap(), "[Unit]\nConditionHost=!beta\n");
+    let new = install(&lab, "beta", NEWER, "user"); // the shared file names beta's version now
+    assert!(!skips_beta.exists() && fs::read_to_string(&unit).unwrap().contains(new.to_str().unwrap()));
+
+    assert!(lab.json(&new, "beta", &["uninstall", "--json"]).0);
+    assert!(skips_beta.exists() && !new.exists());
+    assert!(fs::read_to_string(&unit).unwrap().contains(old.to_str().unwrap()), "back to a binary that is there");
+    assert!(lab.connects("alpha"));
+    assert!(lab.json(&old, "alpha", &["uninstall"]).0);
+    assert_eq!((listing(&lab.home), files(&lab.stub)), (Vec::<String>::new(), Vec::<String>::new()));
+}
+
+#[test]
+fn another_hosts_unit_that_runs_here_is_stopped_before_the_helper_starts() {
+    let lab = Lab::new();
+    let bin = install(&lab, "alpha", VER, "user");
+    let start = |exe: &Path| lab.command(exe, "beta", &["run"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut left = start(&bin); // what beta's user manager does at login
+    fs::write(lab.stub.join("beta.pid"), left.id().to_string()).unwrap();
+    wait_until("the unit's daemon", || lab.connects("beta"));
+    let reaper = std::thread::spawn(move || left.wait());
+    install(&lab, "beta", VER, "background");
+    reaper.join().unwrap().unwrap();
+    let running: Vec<String> = lab.helpers().into_iter().map(|(_, args)| args).collect();
+    assert_eq!(running.iter().filter(|a| a.contains("--socket")).count(), 1, "{running:?}");
+    assert_eq!(running.len(), 2, "alpha's unit and beta's helper: {running:?}");
+}
+
+#[test]
+fn a_process_with_the_helpers_name_but_another_command_is_never_signalled() {
+    let (lab, bin) = background_lab("alpha");
+    let fake = lab.root.join("horos-agentd");
+    fs::copy("/bin/sleep", &fake).unwrap();
+    let mut other = Command::new(&fake).arg("600").spawn().unwrap();
+    crash(&lab);
+    let stat = fs::read_to_string(format!("/proc/{}/stat", other.id())).unwrap();
+    let start = stat.rsplit(')').next().unwrap().split_whitespace().nth(19).unwrap().to_string();
+    fs::write(lab.state_dir("alpha").join("background.pid"), format!("{} {start}\n", other.id())).unwrap();
+    bridge(&lab, &bin, "alpha");
+    assert!(lab.json(&bin, "alpha", &["uninstall"]).0);
+    assert!(other.try_wait().unwrap().is_none(), "it still runs");
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
+#[test]
+fn an_install_during_an_uninstall_waits_and_ends_with_one_known_helper() {
+    let (lab, bin) = background_lab("alpha");
+    let old = Pid::from_raw(lab.only_helper());
+    kill(old, Signal::SIGSTOP).unwrap(); // it cannot stop yet, so the uninstall is held in the middle
+    let part = lab.upload(NEWER);
+    let mut gone = lab.command(&bin, "alpha", &["uninstall", "--json"]).stdout(Stdio::null()).spawn().unwrap();
+    wait_until("the uninstall to take the mode away", || lab.mode("alpha").is_none());
+    let new = lab.command(&part, "alpha", &["install", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500)); // long enough for an install that does not wait
+    kill(old, Signal::SIGCONT).unwrap();
+    assert!(gone.wait().unwrap().success());
+    let out = new.wait_with_output().unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unit_kind"], "background", "{report}");
+    assert_eq!(lab.mode("alpha").as_deref(), Some("background"));
+    let record = fs::read_to_string(lab.state_dir("alpha").join("background.pid")).unwrap();
+    assert_eq!(record.split(' ').next(), Some(lab.only_helper().to_string().as_str()));
+}
+
+#[test]
+fn a_unit_that_cannot_be_stopped_and_still_runs_keeps_the_old_way() {
+    let lab = Lab::new();
+    install(&lab, "alpha", VER, "user");
+    let old = lab.only_helper();
+    lab.stub_flag("fail-stop");
+    let mut cmd = lab.command(&lab.upload(NEWER), "alpha", &["install", "--json", "--unit", "background"]);
+    cmd.env_remove("XDG_RUNTIME_DIR");
+    let out = returns(cmd, Duration::from_secs(60));
+    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!((lab.only_helper(), lab.mode("alpha").as_deref()), (old, Some("user")));
+    fs::remove_file(lab.stub.join("fail-stop")).unwrap();
+}
+
+#[test]
+fn a_socket_directory_swapped_during_the_start_is_refused() {
+    let (lab, bin) = background_lab("alpha");
+    crash(&lab);
+    fs::write(lab.home.join(".bash_profile"), "sleep 3\n").unwrap();
+    let (dir, moved) = (lab.background_dir("alpha"), lab.socket_root("alpha").join("moved"));
+    let child = lab.command(&bin, "alpha", &["bridge"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_until("the helper to start", || !lab.helpers().is_empty());
+    fs::rename(&dir, &moved).unwrap();
+    symlink(&moved, &dir).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("refusing the socket directory"), "{}", stderr(&out));
+    assert!(lab.helpers().is_empty());
+}
+
+#[test]
+fn a_unit_file_that_is_not_text_is_restored_too() {
+    let lab = Lab::new();
+    lab.stub_flag("fail-user");
+    let unit = lab.stub.join("user/horos-agentd.service");
+    fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    fs::write(&unit, b"another host's unit \xff\n").unwrap();
+    assert_eq!(lab.installed(&lab.upload(VER), "alpha", &[])["unit_kind"], "system");
+    assert_eq!(fs::read(&unit).unwrap(), b"another host's unit \xff\n");
+}
+
+#[test]
+fn a_hung_helper_with_a_full_queue_is_replaced_in_time() {
+    let (lab, bin) = background_lab("alpha");
+    let hung = Pid::from_raw(lab.only_helper());
+    kill(hung, Signal::SIGSTOP).unwrap();
+    let socket = lab.background_dir("alpha").join("agentd.sock");
+    let _waiting = fill_queue(&socket);
+    let out = returns(lab.command(&bin, "alpha", &["bridge"]), Duration::from_secs(55));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_ne!(lab.only_helper(), hung.as_raw());
+}
+
+/// Connections nobody accepts, until the kernel says that the queue is full.
+fn fill_queue(path: &Path) -> Vec<UnixStream> {
+    let mut held = Vec::new();
+    loop {
+        let stream = UnixStream::from(socket(AddressFamily::Unix, SockType::Stream, SockFlag::empty(), None).unwrap());
+        stream.set_nonblocking(true).unwrap();
+        match connect(stream.as_raw_fd(), &UnixAddr::new(path).unwrap()) {
+            Ok(()) => held.push(stream),
+            Err(Errno::EAGAIN) => return held,
+            Err(e) => panic!("{} connections, then {e}", held.len()),
+        }
+    }
 }

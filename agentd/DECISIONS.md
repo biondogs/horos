@@ -159,6 +159,9 @@ client (M2) must match.
   runtime dir the two sides already agree on the `/tmp` path. Socket rules are otherwise unchanged from M1.
 - **Upgrade (7.2):** the same `install` run from the new version dir rewrites the ref and the unit, restarts, then
   removes the previous version dir when no other host's ref names it.
+- **One at a time:** install and uninstall hold the lock of background mode (below) from before they read any state to the
+  end, in every mode. A login whose socket directory cannot be used gets no lock: no bridge starts a helper there either,
+  so only background mode is refused. After 90 s of waiting they give up and change nothing.
 - **uninstall** runs from the installed binary: stop (and disable), remove the unit file, `daemon-reload`, remove this
   host's state dir, remove the binary's version dir when no *other* host's ref names it (`refs_left` counts those that
   do), then remove `hosts/`, `agentd/` and `.horos/` only when empty so a home that had nothing is left as it was.
@@ -166,15 +169,21 @@ client (M2) must match.
   cleaned up.
 - **Shared homes:** a *user* unit on a shared home is one file for every node, so while another host still has a
   ref, uninstall only stops this node's service and leaves the unit file and enable link; the last host removes
-  them. System units are node-local and always go. A host that changed to background mode may still have such a unit, so
-  `run` without `--socket` exits 0 there at once (`Restart=on-failure` then leaves the unit stopped).
+  them. System units are node-local and always go. A host that left user mode, or was uninstalled, must not get a second
+  daemon from that unit at its next login. `run` without `--socket` therefore exits 0 at once in background mode
+  (`Restart=on-failure` then leaves the unit stopped). A 0.1.0 binary named by the unit does not know that rule, and an
+  uninstalled host has no `mode`, so such a host also gets `horos-agentd.service.d/not-on-<hostname>.conf` with
+  `ConditionHost=!<hostname>`: systemd itself skips the unit there. When the version the shared unit starts is removed with
+  its host, the unit is pointed at the version of a host that stays.
+- **A unit that cannot be stopped** (no user bus) counts as stopped only when no `<bin> run` process of this home is left on
+  the machine. Otherwise the change fails and the old way stays: a socket path worked out here may not be the daemon's.
 - **Hostnames:** `HOROS_AGENTD_HOSTNAME` overrides the hostname (still reduced to a safe path component). It is the
   test seam that lets two fake nodes share one HOME.
 - **Stub service manager:** `HOROS_AGENTD_SERVICE_MANAGER=stub:<absolute dir>` writes units to
   `<dir>/{user,system}/<unit name>`, starts `<bin> run` as a detached child (own process group, output in
   `<dir>/<hostname>.log`, pid in `<dir>/<hostname>.pid`) and stops it with SIGTERM (up to 10 s). `auto` picks the user
   unit unless files in `<dir>` say otherwise: `no-user` / `no-system` (that way is unavailable), `fail-user` /
-  `fail-system` (its unit does not start), `linger-off` (linger had to be turned on). Nothing calls systemctl, loginctl
+  `fail-system` (its unit does not start), `fail-stop` (it cannot be stopped), `linger-off` (linger had to be turned on). Nothing calls systemctl, loginctl
   or sudo.
 
 ## Background mode (0.2.0, `background.rs`)
@@ -187,16 +196,20 @@ running, and it stays when the connection ends.
   inherited stream would keep the ssh channel open and hang the client. Other inherited descriptors are marked
   close-on-exec in the parent; closing them in the child would also close the pipe through which std reports a failed exec.
 - **The socket directory** must be a real directory of this uid with no access for others, checked without following
-  symlinks before every connect and start. `/tmp` is shared, so anything else is refused and nothing is started.
+  symlinks before every connect, also while a helper starts. `/tmp` is shared, so anything else is refused.
 - **One helper:** whoever starts or stops it holds an exclusive `flock` on `start.lock` in the socket directory until the
   new socket answers or the start has failed. The lock is node-local, as the socket is. Uninstall removes the file with
   its directory, so after getting the lock a bridge checks that it is still the file at that path and that the mode is
-  still `background`.
-- **`background.pid`** holds the pid and the start time from `/proc/<pid>/stat`. A process is signalled only while pid,
-  start time, uid and program name all match; pids are reused. A zombie counts as gone once its last thread has exited:
+  still `background`. Not covered: a cleaner that deletes `start.lock` during the seconds it is held.
+- **`background.pid`** holds the pid and the start time from `/proc/<pid>/stat`. The helper writes it itself between fork and
+  exec, while it still shares the bridge's lock: a bridge killed at any moment leaves no helper that the next lock holder
+  cannot find. A process is signalled only while pid, start time, uid and program name match and its command line ends in
+  `run --socket <this socket>`; pids are reused. A zombie counts as gone once its last thread has exited:
   the main thread turns zombie first, while the others still hold the listening socket.
 - **A live helper whose socket does not answer** may still be starting under a bridge that was killed, so it is given until
   30 s after its own start, then TERM, then KILL after 10 s. A helper that lost its socket long ago is replaced at once.
+- **Connecting never blocks:** a helper that hangs with a full queue would hold a plain `connect` for ever. It gets the same
+  30 s as a start, and is then replaced.
 - **30 s to start**, because the login environment is captured before the socket opens and may take 10 s. A child that ends
   earlier ends the wait. The bridge then exits 2 with one line naming the log and quoting its last line.
 - **Uninstall:** lock, remove `mode`, stop the helper, remove the socket directory, then the rest. A health check that

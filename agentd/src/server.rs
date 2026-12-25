@@ -1,5 +1,6 @@
 //! Unix socket listener (0700 dir, 0600 socket, no network listener) and the per-connection frame loop.
 
+use crate::background;
 use crate::dispatch::{self, Flow};
 use crate::host;
 use crate::janitor;
@@ -162,7 +163,8 @@ fn bind(daemon: &Daemon) -> io::Result<UnixListener> {
     let dir = socket.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket has no parent"))?;
     host::private_dir(dir, daemon.host.uid)?;
     if socket.exists() {
-        if UnixStream::connect(socket).is_ok() {
+        // A full queue has a listener behind it too.
+        if background::dial(socket).map_or_else(|e| e.kind() == io::ErrorKind::WouldBlock, |_| true) {
             return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("a daemon already serves {}", socket.display())));
         }
         fs::remove_file(socket)?;

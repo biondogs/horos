@@ -3,6 +3,7 @@
 
 use crate::background::Site;
 use crate::host;
+use crate::service::UnitKind;
 use nix::unistd::getuid;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -27,12 +28,17 @@ fn relay(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
 /// To this host's daemon. In background mode a helper that is not running is started first.
 pub fn run_default() -> i32 {
     let site = Site::here().ok();
-    match site.as_ref().map_or(Ok(None), Site::stream) {
-        Ok(Some(stream)) => serve(stream),
-        Ok(None) => run(&host::socket_path(site.and_then(|s| s.mode()), getuid().as_raw())),
-        Err(why) => {
-            eprintln!("horos-agentd bridge: {why}");
-            2
+    loop {
+        match site.as_ref().map_or(Ok(None), Site::stream) {
+            Ok(Some(stream)) => return serve(stream),
+            Ok(None) => match site.as_ref().and_then(Site::mode) {
+                Some(UnitKind::Background) => continue, // an install switched to it just now
+                mode => return run(&host::socket_path(mode, getuid().as_raw())),
+            },
+            Err(why) => {
+                eprintln!("horos-agentd bridge: {why}");
+                return 2;
+            }
         }
     }
 }
