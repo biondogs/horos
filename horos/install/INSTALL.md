@@ -241,7 +241,7 @@ methods for agent callers. Rotation, issue and mark-rotated exist only on the da
 single-use nonce) and the CLI above.
 
 ## 7. Check it worked
-- `hermes hw list` prints your machines with `console=` and `agent=` columns, and `ssh=allowed` last where agents may ssh.
+- `hermes hw list` prints your machines with `console=`, `agent=` and `ssh=` columns.
 - The Horos page loads; a `never` machine reads *not monitored* and its Check now answers 403.
 - A `watched` or `on-request` machine reads up/down after a check (`HH/plugin-data/horos/health.json` holds the result).
 - Process evidence the shipped runner was used: `ps -eo args | grep "[s]sh -F"` while a check runs.

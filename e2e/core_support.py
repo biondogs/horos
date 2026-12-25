@@ -112,12 +112,12 @@ class Core:
         return res["error"]
 
     def rows(self):
-        """`hw list` -> {machine: {board,type,lock,contact,console,agent}} from the real column output."""
+        """`hw list` -> {machine: {board,type,lock,contact,console,agent,ssh}} from the real column output."""
         out = {}
         for ln in self.cli("list").splitlines():
-            m, board, typ, lock, contact, console, agent = ln.split("\t")[:7]  # ssh=allowed may follow
+            m, board, typ, lock, contact, console, agent, ssh = ln.split("\t")
             out[m] = {"board": board, "type": typ, "lock": lock, "contact": contact,
-                      "console": console.partition("=")[2], "agent": agent.partition("=")[2]}
+                      "console": console.partition("=")[2], "agent": agent.partition("=")[2], "ssh": ssh.partition("=")[2]}
         return out
 
     def entities(self):

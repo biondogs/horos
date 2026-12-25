@@ -703,8 +703,8 @@ class Levels(Base):
         self.inv.add("plain", "board-a", "none")
         rc, out, _ = self.cli("list")
         self.assertEqual(rc, 0)
-        self.assertEqual(out.splitlines(), ["r1\tboard-a\trestricted\tnone\tnever\tconsole=disabled\tagent=none",
-                                           "plain\tboard-a\tproduction\tnone\tnever\tconsole=confirm\tagent=observe"])
+        self.assertEqual(out.splitlines(), ["r1\tboard-a\trestricted\tnone\tnever\tconsole=disabled\tagent=none\tssh=blocked",
+                                           "plain\tboard-a\tproduction\tnone\tnever\tconsole=confirm\tagent=observe\tssh=blocked"])
 
     def test_report_carries_the_level_defaults(self):
         self.inv.add("r1", "board-a", "none", type="restricted")
@@ -787,9 +787,10 @@ class AgentSshSetting(Base):
         self.assertEqual((self.cli("ssh", "box-a", "allow")[0], self.cli("ssh", "nope", "allow")[0]), (1, 1))
         self.assertEqual(self.audit(), [])
 
-    def test_cli_list_says_where_agent_ssh_is_allowed_in_the_last_column(self):
-        self.inv.set_agent_ssh("box-a", "allowed")
-        self.assertEqual(self.cli("list")[1].rstrip("\n").split("\t")[-1], "ssh=allowed")
+    def test_cli_list_carries_agent_ssh_in_the_last_column(self):
+        for value in ("allowed", "blocked"):
+            self.inv.set_agent_ssh("box-a", value)
+            self.assertEqual(self.cli("list")[1].rstrip("\n").split("\t")[-1], f"ssh={value}")
 
     def test_agents_can_read_the_value_and_no_tool_can_set_it(self):
         self.inv.set_agent_ssh("box-a", "allowed")

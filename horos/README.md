@@ -81,7 +81,7 @@ Release 2 (v2.0.0):
 
   `console: disabled` means no Console or URL buttons and a refused nonce (`console_disabled`); `confirm` is
   the normal nonce-confirmed, audited session. `agent_actions` (`none`; `observe` = read; `propose` = may write)
-  is reported on each record, in `hw list` (`console=... agent=...`, then `ssh=allowed` where agent ssh is), `hw report` and the dashboard `/entities`
+  is reported on each record, in `hw list` (`console=... agent=... ssh=...`), `hw report` and the dashboard `/entities`
   JSON; the MCP server gates writes on it. An unknown `type` is treated as `restricted`.
 
   Restricted is sticky: retyping a restricted machine is operator-only (`hw type`, dashboard; the `hw_type`

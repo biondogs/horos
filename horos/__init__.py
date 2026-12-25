@@ -495,8 +495,7 @@ def cli(args) -> int:
             w = {"yes": True, "no": False, None: None}[args.watched]
             for r in inv.list(args.board, args.type, w, args.contact):
                 print(f"{r['machine']}\t{r['board']}\t{r['type']}\t{r['lock']}\t{r['contact']}\t"
-                      f"console={r['console_mode']}\tagent={r['agent_actions']}"
-                      + ("\tssh=allowed" if r["agent_ssh"] == "allowed" else ""))
+                      f"console={r['console_mode']}\tagent={r['agent_actions']}\tssh={r['agent_ssh']}")
         elif cmd == "add":
             inv.add(args.machine, args.board, args.access, args.type, args.vault, args.contact or "never", id=args.id,
                     operator=True)
