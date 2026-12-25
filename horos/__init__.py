@@ -309,6 +309,8 @@ def setup_cli(parser):
     p = sub.add_parser("lock"); p.add_argument("machine"); p.add_argument("lock")
     p = sub.add_parser("watch"); p.add_argument("machine"); p.add_argument("state", choices=["on", "off"])
     p = sub.add_parser("contact"); p.add_argument("machine"); p.add_argument("contact", choices=list(CONTACTS))
+    p = sub.add_parser("ssh", help="show or set whether agents may ssh to a machine themselves (operator CLI)")
+    p.add_argument("machine"); p.add_argument("value", nargs="?", choices=["allow", "block"], help="omit to print the current value")
     p = sub.add_parser("agent", help="install, upgrade, uninstall or show a machine's remote agent (operator path)")
     p.add_argument("action", choices=["install", "upgrade", "uninstall", "status", "policy", "log"]); p.add_argument("machine")
     p.add_argument("--preset", choices=["observe", "operate", "full"], help="policy: store this preset (no flag: print the policy)")
@@ -439,6 +441,18 @@ def agent_log_tail(inv, machine, env, lines) -> list:
     return reply.result.get("entries", [])
 
 
+def agent_ssh_set(inv, machine, value, audit, who) -> dict:
+    """The operator's agent ssh change, shared by hw ssh and PATCH /machines: stored, then audited when it changed."""
+    old = inv.get(machine)["agent_ssh"]
+    rec = inv.set_agent_ssh(machine, value)
+    if rec["agent_ssh"] != old:
+        try:
+            audit.write("agent_ssh_set", machine=machine, old=old, new=rec["agent_ssh"], who=who)
+        except console_mod.AuditError as exc:
+            raise HorosError(f"agent ssh for {machine!r} is now {rec['agent_ssh']} but its audit line could not be written: {exc}") from exc
+    return rec
+
+
 def _agent_cli(args, inv) -> int:
     life = _lifecycle(inv)
     if args.action == "status":
@@ -481,7 +495,8 @@ def cli(args) -> int:
             w = {"yes": True, "no": False, None: None}[args.watched]
             for r in inv.list(args.board, args.type, w, args.contact):
                 print(f"{r['machine']}\t{r['board']}\t{r['type']}\t{r['lock']}\t{r['contact']}\t"
-                      f"console={r['console_mode']}\tagent={r['agent_actions']}")
+                      f"console={r['console_mode']}\tagent={r['agent_actions']}"
+                      + ("\tssh=allowed" if r["agent_ssh"] == "allowed" else ""))
         elif cmd == "add":
             inv.add(args.machine, args.board, args.access, args.type, args.vault, args.contact or "never", id=args.id,
                     operator=True)
@@ -502,6 +517,13 @@ def cli(args) -> int:
             inv.set_watch(args.machine, args.state == "on", operator=True); print("ok")
         elif cmd == "contact":
             inv.set_contact(args.machine, args.contact, operator=True); print("ok")
+        elif cmd == "ssh":
+            if args.value is None:
+                print(inv.get(args.machine)["agent_ssh"])
+            else:
+                agent_ssh_set(inv, args.machine, {"allow": "allowed", "block": "blocked"}[args.value],
+                              console_mod.Audit(data_dir() / "console-audit.jsonl"), {"user_id": getpass.getuser(), "provider": "cli"})
+                print("ok")
         elif cmd == "report":
             text = report_mod.render(inv, args.format, _health()); print(text)
             if args.notify:
@@ -556,7 +578,7 @@ def cli(args) -> int:
             res = probe_mod.run(inv, only=args.machine)
             print(json.dumps(res, default=str))
         else:
-            print("hw: list|add|retire|type|lock|watch|contact|agent|report|import|migrate-contact|console|notes|team|discover|probe")
+            print("hw: list|add|retire|type|lock|watch|contact|ssh|agent|report|import|migrate-contact|console|notes|team|discover|probe")
         return 0
     except (HorosError, AgentError, agent_policy_mod.PolicyError, ValueError) as exc:  # R2-04 P1: policy/log inputs
         print(f"hw: {exc}", file=sys.stderr)

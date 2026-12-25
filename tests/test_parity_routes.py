@@ -60,7 +60,7 @@ class Auth(Base):
                  ("PUT", "/machines/box-a/bindings/coder", None), ("DELETE", "/machines/box-a/bindings/default", None),
                  ("POST", "/machines/box-v/credentials/adopt", {"name": "ref-v", "kind": "token"}),
                  ("POST", "/machines", {"machine": "box-z", "board": "b", "access": "ssh", "ssh_alias": "box-a"}),
-                 ("PATCH", "/machines/box-a", {"ssh_alias": ""}))
+                 ("PATCH", "/machines/box-a", {"ssh_alias": ""}), ("PATCH", "/machines/box-a", {"agent_ssh": "allowed"}))
         anon = self.client(user=None)
         for method, path, body in calls:
             with self.subTest(method=method, path=path):
@@ -71,6 +71,7 @@ class Auth(Base):
                         self.assertEqual(self.refused(r, 403), "console_requires_cookie_session")
         self.assertEqual(self.hermes.calls, [])
         self.assertEqual(self.console_of("box-a")["ssh_alias"], "box-a")
+        self.assertEqual(self.inv.get("box-a")["agent_ssh"], "blocked")
         self.assertEqual(self.inv.get("box-v")["credentials"], [])
         self.assertEqual([r["machine"] for r in self.inv.list() if r["machine"] == "box-z"], [])
 
@@ -174,6 +175,34 @@ class CredAdopt(Base):
         self.assertIn("already exists", self.refused(self.adopt(name="login-key", kind="ssh-key")))
         self.refused(self.c.post(API + "/machines/nope/credentials/adopt", json={"name": "x", "kind": "token"}))
         self.assertEqual(self.c.post(API + "/machines/box-v/credentials/adopt", json={"name": "x"}).status_code, 422)
+
+
+class AgentSsh(Base):
+    """PATCH agent_ssh: the operator lets agents ssh to one machine."""
+
+    def patch(self, machine="box-a", **body):
+        return self.c.patch(API + "/machines/" + machine, json=body)
+
+    def test_patch_sets_it_the_rows_show_it_and_the_change_is_audited(self):
+        self.assertEqual(self.entity("box-a")["agent_ssh"], "blocked")
+        r = self.patch(agent_ssh="allowed")
+        self.assertEqual((r.status_code, r.json()["agent_ssh"], self.entity("box-a")["agent_ssh"]), (200, "allowed", "allowed"), r.text)
+        (line,) = self.audit_lines()
+        self.assertEqual((line["event"], line["machine"], line["old"], line["new"], line["who"]["user_id"]),
+                         ("agent_ssh_set", "box-a", "blocked", "allowed", "alice"))
+
+    def test_it_applies_after_lock_and_type_of_the_same_edit(self):
+        self.assertEqual(self.patch("box-f", lock="none", agent_ssh="allowed").json()["agent_ssh"], "allowed")
+        self.inv.add("box-r", "board-x", "ssh", type="restricted")
+        self.assertEqual(self.patch("box-r", type="dev", agent_ssh="allowed").json()["agent_ssh"], "allowed")
+
+    def test_a_frozen_or_restricted_machine_and_a_bad_value_are_refused(self):
+        self.assertIn("frozen", self.refused(self.patch("box-f", agent_ssh="allowed")))
+        self.assertIn("restricted", self.refused(self.patch(type="restricted", contact="never", agent_ssh="allowed")))
+        for bad in ("yes", "Allowed", True, ""):
+            self.assertEqual(self.patch(agent_ssh=bad).status_code, 422)
+        self.assertEqual({r["agent_ssh"] for r in self.inv.list()}, {"blocked"})
+        self.assertEqual(self.audit_lines(), [])
 
 
 class Bindings(Base):

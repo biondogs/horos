@@ -63,6 +63,7 @@ LEVEL_DEFAULTS = {
 }
 ACCESS = ("ssh", "tailscale", "none")
 LOCKS = ("none", "frozen")
+AGENT_SSH = ("blocked", "allowed")  # may an agent ssh to the machine itself (ssh_guard)? operator-set; absent = blocked
 CONTACTS = ("never", "on-request", "watched", "connected")  # least to most contact (R2-01 5.1)
 CONNECTED = "connected"
 SCHEDULED = ("watched", "connected")  # the `watched` mirror is true for both; it never grants contact (5.1 erratum)
@@ -134,6 +135,18 @@ def effective_contact(rec: dict) -> str:
     return LEVEL_DEFAULTS[level_of(rec)]["contact"]
 
 
+def agent_ssh_of(rec: dict) -> str:
+    """``allowed`` only for that exact value on a valid, unrestricted record: a typo never opens access."""
+    if rec.get("agent_ssh") != "allowed" or level_of(rec) == RESTRICTED or not rec.get("valid", True) or record_problems(rec):
+        return "blocked"
+    return "allowed"
+
+
+def _refuse_restricted_agent_ssh(type, agent_ssh):
+    if type == RESTRICTED and agent_ssh == "allowed":
+        raise HorosError("restricted machine: agent ssh stays blocked")
+
+
 def _refuse_restricted_raise(type, contact, operator):
     """A restricted machine's contact stays never unless the operator path (CLI, dashboard click) sets it."""
     if type == RESTRICTED and contact != "never" and not operator:
@@ -195,7 +208,7 @@ def record_id(rec: dict):
 
 
 def new_record(machine, board, access="none", type=None, lock="none", contact="never", vault=None,
-               id=None, console=None, operator=False, credentials=None, notes=""):
+               id=None, console=None, operator=False, credentials=None, notes="", agent_ssh="blocked"):
     from . import credentials as _credentials_mod  # lazy: credentials imports this module
     credential_problems = _credentials_mod.credential_problems
     if not machine or not isinstance(machine, str):
@@ -205,9 +218,11 @@ def new_record(machine, board, access="none", type=None, lock="none", contact="n
     _check(access, ACCESS, "access")
     _check(lock, LOCKS, "lock")
     _check(contact, CONTACTS, "contact")
+    _check(agent_ssh, AGENT_SSH, "agent_ssh")
     check_notes(notes)
     if type is not None:
         _check(type, TYPES, "type")
+    _refuse_restricted_agent_ssh(type, agent_ssh)
     _refuse_restricted_raise(type, contact, operator)
     _refuse_connected_change("never", contact, operator)
     if contact == CONNECTED:  # a brand-new record has no agent block to connect
@@ -243,6 +258,8 @@ def new_record(machine, board, access="none", type=None, lock="none", contact="n
         rec["credentials"] = creds
     if notes:
         rec["notes"] = notes
+    if agent_ssh != "blocked":
+        rec["agent_ssh"] = agent_ssh
     if type is not None:
         rec["type"] = type
     if console not in (None, {}):
@@ -303,6 +320,7 @@ def effective(rec: dict, dup_ids=frozenset()) -> dict:
     out.setdefault("vault", [])
     out.setdefault("credentials", [])  # R2-03 spec 3.1: a v1 record simply has none
     out["notes"] = notes_of(rec)
+    out["agent_ssh"] = agent_ssh_of(out)
     return out
 
 
@@ -424,6 +442,7 @@ class Inventory:
             if effective_contact(rec) == CONNECTED:  # ...and must not silently leave connected (5.1)
                 raise HorosError("connected machine: decommission the agent before making it restricted")
             rec["contact"], rec["watched"] = "never", False
+            rec.pop("agent_ssh", None)
         rec["type"] = type
         rec.pop("proposed_type", None)
         self.save(records)
@@ -457,6 +476,22 @@ class Inventory:
             rec["notes"] = notes
         else:
             rec.pop("notes", None)
+        self.save(records)
+        return effective(rec)
+
+    @_mutator
+    def set_agent_ssh(self, machine, value):
+        """Operator path only (CLI, page), never a tool: may agents ssh to this machine themselves?"""
+        _check(value, AGENT_SSH, "agent ssh")
+        records = self.load()
+        rec = self._find(records, machine)
+        if rec.get("lock") == "frozen":
+            raise HorosError(f"{machine!r} is frozen; agent ssh change refused")
+        _refuse_restricted_agent_ssh(level_of(rec), value)
+        if value == "blocked":
+            rec.pop("agent_ssh", None)
+        else:
+            rec["agent_ssh"] = value
         self.save(records)
         return effective(rec)
 
@@ -686,7 +721,8 @@ class Inventory:
             try:
                 rec = new_record(raw.get("machine"), raw.get("board"), raw.get("access", "none"),
                                  raw.get("type"), raw.get("lock", "none"), contact, raw.get("vault"),
-                                 id=raw.get("id"), console=raw.get("console"), credentials=raw.get("credentials"))
+                                 id=raw.get("id"), console=raw.get("console"), credentials=raw.get("credentials"),
+                                 agent_ssh=raw["agent_ssh"] if raw.get("agent_ssh") is not None else "blocked")
             except HorosError as exc:
                 raise HorosError(f"seed record {i}: {exc}") from exc
             if rec["machine"] in seen or rec["id"] in seen:

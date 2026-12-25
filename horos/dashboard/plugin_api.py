@@ -374,6 +374,7 @@ async def entities(request: Request):
                 "lock": rec["lock"], "contact": rec["contact"], "valid": rec["valid"],
                 "console_mode": rec["console_mode"], "agent_actions": rec["agent_actions"],
                 "access": rec["access"], "watched": rec["watched"], "tagged": rec["tagged"], "notes": rec["notes"],
+                "agent_ssh": rec["agent_ssh"],
                 "vault": [v for v in rec["vault"] if isinstance(v, str)],  # reference names only
                 "problems": rec["problems"], "warnings": rec["console_warnings"],
                 "buttons": con.buttons_for(rec, gated=gated, aliases=aliases),
@@ -704,6 +705,7 @@ class EditBody(BaseModel):
     lock: Optional[str] = None
     board: Optional[str] = None
     notes: Optional[str] = None  # R2-04 T1: "" clears
+    agent_ssh: Optional[Literal["blocked", "allowed"]] = None
     ssh_alias: Optional[str] = None  # R2-04 P1: "" clears the ssh console
 
 
@@ -766,7 +768,8 @@ def _machine_of(entity_id):
 
 
 def _row(rec):
-    return {k: rec[k] for k in ("id", "machine", "board", "type", "lock", "contact", "access", "watched", "notes")}
+    return {k: rec[k] for k in ("id", "machine", "board", "type", "lock", "contact", "access", "watched", "notes",
+                                "agent_ssh")}
 
 
 def _check_alias(alias):
@@ -826,7 +829,7 @@ async def add_machine(body: AddBody, request: Request):
 
 @router.patch("/machines/{entity_id}")
 async def edit_machine(entity_id: str, body: EditBody, request: Request):
-    """Type, contact, lock, board and notes. Frozen refuses the others (the store's own rule); lock is the way out."""
+    """Type, contact, lock, agent ssh, board and notes. Frozen refuses the others (the store's own rule); lock is the way out."""
     def go():
         inv, name = RT.inventory(), _machine_of(entity_id)
         _check_alias(body.ssh_alias)  # R2-04 P1: refused before anything changes
@@ -837,6 +840,8 @@ async def edit_machine(entity_id: str, body: EditBody, request: Request):
             rec = inv.set_contact(name, body.contact, operator=True)
         if body.type is not None:
             rec = inv.set_type(name, body.type, operator=True)
+        if body.agent_ssh is not None:
+            rec = _pkg().agent_ssh_set(inv, name, body.agent_ssh, RT.audit(), _who(getattr(request.state, "session", None)))
         if body.board is not None:
             rec = inv.set_board(name, body.board, operator=True)
         if body.notes is not None:  # R2-04 T1

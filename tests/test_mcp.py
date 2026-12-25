@@ -67,6 +67,7 @@ class McpServerTest(unittest.TestCase):
                                       "hw_pty_screen", "hw_pty_close"})
         for t in tools.values():
             self.assertEqual(t["inputSchema"]["type"], "object")
+            self.assertNotIn("agent_ssh", t["inputSchema"]["properties"])  # only the operator sets it
 
         before = self.path.read_bytes()
         refused = self._call("hw_lock", {"machine": "vault-box", "lock": "frozen"})

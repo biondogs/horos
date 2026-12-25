@@ -4,6 +4,7 @@ Run: TMPDIR=$(mktemp -d /tmp/horos.XXXXXX) python3 -m unittest discover -s tests
 """
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import horos  # noqa: E402
 from horos import ssh_guard  # noqa: E402
 from horos.console import Audit  # noqa: E402
 from horos.store import Inventory  # noqa: E402
+from horos.teams import Teams  # noqa: E402
 
 BLOCK = ["ssh box-a uptime", "ssh -p 22 -i ~/.ssh/k root@box-a-ssh 'ls -la'", "sudo -u root ssh box-b", "env A=1 ssh box-a",
          "scp ./f box-a:/tmp/", "rsync -av ./d user@box-b:/srv", "bash -c 'ssh box-a id'", 'sh -lc "cd /; ssh box-b ls"',
@@ -35,17 +37,40 @@ class Base(unittest.TestCase):
         self.inv = Inventory(self.tmp / "inventory.yaml")
         self.inv.add("box-a", "board-x", "ssh", "dev", console={"kinds": ["ssh"], "ssh_alias": "box-a-ssh"})
         self.inv.add("box-b", "board-x", "ssh", "dev")
-        self.cfg = self.tmp / "ssh config"
+        self.cfg = self.tmp / "gw home" / ".ssh" / "config"
+        self.cfg.parent.mkdir(parents=True)
         self.cfg.write_text("Host box-a-ssh\n  HostName box-a.example.test\n  User u\n")
         self.audit_path = self.tmp / "audit.jsonl"
         self.enabled = True
         ssh_guard.configure(inventory=lambda: self.inv, enabled=lambda: self.enabled, audit=lambda: Audit(self.audit_path),
                             ssh_config=lambda: self.cfg)
         self.addCleanup(ssh_guard._state.update, {"resolve": None, "cache": None})
+        env = mock.patch.dict(os.environ, {"HERMES_HOME": str(self.tmp / "hermes"), "HERMES_PROFILE": "", "HERMES_KANBAN_BOARD": ""})
+        env.start()  # the teams file and the caller's identity are this test's own
+        self.addCleanup(env.stop)
 
     def hook(self, command, tool="terminal"):
         return ssh_guard.pre_tool_call(tool_name=tool, args={ssh_guard.TOOLS[tool]: command}, session_id="s1",
                                        task_id="t1", tool_call_id="c1")
+
+    def refused(self, command, tool="terminal"):
+        """The refusal text; fails when the call was let through."""
+        r = self.hook(command, tool)
+        self.assertEqual((r or {}).get("action"), "block", command)
+        return r["message"]
+
+    def edit(self, machine, **fields):
+        """A hand edit of the file, past the store's own checks."""
+        records = self.inv.load()
+        next(r for r in records if r["machine"] == machine).update(fields)
+        self.inv.save(records)
+
+    def ssh_config(self, text):
+        self.cfg.write_text("Host box-a-ssh\n  HostName box-a.example.test\n  User u\n" + text)
+        ssh_guard._state["cache"] = None
+
+    def audit(self):
+        return [json.loads(ln) for ln in self.audit_path.read_text().splitlines()] if self.audit_path.exists() else []
 
 
 class Matching(Base):
@@ -122,6 +147,184 @@ class Behaviour(Base):
         with mock.patch.object(Audit, "write", side_effect=OSError("disk full")), \
                 self.assertLogs("horos.ssh_guard", "WARNING"):
             self.assertEqual(self.hook("ssh box-a id")["action"], "block")
+
+
+class AgentSsh(Base):
+    """The per-machine agent_ssh setting: a call passes only when every machine it reaches is allowed."""
+
+    def test_only_the_exact_value_allowed_opens_a_machine(self):
+        self.refused("ssh box-a id")  # no field
+        for value in ("blocked", True, "Allowed", "yes", "allowed ", ["allowed"], 1, None):
+            with self.subTest(value=value):
+                self.edit("box-a", agent_ssh=value)
+                self.refused("ssh box-a id")
+
+    def test_allowed_lets_every_form_through_and_still_blocks_the_other_machine(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        for cmd in BLOCK:
+            with self.subTest(cmd=cmd):
+                if "box-b" in cmd:
+                    self.refused(cmd)
+                else:
+                    self.assertIsNone(self.hook(cmd), cmd)
+        self.assertIsNone(self.hook("import subprocess\nsubprocess.run(['ssh', 'box-a', 'id'])", "execute_code"))
+        self.refused("import subprocess\nsubprocess.run(['ssh', 'box-b', 'id'])", "execute_code")
+
+    def test_a_call_that_reaches_both_is_refused_and_names_only_the_blocked_machine(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        for tool, call in (("terminal", "ssh box-a id && ssh box-b id"), ("terminal", "scp box-a:/f box-b:/f"),
+                           ("execute_code", "run(['ssh', 'box-a']); run(['ssh', 'box-b'])")):
+            with self.subTest(call=call):
+                msg = self.refused(call, tool)
+                self.assertIn("box-b", msg)
+                self.assertNotIn("box-a", msg)
+        self.assertEqual({(x["event"], *x["machines"]) for x in self.audit()}, {("ssh_guard_refused", "box-b")})
+
+    def test_a_frozen_restricted_or_invalid_machine_stays_blocked(self):
+        for fields in ({"lock": "frozen"}, {"type": "restricted"}, {"type": "no-such-level"}, {"id": "NOT VALID"},
+                       {"id": "box-b"}):
+            with self.subTest(fields=fields):
+                self.edit("box-a", **{"id": "box-a", "type": "dev", "lock": "none", "agent_ssh": "allowed"})
+                self.assertIsNone(self.hook("ssh box-a id"))
+                self.edit("box-a", **fields)
+                self.refused("ssh box-a id")
+
+    def test_the_callers_team_scope_must_include_the_machines_board(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        teams = Teams()
+        teams.add("mine", ["board-y"], profiles=["pa"])
+        with mock.patch.object(ssh_guard.teams, "identity", lambda: ssh_guard.teams.Caller("pa", "")):
+            self.refused("ssh box-a id")
+            teams.update("mine", hardware_boards=["board-x"])
+            self.assertIsNone(self.hook("ssh box-a id"))
+        with mock.patch.object(ssh_guard.teams, "identity", lambda: ssh_guard.teams.Caller("stranger", "")):
+            teams.update("mine", hardware_boards=["board-y"])
+            self.assertIsNone(self.hook("ssh box-a id"))  # in no team: no team limit
+
+    def test_an_unreadable_teams_file_keeps_the_machine_blocked(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        path = Teams().path
+        path.parent.mkdir(parents=True)
+        for text in ("teams: nope\n", "teams: [\n"):
+            with self.subTest(text=text):
+                path.write_text(text)
+                with self.assertLogs("horos.ssh_guard", "WARNING"):
+                    self.refused("ssh box-a id")
+
+    def test_a_change_takes_effect_on_the_next_call(self):
+        self.refused("ssh box-a id")
+        self.inv.set_agent_ssh("box-a", "allowed")
+        self.assertIsNone(self.hook("ssh box-a id"))
+        self.inv.set_agent_ssh("box-a", "blocked")
+        self.refused("ssh box-a id")
+
+    def test_an_allowed_call_is_audited_with_the_refusals_fields_and_never_the_command(self):
+        self.refused("ssh box-a 'cat /etc/secret-token-123'")
+        self.inv.set_agent_ssh("box-a", "allowed")
+        self.assertIsNone(self.hook("ssh box-a 'cat /etc/secret-token-123'"))
+        self.assertIsNone(self.hook("ls"))  # reaches no machine: no line
+        refused, allowed = self.audit()
+        self.assertEqual((refused["event"], allowed["event"]), ("ssh_guard_refused", "ssh_guard_allowed"))
+        self.assertEqual({k: v for k, v in allowed.items() if k not in ("ts", "event")},
+                         {k: v for k, v in refused.items() if k not in ("ts", "event")})
+        self.assertNotIn("secret-token-123", self.audit_path.read_text())
+
+    def test_a_failing_audit_write_warns_and_still_allows(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        with mock.patch.object(Audit, "write", side_effect=OSError("disk full")), \
+                self.assertLogs("horos.ssh_guard", "WARNING"):
+            self.assertIsNone(self.hook("ssh box-a id"))
+
+    def test_the_refusal_names_the_operators_three_ways_in(self):
+        self.assertIn("ask the operator to connect it in Horos, to allow agent ssh for it, or to use its Console",
+                      self.refused("ssh box-b id"))
+
+
+class Aliases(Base):
+    """Every literal Host of the ssh config that leads to a machine is that machine."""
+
+    def reached(self, command, tool="terminal"):
+        return sorted(r["machine"] for r in ssh_guard.matches(tool, command))
+
+    def test_another_alias_with_the_same_hostname_is_the_same_machine(self):
+        self.ssh_config("Host spare-name\n  HostName BOX-A.example.test\n")
+        self.assertEqual(self.reached("ssh spare-name id"), ["box-a"])
+        self.assertEqual(self.reached("run(['ssh', 'spare-name'])", "execute_code"), ["box-a"])
+        self.refused("ssh spare-name id")
+        self.inv.set_agent_ssh("box-a", "allowed")
+        self.assertIsNone(self.hook("ssh spare-name id"))
+
+    def test_a_machine_name_that_is_a_host_brings_its_address_and_the_aliases_of_it(self):
+        self.ssh_config("Host box-b\n  HostName 192.0.2.7\nHost other-b\n  HostName 192.0.2.7\n")
+        for host in ("other-b", "192.0.2.7"):
+            with self.subTest(host=host):
+                self.assertEqual(self.reached(f"ssh {host} id"), ["box-b"])
+
+    def test_an_alias_in_an_included_file_counts(self):
+        extra = self.cfg.parent / "extra.conf"
+        extra.write_text("Host from-include\n  HostName box-a.example.test\n")
+        self.ssh_config(f'Host *\n  User u\nInclude "{extra}"\n')
+        self.assertEqual(self.reached("ssh from-include id"), ["box-a"])
+
+    def test_two_machines_at_one_address_are_both_reached_and_one_blocked_refuses(self):
+        self.inv.add("box-c", "board-x", "ssh", "dev", console={"kinds": ["ssh"], "ssh_alias": "box-c-ssh"})
+        self.ssh_config("Host box-c-ssh\n  HostName box-a.example.test\n  Port 2222\n")
+        self.assertEqual(self.reached("ssh box-a.example.test"), ["box-a", "box-c"])
+        self.inv.set_agent_ssh("box-a", "allowed")
+        self.assertIn("box-c", self.refused("ssh box-a.example.test"))
+        self.inv.set_agent_ssh("box-c", "allowed")
+        self.assertIsNone(self.hook("ssh box-a.example.test"))
+
+    def test_an_alias_that_jumps_through_a_machine_reaches_it(self):
+        self.ssh_config("Host far\n  HostName far.example.test\n  ProxyJump u@box-b:22\n"
+                        "Host farther\n  HostName farther.example.test\n  ProxyJump far\n"
+                        "Host direct\n  HostName direct.example.test\n  ProxyJump none\n")
+        self.assertEqual(self.reached("ssh far id"), ["box-b"])
+        self.assertEqual(self.reached("ssh farther id"), ["box-b"])  # each hop uses its own config
+        self.assertEqual(self.reached("ssh -J far elsewhere.example.test"), ["box-b"])
+        self.assertEqual(self.reached("ssh direct id"), [])
+
+    def test_a_console_alias_that_jumps_reaches_both_machines(self):
+        self.cfg.write_text("Host box-a-ssh\n  HostName box-a.example.test\n  ProxyJump box-b\n")
+        self.assertEqual(self.reached("ssh box-a-ssh id"), ["box-a", "box-b"])
+        self.inv.set_agent_ssh("box-a", "allowed")
+        self.assertNotIn("box-a", self.refused("ssh box-a-ssh id"))
+
+    def test_jump_loops_end(self):
+        self.ssh_config("Host l1\n  HostName l1.example.test\n  ProxyJump l2\nHost l2\n  HostName l2.example.test\n  ProxyJump l1,box-b\n")
+        self.assertEqual(self.reached("ssh l1 id"), ["box-b"])
+
+    def test_resolving_is_bounded_and_uses_what_it_has(self):
+        self.ssh_config("Host spare-name\n  HostName box-a.example.test\n")
+        with mock.patch.object(ssh_guard, "RESOLVE_BUDGET_S", 0), self.assertLogs("horos.ssh_guard", "WARNING"):
+            self.assertEqual(self.reached("ssh box-a-ssh id"), ["box-a"])
+            self.assertEqual(self.reached("ssh spare-name id"), [])
+
+    def test_the_config_is_resolved_once_per_change(self):
+        seen = []
+        ssh_guard.configure(resolve=lambda cfg, alias, timeout: seen.append(alias))
+        self.hook("ssh box-a id"); self.hook("ssh box-b id")
+        self.assertEqual(sorted(seen), ["box-a", "box-a-ssh", "box-b"])
+
+
+class Hops(Base):
+    """The remote command of an ssh call is a shell command of its own."""
+
+    def test_a_hop_through_an_allowed_machine_is_refused(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        for cmd in ("ssh box-a 'ssh box-b id'", "ssh box-a ssh box-b id", "ssh -t u@box-a -- ssh box-b", "ssh box-a -J box-b id",
+                    "ssh box-a \"bash -c 'scp /f box-b:/tmp'\"", "ssh box-a 'cd /x && rsync -a . u@box-b:/srv'",
+                    "ssh other-host 'ssh box-b id'", "mosh box-a -- ssh box-b", "ssh box-a \"ssh box-a 'ssh box-b id'\""):
+            with self.subTest(cmd=cmd):
+                msg = self.refused(cmd)
+                self.assertIn("box-b", msg)
+                self.assertNotIn("box-a", msg)
+
+    def test_a_remote_command_that_opens_no_ssh_passes(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        for cmd in ("ssh box-a uptime", "ssh box-a 'echo ssh box-b'", "ssh box-a -p 22 'grep box-b /etc/hosts'"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hook(cmd), cmd)
 
 
 class Registration(unittest.TestCase):

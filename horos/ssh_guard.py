@@ -2,10 +2,13 @@
 
 Registered as a Hermes ``pre_tool_call`` hook. A ``terminal`` command or ``execute_code`` body that would run ssh, scp,
 sftp, rsync, mosh, sshfs or ssh-copy-id against an inventory machine (its name, its console ssh alias or that alias's
-resolved HostName), or that names it as a ``user@host:`` / ``ssh://`` remote, is refused with a message pointing at the
-Horos path for that machine: ``hw_exec`` / ``hw_script`` when it is connected, the operator otherwise. Every refusal
-is audited (command hash and length only, never the command). Best effort against a model, not a sandbox: an
-obfuscated command can still slip past; the parser reads shell syntax, the code check is a word match.
+resolved HostName, or any other alias in the ssh config that leads to it, directly or as a jump host), or that names it
+as a ``user@host:`` / ``ssh://`` remote, is refused with a message pointing at the Horos path for that machine:
+``hw_exec`` / ``hw_script`` when it is connected, the operator otherwise. The command an ssh call runs remotely is
+checked too. The operator may let agents ssh to a machine (its ``agent_ssh`` setting); a call passes only when every
+machine it reaches is allowed. Every refusal and every call let through by that setting is audited (command hash and
+length only, never the command). Best effort against a model, not a sandbox: an obfuscated command can still slip past;
+the parser reads shell syntax, the code check is a word match.
 
 Fails open: a guard error is logged and the call proceeds, so a broken inventory cannot take the terminal down.
 """
@@ -18,8 +21,13 @@ import os
 import re
 import shlex
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import teams
+from .console import ssh_config_aliases
+from .health import _passwd_home
 from .store import AGENT_LIVE, CONNECTED
 
 log = logging.getLogger("horos.ssh_guard")
@@ -39,6 +47,9 @@ SSH_URL = re.compile(r"^(?:ssh|sftp|scp)://(?:[^@/]+@)?(\[[^\]]+\]|[^:/]+)")
 USER_REMOTE = re.compile(r"^[^@/:\s]+@(\[[^\]]+\]|[^:/\s]+):")
 BARE_REMOTE = re.compile(r"^(\[[^\]]+\]|[A-Za-z0-9][A-Za-z0-9._-]*):(?!//)")
 MAX_DEPTH = 4
+RESOLVE_BUDGET_S = 5.0  # all ssh -G calls of one refresh together: Hermes blocks a tool call whose hook runs too long
+RESOLVE_TIMEOUT_S = 3.0  # one ssh -G call
+RESOLVE_WORKERS = 8
 
 _state = {"inventory": None, "enabled": lambda: True, "audit": None, "ssh_config": None, "resolve": None, "cache": None}
 
@@ -61,15 +72,20 @@ def _host(token):
     return token.split(":", 1)[0] if token.count(":") == 1 else token
 
 
-def _ssh_hosts(args):
-    """ssh-style argv after the program: the destination (first positional) plus every -J / ProxyJump hop."""
-    hosts, i = [], 0
+def _ssh_hosts(args, depth):
+    """ssh-style argv after the program: the destination (first positional), every -J / ProxyJump hop, and the hosts
+    the remote command reaches. ssh reads options after the destination too, and joins the command's words by spaces."""
+    hosts, i, destination, remote = [], 0, False, []
     while i < len(args):
         a = args[i]
         if a == "--":
-            if i + 1 < len(args):
-                hosts.append(args[i + 1])
-            break
+            if destination:
+                remote = args[i + 1:]
+                break
+            hosts.extend(args[i + 1:i + 2])
+            destination = True
+            i += 2
+            continue
         if a.startswith("-") and len(a) > 1 and not a.startswith("--"):
             flag = a[1:]
             for j, ch in enumerate(flag):
@@ -87,9 +103,15 @@ def _ssh_hosts(args):
         if a.startswith("--"):
             i += 1
             continue
+        if destination:
+            remote = args[i:]
+            break
         m = SSH_URL.match(a)
         hosts.append(m.group(1) if m else a)
-        break
+        destination = True
+        i += 1
+    if remote and depth < MAX_DEPTH:
+        hosts.extend(command_hosts(" ".join(remote), depth + 1))
     return hosts
 
 
@@ -160,12 +182,12 @@ def command_hosts(command, depth=0):
                 out.extend(command_hosts(script, depth + 1))
             continue
         if prog in SSH_PROGS:
-            out.extend(_ssh_hosts(args))
+            out.extend(_ssh_hosts(args, depth))
         elif prog in COPY_PROGS:
             for a in args:
                 if a.startswith("-"):
                     for inner in re.findall(r"(?:^|\s)ssh\s.*", a) if prog == "rsync" else ():
-                        out.extend(_ssh_hosts(shlex.split(inner)[1:]))
+                        out.extend(_ssh_hosts(shlex.split(inner)[1:], depth))
                     continue
                 m = USER_REMOTE.match(a) or BARE_REMOTE.match(a) or SSH_URL.match(a)
                 if m:
@@ -177,17 +199,33 @@ def command_hosts(command, depth=0):
     return out
 
 
-def _resolve_hostname(cfg, alias):
+def _resolve_alias(cfg, alias, timeout):
+    """(HostName, [jump hosts]) of an ssh config name, as ssh itself reads the config; (None, []) when it cannot tell."""
     try:
-        r = subprocess.run(["ssh", "-G", "-F", str(cfg), "--", alias], capture_output=True, text=True, timeout=3,
+        r = subprocess.run(["ssh", "-G", "-F", str(cfg), "--", alias], capture_output=True, text=True, timeout=timeout,
                            stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
-        return None
-    for line in r.stdout.splitlines() if r.returncode == 0 else ():
-        key, _, value = line.partition(" ")
-        if key == "hostname" and value:
-            return value.strip()
-    return None
+        return None, []
+    found = dict(line.split(" ", 1) for line in r.stdout.splitlines() if " " in line) if r.returncode == 0 else {}
+    jump = found.get("proxyjump", "none").strip()
+    return found.get("hostname", "").strip() or None, [] if jump.lower() == "none" else jump.split(",")
+
+
+def _resolve_all(cfg, names):
+    """{name: (HostName, [jump hosts])}, within RESOLVE_BUDGET_S; names it does not get to are left out."""
+    resolve = _state["resolve"] or _resolve_alias
+    deadline = time.monotonic() + RESOLVE_BUDGET_S
+
+    def one(name):
+        left = deadline - time.monotonic()
+        return resolve(cfg, name, min(RESOLVE_TIMEOUT_S, left)) if left > 0 else None
+
+    with ThreadPoolExecutor(RESOLVE_WORKERS) as pool:
+        got = {name: res for name, res in zip(names, pool.map(one, names)) if res}
+    if time.monotonic() >= deadline:
+        log.warning("ssh guard: resolving the ssh config took over %s s; %d of %d names resolved", RESOLVE_BUDGET_S,
+                    len(got), len(names))
+    return got
 
 
 def _stamp(path):
@@ -198,35 +236,54 @@ def _stamp(path):
 
 
 def targets():
-    """{lowercase token: record} for every inventory machine: its name, console ssh alias and the alias's HostName."""
+    """{lowercase token: [records]} for every name or address that leads to an inventory machine: its name, its console ssh
+    alias, the HostName of either, every other ssh config alias with one of those addresses, and every alias that jumps
+    through one of these."""
     inv = _state["inventory"]() if callable(_state["inventory"]) else _state["inventory"]
     cfg = _state["ssh_config"]() if callable(_state["ssh_config"]) else _state["ssh_config"]
     key = (str(inv.path), _stamp(inv.path), str(cfg), _stamp(cfg) if cfg else None)
     cache = _state["cache"]
     if cache and cache[0] == key:
         return cache[1]
-    resolve = _state["resolve"] or _resolve_hostname
     out = {}
+
+    def add(token, recs):
+        have = out.setdefault(token.lower(), [])
+        new = [r for r in recs if not any(r is h for h in have)]
+        have.extend(new)
+        return bool(new)
+
+    own = []  # (record, the names Horos itself knows it by)
     for rec in inv.list():
-        names = {rec["machine"]}
         alias = (rec.get("console") or {}).get("ssh_alias")
-        if alias:
-            names.add(alias)
-            hostname = resolve(cfg, alias) if cfg and Path(cfg).exists() else None
-            if hostname:
-                names.add(hostname)
+        own.append((rec, [rec["machine"], alias] if alias else [rec["machine"]]))
+    resolved = {}
+    if own and cfg and Path(cfg).exists():
+        aliases = ssh_config_aliases(Path(cfg).parent.parent, Path(_passwd_home()) / ".ssh")
+        resolved = _resolve_all(cfg, list(dict.fromkeys([n for _, names in own for n in names] + sorted(aliases))))
+    for rec, names in own:
         for n in names:
-            out.setdefault(n.lower(), rec)
+            add(n, [rec])
+            hostname = resolved.get(n, (None, []))[0]
+            if hostname:
+                add(hostname, [rec])
+    addresses = {token: list(recs) for token, recs in out.items()}
+    for name, (hostname, _jumps) in resolved.items():
+        add(name, addresses.get((hostname or "").lower(), []))
+    grew = True
+    while grew:  # a jump host may itself jump
+        grew = any([add(name, out.get(_host(hop), [])) for name, (_h, jumps) in resolved.items() for hop in jumps])
     _state["cache"] = (key, out)
     return out
 
 
 def _word_hits(text, table):
-    hits = []
-    for token, rec in table.items():
-        if re.search(r"(?<![\w.-])" + re.escape(token) + r"(?![\w-])", text, re.I):
-            hits.append(rec)
-    return hits
+    return _unique(r for token, recs in table.items() for r in recs
+                   if re.search(r"(?<![\w.-])" + re.escape(token) + r"(?![\w-])", text, re.I))
+
+
+def _unique(recs):
+    return list({id(r): r for r in recs}.values())
 
 
 def matches(tool_name, text):
@@ -240,12 +297,20 @@ def matches(tool_name, text):
         hosts = command_hosts(text)
     except ValueError:  # unbalanced quotes: fall back to the word match the code check uses
         return _word_hits(text, table) if CODE_HINT.search(text) else []
-    found = {}
-    for h in hosts:
-        rec = table.get(_host(h))
-        if rec is not None:
-            found[rec["machine"]] = rec
-    return list(found.values())
+    return _unique(r for h in hosts for r in table.get(_host(h), []))
+
+
+def _blocked(recs):
+    """The records of ``recs`` the calling agent may not ssh to. Anything unclear counts as blocked."""
+    allowed = [r for r in recs if r["agent_ssh"] == "allowed" and r["lock"] != "frozen"]
+    if allowed:
+        try:
+            scope = teams.scope(teams.identity(), teams.Teams().load())
+            allowed = [r for r in allowed if teams.refusal(scope, r) is None]
+        except Exception:  # noqa: BLE001 - fail closed: without a team scope no machine is allowed
+            log.warning("ssh guard could not read the caller's team scope", exc_info=True)
+            allowed = []
+    return [r for r in recs if not any(r is a for a in allowed)]
 
 
 def message(tool_name, recs):
@@ -258,7 +323,7 @@ def message(tool_name, recs):
                          "the script as body), and use hw_read/hw_write/hw_patch for files")
         else:
             parts.append(f"{m} is not connected (contact {rec.get('contact')!r}): ask the operator to connect it in "
-                         "Horos or to use its Console")
+                         "Horos, to allow agent ssh for it, or to use its Console")
     return (f"Horos refused this {tool_name} call: it would open ssh to a machine in the Horos inventory. "
             "Horos holds these machines' access; do not ssh, scp or rsync to them yourself, and do not retry another "
             "way. " + "; ".join(parts) + ".")
@@ -278,13 +343,15 @@ def pre_tool_call(tool_name=None, args=None, session_id="", task_id="", tool_cal
         return None
     if not recs:
         return None
+    blocked = _blocked(recs)
     text = args[key].encode("utf-8", "replace")
     audit = _state["audit"]() if callable(_state["audit"]) else _state["audit"]
     if audit is not None:
         try:
-            audit.write("ssh_guard_refused", tool=tool_name, machines=sorted(r["machine"] for r in recs),
+            audit.write("ssh_guard_refused" if blocked else "ssh_guard_allowed", tool=tool_name,
+                        machines=sorted(r["machine"] for r in blocked or recs),
                         session_id=session_id, task_id=task_id, tool_call_id=tool_call_id,
                         command_sha256=hashlib.sha256(text).hexdigest(), command_len=len(text))
         except OSError:
             log.warning("ssh guard could not write its audit line", exc_info=True)
-    return {"action": "block", "message": message(tool_name, recs)}
+    return {"action": "block", "message": message(tool_name, blocked)} if blocked else None

@@ -83,8 +83,8 @@ def _host_tokens(path: Path, ssh_dir: Path, seen: set, depth: int, out: set):
                 if not any(c in tok for c in "*?!"):
                     out.add(tok.strip('"'))
         else:
-            for pat in rest.split():
-                pat = os.path.expanduser(pat.strip('"'))
+            for quoted, plain in re.findall(r'"([^"]*)"|(\S+)', rest):
+                pat = os.path.expanduser(quoted or plain)
                 if not os.path.isabs(pat):
                     pat = str(ssh_dir / pat)  # relative Include is relative to ~/.ssh
                 for hit in sorted(glob.glob(pat)):

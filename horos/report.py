@@ -49,7 +49,7 @@ def build(inv: Inventory, health=None) -> dict:
         "total": len(rows),
         "boards": {
             b: [
-                {**{k: r[k] for k in ("machine", "board", "type", "lock", "watched", "contact", "console_mode", "agent_actions", "cap",
+                {**{k: r[k] for k in ("machine", "board", "type", "lock", "watched", "contact", "console_mode", "agent_actions", "agent_ssh", "cap",
                                                   "proposed_type") if k in r},
                  "health": _health_of(r, health)}
                 for r in rs
@@ -77,15 +77,15 @@ def render(inv: Inventory, fmt: str = "md", health=None) -> str:
         raise HorosError("format must be md or json")
     lines = ["# Horos hardware report", "", f"Machines: {data['total']}", ""]
     for board, rs in data["boards"].items():
-        lines += [f"## {board}", "", "| machine | board | type | lock | contact | console | agent | watched | health |",
-                  "|---|---|---|---|---|---|---|---|---|"]
+        lines += [f"## {board}", "", "| machine | board | type | lock | contact | console | agent | agent ssh | watched | health |",
+                  "|---|---|---|---|---|---|---|---|---|---|"]
         for r in rs:
             t = r["type"] + (f" (untagged, cap {r['cap']})" if r.get("cap") else "")
             h = r["health"]
             hs = h["status"] + (f" ({h['latency_ms']} ms)" if h["latency_ms"] is not None else "") + (f": {h['last_error']}" if h["last_error"] else "")
             if r["contact"] == "connected":
                 hs += _stats_note(h.get("stats"))
-            lines.append(f"| {r['machine']} | {r['board']} | {t} | {r['lock']} | {r['contact']} | {r['console_mode']} | {r['agent_actions']} | "
+            lines.append(f"| {r['machine']} | {r['board']} | {t} | {r['lock']} | {r['contact']} | {r['console_mode']} | {r['agent_actions']} | {r['agent_ssh']} | "
                          f"{'yes' if r['watched'] else 'no'} | {hs} |")
         lines.append("")
     lines += ["## Counts by type", ""]

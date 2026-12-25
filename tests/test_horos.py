@@ -715,5 +715,100 @@ class Levels(Base):
         self.assertIn("| console | agent |", report.render(self.inv, "md"))
 
 
+class AgentSshSetting(Base):
+    """agent_ssh, the operator's per-machine permission for an agent's own ssh (the guard's side: test_ssh_guard)."""
+
+    _ctx, cli = Tests._ctx, Levels.cli
+
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {"HERMES_HOME": str(self.tmp / "home")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.inv.add("box-a", "board-a", "ssh", type="dev")
+
+    def audit(self):
+        p = self.tmp / "home" / "plugin-data" / "horos" / "console-audit.jsonl"
+        return [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
+
+    def test_an_existing_inventory_loads_unchanged_and_every_machine_reads_blocked(self):
+        self.path.write_text("records:\n- {id: old-a, machine: old-a, board: b, access: ssh, lock: none, contact: watched, "
+                             "watched: true, vault: []}\n- {machine: old-b, board: b}\n")
+        before = self.path.read_bytes()
+        self.assertEqual([r["agent_ssh"] for r in self.inv.list()], ["blocked", "blocked"])
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_set_and_clear(self):
+        self.assertEqual(self.inv.set_agent_ssh("box-a", "allowed")["agent_ssh"], "allowed")
+        self.assertEqual((rows(self.inv)[0]["agent_ssh"], self.inv.get("box-a")["contact"]), ("allowed", "never"))
+        self.assertEqual(self.inv.set_agent_ssh("box-a", "blocked")["agent_ssh"], "blocked")
+        self.assertNotIn("agent_ssh", rows(self.inv)[0])  # blocked is the default: nothing is written
+        for bad in ("yes", True, None, ""):
+            with self.subTest(bad=bad), self.assertRaises(HorosError):
+                self.inv.set_agent_ssh("box-a", bad)
+
+    def test_frozen_refuses_both_values_and_restricted_refuses_allowed(self):
+        self.inv.set_lock("box-a", "frozen")
+        for value in store.AGENT_SSH:
+            with self.subTest(value=value), self.assertRaisesRegex(HorosError, "frozen"):
+                self.inv.set_agent_ssh("box-a", value)
+        self.inv.add("r1", "board-a", "ssh", type="restricted")
+        with self.assertRaisesRegex(HorosError, "restricted"):
+            self.inv.set_agent_ssh("r1", "allowed")
+        self.assertEqual(self.inv.set_agent_ssh("r1", "blocked")["agent_ssh"], "blocked")
+
+    def test_retyping_to_restricted_removes_the_field_for_good(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        self.assertEqual(self.inv.set_type("box-a", "test")["agent_ssh"], "allowed")
+        self.assertEqual(self.inv.set_type("box-a", "restricted")["agent_ssh"], "blocked")
+        self.assertNotIn("agent_ssh", rows(self.inv)[0])
+        self.assertEqual(self.inv.set_type("box-a", "dev", operator=True)["agent_ssh"], "blocked")
+
+    def test_seed_carries_the_field_and_refuses_a_bad_value(self):
+        good = write_seed(self.tmp, "records:\n  - {machine: s1, board: b, type: dev, agent_ssh: allowed}\n  - {machine: s2, board: b, agent_ssh: blocked}\n")
+        self.inv.import_seed(good)
+        self.assertEqual([self.inv.get(m)["agent_ssh"] for m in ("s1", "s2")], ["allowed", "blocked"])
+        for fields in ("agent_ssh: yes", "agent_ssh: allowed, type: restricted"):
+            with self.subTest(fields=fields), self.assertRaisesRegex(HorosError, "seed record 0"):
+                self.inv.read_seed(write_seed(self.tmp, "records:\n  - {machine: s3, board: b, %s}\n" % fields))
+
+    def test_cli_sets_prints_and_audits_who_changed_it(self):
+        self.assertEqual(self.cli("ssh", "box-a")[:2], (0, "blocked\n"))
+        self.assertEqual(self.cli("ssh", "box-a", "allow")[:2], (0, "ok\n"))
+        self.assertEqual(self.cli("ssh", "box-a")[:2], (0, "allowed\n"))
+        self.assertEqual(self.cli("ssh", "box-a", "allow")[0], 0)  # nothing changed: no audit line
+        self.assertEqual(self.cli("ssh", "box-a", "block")[0], 0)
+        self.assertEqual([(x["event"], x["machine"], x["old"], x["new"], x["who"]["provider"]) for x in self.audit()],
+                         [("agent_ssh_set", "box-a", "blocked", "allowed", "cli"), ("agent_ssh_set", "box-a", "allowed", "blocked", "cli")])
+        self.assertTrue(self.audit()[0]["who"]["user_id"])
+
+    def test_cli_refusals_exit_1_and_write_no_audit_line(self):
+        self.inv.set_lock("box-a", "frozen")
+        self.assertEqual((self.cli("ssh", "box-a", "allow")[0], self.cli("ssh", "nope", "allow")[0]), (1, 1))
+        self.assertEqual(self.audit(), [])
+
+    def test_cli_list_says_where_agent_ssh_is_allowed_in_the_last_column(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        self.assertEqual(self.cli("list")[1].rstrip("\n").split("\t")[-1], "ssh=allowed")
+
+    def test_agents_can_read_the_value_and_no_tool_can_set_it(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        _, _, ctx = self.cli("list")
+        call = lambda n, a: json.loads(ctx.tools[n]["handler"](a))  # noqa: E731
+        self.assertEqual([m["agent_ssh"] for m in call("hw_list", {})["machines"]], ["allowed"])
+        for name, schema in horos.SCHEMAS.items():
+            self.assertNotIn("agent_ssh", schema["properties"], name)
+        added = call("hw_add", {"machine": "x", "board": "board-a", "access": "ssh", "type": "dev", "agent_ssh": "allowed"})
+        self.assertEqual((added["agent_ssh"], "agent_ssh" in rows(self.inv)[1]), ("blocked", False))
+        self.assertNotIn("hw_ssh", ctx.tools)
+
+    def test_the_report_carries_the_value_in_json_and_md(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        self.assertEqual(json.loads(report.render(self.inv, "json"))["boards"]["board-a"][0]["agent_ssh"], "allowed")
+        md = report.render(self.inv, "md").splitlines()
+        head, row = (next(ln for ln in md if ln.startswith(p)).split("|") for p in ("| machine", "| box-a"))
+        self.assertEqual(row[head.index(" agent ssh ")], " allowed ")
+
+
 if __name__ == "__main__":
     unittest.main()
