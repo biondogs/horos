@@ -550,21 +550,21 @@ fn another_hosts_unit_that_runs_here_is_stopped_before_the_helper_starts() {
 
 #[test]
 fn a_process_with_the_helpers_name_but_another_command_is_never_signalled() {
-    not_signalled("/bin/sleep", |_| vec!["600".into()]);
-    let like_the_helper = |socket: &str| ["-c", "sleep 600; :", "run", "--socket", socket].map(String::from).to_vec();
-    not_signalled("/bin/bash", like_the_helper);
+    not_signalled(&[]);
+    not_signalled(&["run", "--socket"]); // and the socket: the end of the helper's own command line
 }
 
-fn not_signalled(program: &str, args: impl Fn(&str) -> Vec<String>) {
+fn not_signalled(more_args: &[&str]) {
     let (lab, bin) = background_lab("alpha");
     let fake = lab.root.join("horos-agentd");
-    symlink(program, &fake).unwrap(); // the process then has the link's name
+    symlink("/bin/bash", &fake).unwrap(); // the process then has the link's name
     let socket = lab.background_dir("alpha").join("agentd.sock");
-    let mut other = Command::new(&fake).args(args(socket.to_str().unwrap())).spawn().unwrap();
+    let mut other = Command::new(&fake).args(["-c", "sleep 600; :"]).args(more_args).arg(&socket).spawn().unwrap();
     crash(&lab);
     let stat = fs::read_to_string(format!("/proc/{}/stat", other.id())).unwrap();
     let start = stat.rsplit(')').next().unwrap().split_whitespace().nth(19).unwrap().to_string();
     fs::write(lab.state_dir("alpha").join("background.pid"), format!("{} {start}\n", other.id())).unwrap();
+    assert_eq!(fs::read_to_string(format!("/proc/{}/comm", other.id())).unwrap(), "horos-agentd\n");
     bridge(&lab, &bin, "alpha");
     assert!(lab.json(&bin, "alpha", &["uninstall"]).0);
     assert!(other.try_wait().unwrap().is_none(), "it still runs");
