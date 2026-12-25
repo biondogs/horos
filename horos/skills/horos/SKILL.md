@@ -19,16 +19,23 @@ Horos is the operator's hardware inventory: one file of machines, each with a bo
 - To answer "what hardware do we have": `hw_report` (md or json).
 - To record a new or changed machine, only where the level table below allows it.
 
-The inventory tools (`hw_list`, `hw_report` and the writes) never contact a machine and hold no credentials. Only the seventeen agent tools act on a machine, and only a `connected` one, through its agent daemon. Never reach a machine any other way.
+The inventory tools (`hw_list`, `hw_report` and the writes) never contact a machine and hold no credentials. Only the seventeen agent tools act on a machine, and only a `connected` one, through its agent daemon. Never reach a machine any other way, except as *Agent ssh* below allows.
 
 ## Tools
 - Read: `hw_list` (optional filters `board`, `type`, `watched`, `contact`), `hw_report` (`format` md or json).
 - Write: `hw_add` (`machine`, `board`, `access` ssh|tailscale|none; optional `type`, `contact`, `vault` names), `hw_retire` (`machine`), `hw_type` (`machine`, `type`), `hw_board` (`machine`, `board`; not on a frozen machine, and a restricted one is the operator's call), `hw_lock` (`machine`, `lock` none|frozen), `hw_watch` (`machine`, `state` on|off), `hw_contact` (`machine`, `contact`).
 
+## Agent ssh
+`hw_list` rows carry `agent_ssh`: `blocked` (the default) or `allowed`. Only the operator sets it; no tool does.
+- **`blocked`: never ssh, scp, sftp or rsync to the machine yourself**, whatever its contact.
+- **`allowed`: you may, and only as a backup.** On a `connected` machine use the `hw_*` tools; ssh is for when its helper is down. On any other machine use that machine's own agent first, if it has one.
+- It does not hold while the machine is frozen or outside your team, and a call that also reaches a `blocked` machine (a second host, a jump host, an ssh run on the far side) is refused whole.
+- Use the ssh config alias the operator set up. Never hop from an allowed machine to another one.
+
 ## Contact policy
 Contact defaults to `never`. Only the operator raises it (`on-request`, `watched`); you never raise it for them. Do not call `hw_contact` or `hw_watch` with a higher value unless the operator has said so in this conversation. `connected` (a machine running the Horos agent) is operator-only: the tools refuse it. A `restricted` machine refuses any tool call that raises its contact above `never`. A frozen machine refuses type/watch/contact/retire changes.
 
-**Never build an ssh string, command or tunnel to any Horos machine yourself, whatever its contact.** Not from its hostname, not from the vault refs, not from memory of an earlier session. Contact `on-request` means Horos checks it when the operator clicks Check now or opens its console; `watched` is Horos's scheduled health check. Neither is an invitation for you to connect: only the `hw_*` agent tools on a `connected` machine are.
+**Never build an ssh string, command or tunnel to a Horos machine yourself unless `hw_list` shows `agent_ssh: allowed` for it (see *Agent ssh*), whatever its contact.** Not from its hostname, not from the vault refs, not from memory of an earlier session. Contact `on-request` means Horos checks it when the operator clicks Check now or opens its console; `watched` is Horos's scheduled health check. Neither is an invitation for you to connect.
 
 ## Levels and what an agent may do
 The level is the machine's type. An untagged machine is treated as production.
@@ -56,8 +63,8 @@ Type changes are the operator's call. At `propose` levels you may suggest a type
 - **They refuse without agent access or policy.** A machine that is not `connected`, is frozen, or whose level allows no agent actions refuses every call; a policy denial comes back with the rule that refused it (`groups.*`, `paths.*`). A refusal means stop and tell the operator, not retry another way.
 - **Results are structured JSON, never raw ssh output**; the level table above still applies (`observe` reads only, `propose` may write).
 - **Check load before heavy work.** Before builds, long jobs or big file transfers, call `hw_stats` first; if load, memory or disk is high, pick another machine or tell the operator.
-- **A refused `hw_*` call is final.** Stop and tell the operator. Do not fall back to your terminal or ssh.
-- **Horos refuses your own ssh.** A terminal or code call that would ssh, scp or rsync to an inventory machine comes back as "Horos refused this ... call" and is audited. Do as the message says (`hw_exec` / `hw_script` on a connected machine, otherwise ask the operator); never rephrase the command to get around it.
+- **A refused `hw_*` call is final.** Stop and tell the operator. Do not fall back to your terminal or ssh, even where `agent_ssh` is `allowed`: that is for a helper that does not answer, not for a refusal.
+- **Horos refuses your own ssh.** A terminal or code call that would ssh, scp or rsync to a machine where `agent_ssh` is `blocked` comes back as "Horos refused this ... call" and is audited. Do as the message says (`hw_exec` / `hw_script` on a connected machine, otherwise ask the operator); never rephrase the command to get around it.
 
 ## Teams and machine notes
 - **Your reach may be limited to your team's machines.** The operator can bind your profile or kanban board to a team; then `hw_list` and the other tools show and act on only that team's machines.
@@ -67,7 +74,7 @@ Type changes are the operator's call. At `propose` levels you may suggest a type
 ## Who owns access
 Horos owns access to each machine: the gateway's ssh config entry and key for it (used by the agent daemon bridge, health checks and the operator console), the vault refs and the credential lifecycle. So:
 - Never use your own keys, never ask the user for a password, key or passphrase for a horos machine, never read `~/.ssh` or vault material to reach one.
-- A machine that is not `connected`: tell the operator to connect it (or to run the console) instead of sshing.
+- A machine that is neither `connected` nor `agent_ssh: allowed`: tell the operator to connect it, to allow agent ssh for it, or to use its Console.
 
 ## Credentials
 - `hw_cred_list` (optional `machine`, `status`, `kind`) and `hw_cred_due` (optional `machine`, `within`) list credentials: names, dates, statuses and fingerprints only. They never return a value, and no tool reveals one.

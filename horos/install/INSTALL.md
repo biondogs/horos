@@ -63,6 +63,11 @@ ssh config the health check and the Console read: `$HOME/.ssh/config` of the gat
 `~` and relative Includes against the passwd home). Each record needs `console.ssh_alias` equal to a literal `Host`
 there: `hermes hw console <machine> --kind ssh --ssh-alias <alias>`.
 
+Agents may not ssh to an inventory machine themselves. For one the helper cannot run on (macOS, Windows), allow it with
+`hermes hw ssh <machine> allow` (`block` takes it back); see *SSH guard* in `README.md`. An inventory from 2.0.0 needs no
+edit: every machine starts blocked. The guard now also refuses the other `Host` aliases of an inventory machine, aliases
+that jump through one, and an ssh run on the far side of another, so check any alias your agents rely on.
+
 Existing files from before the `contact` field: `hermes hw migrate-contact` (dry run), then `--write`.
 
 ## 4. Monitoring (optional)
@@ -236,7 +241,7 @@ methods for agent callers. Rotation, issue and mark-rotated exist only on the da
 single-use nonce) and the CLI above.
 
 ## 7. Check it worked
-- `hermes hw list` prints your machines with `console=` and `agent=` columns.
+- `hermes hw list` prints your machines with `console=` and `agent=` columns, and `ssh=allowed` last where agents may ssh.
 - The Horos page loads; a `never` machine reads *not monitored* and its Check now answers 403.
 - A `watched` or `on-request` machine reads up/down after a check (`HH/plugin-data/horos/health.json` holds the result).
 - Process evidence the shipped runner was used: `ps -eo args | grep "[s]sh -F"` while a check runs.

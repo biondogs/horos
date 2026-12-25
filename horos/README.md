@@ -7,9 +7,9 @@ the short front page is the [repo README](../README.md).
 
 One YAML file lists your machines: `machine, board, access (ssh|tailscale|none),
 type (restricted|production|staging|test|dev|prototype), lock (none|frozen), contact
-(never|on-request|watched|connected), watched, vault refs, proposed_type`. Tools
+(never|on-request|watched|connected), watched, agent_ssh (blocked|allowed), vault refs, proposed_type`. Tools
 `hw_list hw_add hw_retire hw_type hw_board hw_lock hw_watch hw_contact hw_report` and an `hw` CLI
-(`list add retire type board lock watch contact agent report import migrate-contact console discover probe`) change that file only.
+(`list add retire type board lock watch contact ssh agent report import migrate-contact console discover probe`) change that file only.
 The plugin id is `horos`; the `hw` command name is unchanged.
 
 The catalog installs `horos/` (`subdir: horos`). Plugin paths here are relative to that
@@ -32,7 +32,8 @@ source repository root, not part of the install.
 - **Secrets.** Horos stores vault reference names only, never values. The vault session (`BW_SESSION`) is its
   `bw_session` secret setting, read through Hermes' secret route.
 - **Agents.** Hermes agents act on machines only through the `hw_*` tools and the level's policy, or through a bound
-  terminal; the ssh guard refuses an agent's own ssh to an inventory machine. Every refusal is audited.
+  terminal; the ssh guard refuses an agent's own ssh to an inventory machine unless you allow it for that machine
+  (`hw ssh <machine> allow`, default blocked). Every refusal is audited, and so is every call that setting lets through.
 
 ## What is in it
 Release 1 (v1.3.0, shipped):
@@ -80,7 +81,7 @@ Release 2 (v2.0.0):
 
   `console: disabled` means no Console or URL buttons and a refused nonce (`console_disabled`); `confirm` is
   the normal nonce-confirmed, audited session. `agent_actions` (`none`; `observe` = read; `propose` = may write)
-  is reported on each record, in `hw list` (`console=... agent=...`), `hw report` and the dashboard `/entities`
+  is reported on each record, in `hw list` (`console=... agent=...`, then `ssh=allowed` where agent ssh is), `hw report` and the dashboard `/entities`
   JSON; the MCP server gates writes on it. An unknown `type` is treated as `restricted`.
 
   Restricted is sticky: retyping a restricted machine is operator-only (`hw type`, dashboard; the `hw_type`
@@ -91,7 +92,7 @@ Release 2 (v2.0.0):
   each record's contact policy.
 - Untagged records (no `type`) report `production` and are capped `L0`. Discovery only writes
   `proposed_type`; `hw_type` (operator) sets `type`.
-- `lock: frozen` refuses type, watch, contact and retire changes (unlock first).
+- `lock: frozen` refuses type, watch, contact, agent ssh and retire changes (unlock first).
 - Vault entries are reference names, never values. The plugin stores no credentials.
 - No tool opens a session. The dashboard's health check runs `ssh` to a machine's recorded console alias, but only
   as that machine's `contact` policy allows (default `never` = nothing); see *What the default contacts*.
@@ -139,7 +140,7 @@ On a connected machine, seventeen agent tools (`agent_tools.py`, spec 9.2) act t
 
 CLI (`hw <command>`): `list` (`--board --type --watched yes|no --contact`), `add <machine> <board> <access>`
 (`--id --type --vault --contact`), `retire`, `type`, `lock`, `watch <machine> on|off`, `contact`, `report`
-(`--format md|json`, `--notify`), `import <file>`, `migrate-contact` (`--write`), `console <machine>`
+(`--format md|json`, `--notify`), `ssh <machine> [allow|block]` (no value prints the current one; no tool), `import <file>`, `migrate-contact` (`--write`), `console <machine>`
 (`--kind ssh|url --ssh-alias --url`; no tool), `agent <install|upgrade|uninstall|status|policy|log> <machine>`
 (`--yes`, `--unit auto|user|system`, `--force-forget` on uninstall; `--preset observe|operate|full` or `--file PATH`
 on policy; `--lines N` on log; CLI and dashboard routes only, no tool), `bindings`, `bind <profile> <machine>`,
@@ -175,7 +176,7 @@ plugins:
 | `probe_runner` | empty = the shipped `SshRunner` (one `ssh` to the machine's console alias, see below). `none` = no transport (checks answer `unknown`, the scheduler stays off). Operator-set `module:function`: a `(machine, access)` callable (or `wants_record = True` and `(record)`), raising on failure |
 | `health_interval_s` | `300`; `0` turns the scheduler off; values below `30` are raised to `30` |
 | `notify_target` | empty — nothing is ever sent; when set, `hw report --notify` POSTs the report to this URL |
-| `ssh_guard` | `true` — Hermes' `terminal` and `execute_code` calls that would ssh, scp, sftp or rsync to an inventory machine are refused (see *SSH guard* below); `false` turns it off |
+| `ssh_guard` | `true` — Hermes' `terminal` and `execute_code` calls that would ssh, scp, sftp or rsync to an inventory machine are refused, unless the machine's `agent_ssh` is `allowed` (see *SSH guard* below); `false` turns the whole guard off |
 | `terminal_machine` | empty — with `terminal.backend: horos` in this profile's config, the inventory machine its terminal lives on (see *Terminal backend* below) |
 | `console.idle_timeout_s` | `900`; config may only lower it |
 | `console.max_session_s` | `14400`; config may only lower it |
@@ -293,9 +294,9 @@ Reconnect timers use `ctx.setTimeout`, and every pane socket is closed in `ctx.o
 
 ## Agents: skill and MCP server (R2)
 `skills/horos/SKILL.md` teaches an agent when to use the inventory, the contact policy (default never;
-only the operator raises it), the level table, and the rules that on a `connected` machine it uses the `hw_*` agent
+only the operator raises it), when an agent may ssh itself (`agent_ssh`), the level table, and the rules that on a `connected` machine it uses the `hw_*` agent
 tools for every command, file, process and terminal (never its own ssh/scp/rsync, ssh strings or nested quotes), that
-it builds no ssh string to any Horos machine itself, that Horos owns machine access (the agent uses no keys of
+it builds no ssh string to a Horos machine itself unless `agent_ssh` is `allowed` there, that Horos owns machine access (the agent uses no keys of
 its own and asks for no password, key or passphrase), that it calls `hw_stats` before heavy work, and that a refused
 `hw_*` call is final (no terminal or ssh fallback). The plugin registers it with `ctx.register_skill`, so an enabled
 Horos serves it read-only as
@@ -306,12 +307,28 @@ The skill only *tells* the model not to ssh. The guard enforces it: the plugin r
 (`ssh_guard.py`) that refuses a `terminal` command or an `execute_code` body which would open ssh to an inventory
 machine. The command is parsed as shell: `ssh`, `slogin`, `mosh`, `autossh`, `ssh-copy-id`, `sftp`, `scp`, `rsync` and
 `sshfs`, behind `sudo`, `env`, `timeout`, `xargs` or `sshpass`, inside `sh -c`/`bash -lc`/`eval` and `$( )`, plus
-`user@host:` and `ssh://` remotes (git). A machine is matched by its name, its console ssh alias, or the `HostName` that
-alias resolves to in the gateway's ssh config (`ssh -G`). Code is checked by word match: an ssh program or library
-name together with a machine name. The refusal tells the model to use `hw_exec`/`hw_script` on a connected machine or
-to ask the operator otherwise, and is audited as `ssh_guard_refused` in `console-audit.jsonl` (command sha256 and
-length only, never the command). It is best effort against a model, not a sandbox: an obfuscated command can slip
+`user@host:` and `ssh://` remotes (git). The command an ssh call runs on the far side is parsed the same way, so
+`ssh box-a 'ssh box-b id'` reaches both. A machine is matched by its name, its console ssh alias, the `HostName` either
+resolves to in the gateway's ssh config (`ssh -G`), any other literal `Host` alias with that `HostName`, and any alias
+whose `ProxyJump` goes through it. The config is resolved once per change of the inventory or the config file, for at
+most about 5 seconds; past that a warning is logged and what was resolved is used. Code is checked by word match: an
+ssh program or library name together with a machine name. The refusal tells the model to use `hw_exec`/`hw_script` on a
+connected machine or to ask the operator otherwise, and is audited as `ssh_guard_refused` in `console-audit.jsonl`
+(command sha256 and length only, never the command). It is best effort against a model, not a sandbox: an obfuscated command can slip
 past. A guard error fails open (logged), so a broken inventory cannot take the terminal down. Setting: `ssh_guard`.
+
+**Agent ssh, per machine.** The helper runs on Linux only, so on a macOS or Windows machine an agent has no way in when
+that machine's own agent is down. The record field `agent_ssh` lets agents ssh to that one machine: `allowed`, or
+`blocked` (the default; an absent or mistyped value is `blocked`). It is independent of `contact`.
+- **Who sets it:** the operator, with `hw ssh <machine> allow` / `block` or **Agent ssh** in the page's Edit form
+  (`PATCH /machines/<id>`, `agent_ssh`). No agent tool can; `hw_list` rows, `hw report` and `/entities` show it. Each
+  change is audited as `agent_ssh_set` (machine, old, new, who) and takes effect on the next call.
+- **When a call passes:** only if every inventory machine it reaches is allowed. A machine is not while it is `frozen`,
+  invalid, `restricted`, or outside the calling agent's team; an unreadable teams file blocks too. A call that reaches an
+  allowed and a blocked machine is refused and names the blocked one. A call let through is audited as
+  `ssh_guard_allowed`, with the same fields as a refusal.
+- **Restricted and frozen:** a `restricted` machine refuses `allowed`, and retyping a machine to `restricted` removes the
+  field. A frozen machine refuses the change.
 
 ### Terminal backend (R2-04 B1)
 A Hermes agent profile can live on one inventory machine. Set in that profile's `config.yaml`:
@@ -430,6 +447,7 @@ use a signed-in browser session for operator actions. The CLI examples omit the 
 | add a machine | `hw add <machine> <board> <access>` | Add machine (`POST /machines`) |
 | edit type, contact, watch | `hw type`, `hw contact`, `hw watch` | Edit (`PATCH /machines/<id>`) |
 | move board | `hw board <machine> <board>` | Edit (`PATCH /machines/<id>`) |
+| agent ssh | `hw ssh <machine> [allow\|block]` | Agent ssh in Edit (`PATCH /machines/<id>`) |
 | notes | `hw notes <machine> [text]`, `--clear` | Notes in Edit (`PATCH /machines/<id>`) |
 | ssh alias | `hw console <machine> --kind ssh --ssh-alias <alias>` (replaces all console settings) | SSH alias in Add and Edit (`ssh_alias`, `GET /ssh-hosts`); keeps the web link |
 | lock or unlock | `hw lock <machine> none`/`frozen` | Lock (freeze) / Unlock (`PATCH /machines/<id>`) |
