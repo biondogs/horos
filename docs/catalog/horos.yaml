@@ -25,6 +25,10 @@ requires_hermes: ">=1.0.0"
 docs_url: https://github.com/biondogs/horos/blob/0000000000000000000000000000000000000000/horos/README.md
 version: "2.2.0"
 image: https://raw.githubusercontent.com/biondogs/horos/0000000000000000000000000000000000000000/docs/media/banner.jpg
+screenshots:
+  - https://raw.githubusercontent.com/biondogs/horos/0000000000000000000000000000000000000000/docs/media/inventory.png
+  - https://raw.githubusercontent.com/biondogs/horos/0000000000000000000000000000000000000000/docs/media/machine-details.png
+  - https://raw.githubusercontent.com/biondogs/horos/0000000000000000000000000000000000000000/docs/media/edit-machine.png
 platforms: []
 known_issues:
   - "The remote agent (horos-agentd) runs on Linux machines only; macOS and Windows machines are inventory and ssh Console only."

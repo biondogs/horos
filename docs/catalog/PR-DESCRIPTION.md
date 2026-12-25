@@ -46,13 +46,13 @@ the operator allows it for that machine (off by default; no agent tool can chang
   - `terminal_backend.py`: `tools.environments.base.FileFetchError` (raised from the provider's `fetch_file`).
   - `dashboard/plugin_api.py`: `hermes_cli.webapp_sign_in.cookie_gateway` (operator routes require the signed-in cookie
     leg; without it only the standalone dashboard's cookie names are read).
-- Tests: 864 unit tests run, 10 skipped, 1 fails: a check for site-specific strings hits a chance byte match inside
-  `docs/media/icon.jpg`, outside the plugin directory. 93 daemon tests pass in CI. Real-Hermes e2e (smoke, parity):
+- Tests: 864 unit tests run, 10 skipped, none fails. 93 daemon tests pass in CI. Real-Hermes e2e (smoke, parity):
   24 pass, 0 fail, 1 skipped.
 
 ## Screenshots
 
-None in the entry yet.
+The inventory, one machine's live helper with its policy, and the edit form: stock Webapp 1.0.8 with Horos 2.2.0, demo
+machines only.
 
 ## Listing artwork
 
