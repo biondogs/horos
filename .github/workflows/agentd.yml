@@ -28,6 +28,10 @@ jobs:
   build:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # both for the attestation
+      attestations: write
     strategy:
       matrix:
         target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
@@ -57,7 +61,7 @@ jobs:
           "./$out" self-test --expect-sha256 "$sha"
           docker run --rm -v "$PWD:/w:ro" centos:7 "/w/$out" self-test --expect-sha256 "$sha"
       - uses: actions/attest-build-provenance@v2
-        if: ${{ !github.event.repository.private }} # needs a public repo, and then id-token and attestations: write
+        if: ${{ !github.event.repository.private }} # GitHub attests builds of public repositories
         with:
           subject-path: agentd/horos-agentd-${{ matrix.target }}
       - uses: actions/upload-artifact@v4
