@@ -24,7 +24,7 @@ docker build -q -t "$name:test" "$here" >/dev/null
 mount=()
 [ -n "${HOROS_SSHD_MOUNT:-}" ] && mount=(-v "${HOROS_SSHD_MOUNT}:/horos-mount:ro")
 docker run -d --name "$name" -p "127.0.0.1:${port}:22" ${mount[@]+"${mount[@]}"} "$name:test" >/dev/null
-for user in tester sudoer; do
+for user in tester sudoer plain; do
   docker exec "$name" sh -c "mkdir -p /home/$user/.ssh && chmod 700 /home/$user/.ssh"
   docker cp "$out/home/.ssh/id_test.pub" "$name:/home/$user/.ssh/authorized_keys"
   docker exec "$name" sh -c "chown -R $user:$user /home/$user/.ssh && chmod 600 /home/$user/.ssh/authorized_keys"

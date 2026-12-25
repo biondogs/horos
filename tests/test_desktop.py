@@ -279,7 +279,7 @@ class DesktopAgentFlow(unittest.TestCase):
 
     def test_install_failure_renders_the_reason_from_the_response(self):
         out = probe("agent-fail", "agent")["agent"]
-        self.assertIn("needs linger or passwordless sudo", out["msg"])
+        self.assertIn("needs a login shell", out["msg"])
 
     def test_cancel_of_the_install_confirm_posts_nothing(self):
         out = probe("ok", "agent-cancel")["agent"]
@@ -314,6 +314,9 @@ class DesktopAgentPanel(unittest.TestCase):
         for frag in ("installed", "0.1.0", "Run as", "u", "Unit", "user", "Last heartbeat"):
             self.assertIn(frag, out["text"])
         self.assertIn("GET /api/plugins/horos/machines/box-a/agent/stats", out["calls"])
+
+    def test_panel_says_that_a_background_helper_starts_on_connect(self):
+        self.assertIn("Background (starts on connect)", probe("panel-background", "panel")["panel"]["text"])
 
     def test_panel_renders_the_failed_and_update_available_states(self):
         for mode, state in (("panel-failed", "failed"), ("panel-update", "update-available")):

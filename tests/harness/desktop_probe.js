@@ -14,11 +14,12 @@
 //        full-height pane with Close; modes restricted, unknown-machine, limit1 and the surface modes refuse as the inline button does)
 //        steps "reconnect" (a dropped socket schedules its retry through ctx.setTimeout; closing the pane cancels it)
 //        and "dispose" (running the ctx.onDispose callbacks closes every open pane's socket)
-//        | agent-fail (the agent/install POST answers 500 needs_linger_or_passwordless_sudo)
+//        | agent-fail (the agent/install POST answers 500 needs_a_login_shell)
 //        | decom (the machine is already connected; leaving connected drives the decommission confirm)
 //        | retire-connected (a connected machine's Retire confirm is the decommission confirm)
 //        | policy (a connected machine; expanding its row GETs /agent/policy and renders the editor)
 //        | panel-failed / panel-update (the Agent panel's stats route answers state failed / update-available)
+//        | panel-background (it answers unit background)
 //        | panel-one (the stats route's series holds one point) | panel-stale (the connected machine is not up)
 //        | meters (/entities carries health.stats; every run reports each row's Resources cell as "rows")
 //        steps "agent" (edit -> pick connected -> install confirm -> Install), "agent-cancel" (same, Cancel),
@@ -149,7 +150,7 @@ const press = (k) => {
   const statsFor = (m) => {
     statsReads += 1;
     return { state: m === "panel-failed" ? "failed" : m === "panel-update" ? "update-available" : "installed",
-      version: "0.1.0", unit: "user", run_as: "u", last_heartbeat: 1700000000, sample: statsSample,
+      version: "0.1.0", unit: m === "panel-background" ? "background" : "user", run_as: "u", last_heartbeat: 1700000000, sample: statsSample,
       series: m === "panel-one" ? SERIES.slice(0, 1) : SERIES.concat(Array.from({ length: statsReads - 1 }, (_, i) => ({ t: 1700000615 + 15 * i, cpu: 35, mem: 47 }))) };
   };
   const CRED_A = { machine: "box-a", id: "login-key", kind: "ssh-key", purpose: "gateway login", vault_ref: "horos/login-key", login_user: "u", expires: null, last_rotated: null, state: "active", fingerprint: "SHA256:old", level: "production", status: "overdue" };
@@ -273,7 +274,7 @@ const press = (k) => {
         if (url.endsWith("/agent/stats")) return json(200, statsFor(mode));
         if (url.indexOf("/agent/log") >= 0) return json(200, { lines: [{ ts: 1, method: "exec.run" }, { ts: 2, method: "fs.read" }] });
         if (url.endsWith("/agent/upgrade")) return json(200, { ok: true, version: "0.1.1" });
-        if (url.endsWith("/agent/install")) return mode === "agent-fail" ? json(500, { detail: "needs_linger_or_passwordless_sudo" }) : json(200, { ok: true, unit_kind: "user" });
+        if (url.endsWith("/agent/install")) return mode === "agent-fail" ? json(500, { detail: "needs_a_login_shell" }) : json(200, { ok: true, unit_kind: "user" });
         if (url.endsWith("/agent/uninstall")) return json(200, { ok: true, removed: [], binary_removed: true, refs_left: 0 });
         if (url.endsWith("/vault/status")) return json(200, { vault: "ready" });
         if (url.indexOf("/machines/") >= 0 && (url.endsWith("/credentials") || url.endsWith("/credentials/"))) return json(200, { credentials: url.indexOf("box-a") >= 0 ? [CRED_A] : [CRED_B] });

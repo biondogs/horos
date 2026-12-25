@@ -318,7 +318,7 @@ def setup_cli(parser):
     p.add_argument("--lines", type=int, default=50, help="log: how many lines of the daemon log (1-500)")
     p.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
     p.add_argument("--force-forget", action="store_true", help="uninstall: drop the agent block even if the box cannot be reached")
-    p.add_argument("--unit", default="auto", choices=["auto", "user", "system"])
+    p.add_argument("--unit", default="auto", choices=["auto", "user", "system", "background"])
     p = sub.add_parser("report"); p.add_argument("--format", default="md", choices=["md", "json"])
     p.add_argument("--notify", action="store_true", help="also POST to notify_target (if set)")
     p = sub.add_parser("migrate-contact", help="convert legacy watched flags to contact (dry run unless --write)")
@@ -486,7 +486,10 @@ def _agent_cli(args, inv) -> int:
         print(res.get("warning") or f"uninstalled the agent on {args.machine}")
     else:
         done = (life.install if args.action == "install" else life.upgrade)(args.machine, args.unit)
-        print(f"{'installed' if args.action == 'install' else 'upgraded'} {args.machine}: {done['version']} ({done['unit']} unit, run as {done['run_as']})")
+        way = "background" if done["unit"] == "background" else f"{done['unit']} unit"
+        print(f"{'installed' if args.action == 'install' else 'upgraded'} {args.machine}: {done['version']} ({way}, run as {done['run_as']})")
+        if done.get("linger_enabled"):
+            print(f"note: the install turned linger on for {done['run_as']} on {args.machine} (undo: loginctl disable-linger {done['run_as']})")
     return 0
 
 

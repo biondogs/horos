@@ -28,6 +28,7 @@ TOKEN_RE = re.compile(r"^[A-Za-z0-9._/~-]+$")
 AGENTD_REL = ".horos/agentd"  # relative to the home dir, where every ssh command starts
 HOME_AGENTD = "~/" + AGENTD_REL
 UPLOAD_S, STEP_S = 300, 60
+INSTALL_S = 180  # `auto` may wait 30 s for the socket in each of three ways, plus the service commands
 LEFT_CONNECTED = "on-request"  # 7.3: the record leaves connected; the least contact that keeps Check now working
 
 
@@ -164,7 +165,7 @@ class Lifecycle:
         machine, alias = rec["machine"], rec["console"]["ssh_alias"]
         prior = rec.get("agent") or {}
         self.inv.set_agent(machine, {"state": "installing", "last_error": ""})
-        stage = {"dir": None, "installed": None}
+        stage = {"dir": None, "installed": None, "linger_enabled": False}
         try:
             fields = self._steps(rec, alias, unit, stage)
         except (AgentError, HorosError, OSError, KeyError) as exc:
@@ -174,8 +175,9 @@ class Lifecycle:
         self.inv.set_agent(machine, fields)
         if rec["contact"] != CONNECTED:
             self.inv.set_contact(machine, CONNECTED, operator=True)
-        self._audit(event, rec, ok=True, version=fields["version"], unit=fields["unit"], run_as=fields["run_as"])
-        return self.inv.get(machine)["agent"]
+        self._audit(event, rec, ok=True, version=fields["version"], unit=fields["unit"], run_as=fields["run_as"],
+                    linger_enabled=stage["linger_enabled"])
+        return {**self.inv.get(machine)["agent"], "linger_enabled": stage["linger_enabled"]}
 
     def _steps(self, rec, alias, unit, stage) -> dict:
         uname = self._remote(alias, ["uname", "-sm"])  # 7.1 step 2
@@ -190,10 +192,11 @@ class Lifecycle:
             raise LifecycleError(f"upload failed: {_tail(up.stderr)}")
         part = f"{place}/horos-agentd.part"
         report = self._json_step(alias, [part, "self-test", "--expect-sha256", art.sha256])  # step 4
-        done = self._json_step(alias, [part, "install", "--json", "--unit", unit])  # step 5
+        done = self._json_step(alias, [part, "install", "--json", "--unit", unit], INSTALL_S)  # step 5
         if not BIN_RE.fullmatch(done["bin"]):
             raise LifecycleError(f"install reported a bin outside {BIN_RE.pattern}")
         stage["installed"] = done["bin"]
+        stage["linger_enabled"] = bool(done.get("linger_enabled"))  # a 0.1.0 daemon does not say
         if done.get("sha256") != art.sha256:
             raise LifecycleError("install reported a different binary than the pinned one")
         policy = (rec.get("agent") or {}).get("policy") or preset_for(rec)  # upgrades keep the operator's edits

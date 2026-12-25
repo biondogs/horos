@@ -1058,7 +1058,7 @@ async function start(list, dock, g, ctx) {
   function agentInstallConfirm(ent, alias) {
     return new Promise(resolve => {
       const box = st('div', S.notice + ';display:flex;align-items:center;gap:12px;flex-wrap:wrap', null, { class: 'horos-dialog', role: 'dialog', 'data-testid': 'horos-agent-install' })
-      box.appendChild(el('p', {}, 'Install the agent on ' + ent.machine + ' (ssh alias ' + (alias === undefined ? agentAlias(ent) : alias || '\u2014') + ')? It runs always-on as that login user. Policy preset: ' + agentPreset(ent) + '. Unit kind (user or system) is chosen at install.'))
+      box.appendChild(el('p', {}, 'Install the agent on ' + ent.machine + ' (ssh alias ' + (alias === undefined ? agentAlias(ent) : alias || '\u2014') + ')? It runs as that login user. Policy preset: ' + agentPreset(ent) + '. It runs always-on under systemd where the login may set that up, otherwise in the background, started when Horos connects.'))
       const ok = st('button', S.btn, 'Install', { type: 'button', 'data-testid': 'horos-agent-install-ok' })
       const no = st('button', S.btnGhost, 'Cancel', { type: 'button', 'data-testid': 'horos-agent-install-cancel' })
       ok.addEventListener('click', () => prompts.answer(box, resolve, true))
@@ -1178,7 +1178,7 @@ async function start(list, dock, g, ctx) {
     dlRow(dl, 'State', agentVal(d.state))
     dlRow(dl, 'Version', agentVal(d.version))
     dlRow(dl, 'Run as', agentVal(d.run_as))
-    dlRow(dl, 'Unit', agentVal(d.unit))
+    dlRow(dl, 'Unit', d.unit === 'background' ? 'Background (starts on connect)' : agentVal(d.unit))
     dlRow(dl, 'Last heartbeat', d.last_heartbeat == null ? 'never' : when(d.last_heartbeat))
     box.appendChild(dl)
     // R2-03 C11: charts and bars, rebuilt in this box by each poll (no timer or request of their own)

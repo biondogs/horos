@@ -290,6 +290,28 @@ class AgentCli(unittest.TestCase):
     def requests(self, method):
         return [x for d in self.daemons for x in d.requests if x["method"] == method]
 
+    def test_cli_and_route_install_with_the_unit_asked_for_and_refuse_an_unknown_one(self):
+        asked = []
+
+        def install(life, machine, unit="auto"):
+            asked.append(unit)
+            return {"version": "0.2.0", "unit": unit, "run_as": "u", "linger_enabled": unit == "user"}
+
+        self.web.get(self.base + "/policy")  # the routes load their own copy of the package on first use
+        route = sys.modules["horos_dash_pkg.agent_lifecycle"].Lifecycle
+        with mock.patch.object(lc.Lifecycle, "install", install), mock.patch.object(route, "install", install):
+            rc, out = self.cli("agent", "install", "box-a", "--yes", "--unit", "background")
+            self.assertEqual((rc, out), (0, "installed box-a: 0.2.0 (background, run as u)\n"))
+            rc, out = self.cli("agent", "install", "box-a", "--yes", "--unit", "user")
+            self.assertEqual((rc, out.splitlines()[0]), (0, "installed box-a: 0.2.0 (user unit, run as u)"))
+            self.assertIn("linger", out.splitlines()[1])
+            with self.assertRaises(SystemExit):
+                self.cli("agent", "install", "box-a", "--yes", "--unit", "cron")
+            r = self.web.post(self.base + "/install", json={"confirm": True, "unit": "background"})
+            self.assertEqual((r.status_code, r.json()["unit"]), (200, "background"))
+            self.assertEqual(self.web.post(self.base + "/install", json={"confirm": True, "unit": "cron"}).status_code, 422)
+        self.assertEqual(asked, ["background", "user", "background"])
+
     def test_policy_without_a_flag_prints_what_the_get_route_returns(self):
         rc, out = self.cli("agent", "policy", "box-a")
         self.assertEqual(rc, 0, out)

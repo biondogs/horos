@@ -36,7 +36,8 @@ def _free_port():
 NAME, PORT = "dev-horos-sshd-lc-%d" % os.getpid(), _free_port()
 FAKE = (FIX / "fake-agentd").read_bytes()
 OUT = None
-ALIASES = {"horos-tester": ("tester", ""), "horos-sudoer": ("sudoer", ""),
+REAL_BIN = os.environ.get("HOROS_E2E_AGENTD_BIN", "")  # an x86_64-linux build (e2e/build_agentd_linux.sh)
+ALIASES = {"horos-tester": ("tester", ""), "horos-sudoer": ("sudoer", ""), "horos-plain": ("plain", ""),
            "horos-node2": ("tester", "HOROS_FAKE_HOSTNAME=node2"),
            "horos-darwin": ("tester", 'HOROS_FAKE_UNAME="Darwin arm64"')}
 
@@ -46,7 +47,7 @@ def remote(user, script):
 
 
 def reset_remote():
-    remote("root", "pkill -f '[c]adastre-agentd run'; rm -rf /home/*/.horos /home/*/.horos-fake-* "
+    remote("root", "pkill -f '[h]oros-agentd run'; rm -rf /home/*/.horos /home/*/.horos-fake-* "
                    "/tmp/horos-stub-* /tmp/horos-agentd-*; true")
 
 
@@ -172,12 +173,70 @@ class RA24SystemUnitFallback(Live):
         self.assertEqual(got["unit"], "system")
         self.assertIn("horos-agentd-sudoer.service", remote("sudoer", "ls /tmp/horos-stub-sudoer/system").stdout)
 
-    def test_neither_linger_nor_sudo_fails_with_the_stated_reason(self):
+    def test_neither_linger_nor_sudo_runs_in_background_and_reconnects_after_the_helper_dies(self):
         self.machine()
         before = self.listing()
-        with self.assertRaisesRegex(lc.LifecycleError, "needs linger or passwordless sudo"):
-            self.life.install("box")
-        self.assertCleanFailure("box", before)
+        got = self.life.install("box")
+        self.assertEqual((got["unit"], got["state"], self.inv.get("box")["contact"]), ("background", "installed", "connected"))
+        self.assertEqual(remote("tester", "ls /tmp/horos-stub-tester").returncode, 2)  # no unit was written anywhere
+        for _ in range(2):
+            with self.session() as s:
+                self.assertIn("ts", s.call("stats.current").result)
+            self.assertEqual(remote("root", "pkill -9 -f '[h]oros-agentd run'").returncode, 0)
+        self.life.uninstall("box")
+        self.assertEqual(self.listing(), before)
+
+
+class InstallStep(Live):
+    def test_the_install_step_may_outlast_three_starts_and_linger_is_reported_once(self):
+        self.machine()
+        self.linger()
+        limits = {}
+        real = self.env.ssh
+
+        def ssh(argv, data=None, timeout=None):
+            limits[next((a for a in ("uname", "self-test", "install", "cat") if a in " ".join(argv)), "?")] = timeout
+            out = real(argv, data, timeout)
+            if " install " in " ".join(argv):
+                out.stdout = json.dumps({**json.loads(out.stdout), "linger_enabled": True}).encode()
+            return out
+
+        self.env = dataclasses.replace(self.env, ssh=ssh)
+        got = lc.Lifecycle(self.inv, self.env).install("box")
+        self.assertEqual((limits["install"], limits["self-test"]), (180, 60))
+        self.assertIs(got["linger_enabled"], True)
+        self.assertNotIn("linger_enabled", self.inv.get("box")["agent"])  # news of this install, not a field of the machine
+
+
+@unittest.skipUnless(REAL_BIN, "HOROS_E2E_AGENTD_BIN is not set: the real daemon over ssh needs an x86_64-linux build")
+class RealDaemonInBackground(Live):
+    """The real binary as a login with no systemd, no linger, no sudo and no stub: what a plain ssh account has."""
+
+    def read(self, path):
+        with self.session() as s:
+            return b"".join(s.call("fs.read", {"path": path}).streams.values())
+
+    def helpers(self):
+        return remote("root", "pgrep -x horos-agentd").stdout.split()
+
+    def test_install_read_kill_read_again_uninstall(self):
+        self.pin(Path(REAL_BIN).read_bytes(), "0.2.0")
+        self.machine(alias="horos-plain")
+        before = self.listing("plain")
+        self.assertEqual(remote("plain", "sudo -n true").returncode, 1)
+        got = self.life.install("box")
+        self.assertEqual((got["unit"], got["run_as"]), ("background", "plain"))
+        remote("plain", "printf 'one\\n' > ~/probe.txt")
+        self.assertEqual(self.read("/home/plain/probe.txt"), b"one\n")
+        old = self.helpers()
+        self.assertEqual(len(old), 1)
+        self.assertEqual(remote("root", "pkill -9 -x horos-agentd").returncode, 0)
+        self.assertEqual(self.read("/home/plain/probe.txt"), b"one\n")  # no step in between: the connection started it
+        self.assertEqual(len(self.helpers()), 1)
+        self.assertNotEqual(self.helpers(), old)
+        remote("plain", "rm ~/probe.txt")
+        self.life.uninstall("box")
+        self.assertEqual((self.helpers(), self.listing("plain")), ([], before))
 
 
 class RA25UploadAndHash(Live):
@@ -226,7 +285,7 @@ class RA27HeartbeatDeadline(Live):
         with self.assertRaisesRegex(lc.LifecycleError, "no heartbeat within 2 s"):
             lc.Lifecycle(self.inv, self.env).install("box")
         self.assertCleanFailure("box", before)
-        self.assertEqual(remote("root", "pgrep -f '[c]adastre-agentd run'").returncode, 1)
+        self.assertEqual(remote("root", "pgrep -f '[h]oros-agentd run'").returncode, 1)
 
 
 class RA28Uninstall(Live):
@@ -242,7 +301,7 @@ class RA28Uninstall(Live):
         rec = self.inv.get("box")
         self.assertEqual(rec["contact"], lc.LEFT_CONNECTED)
         self.assertNotIn("agent", rec)
-        self.assertEqual(remote("root", "pgrep -f '[c]adastre-agentd run'").returncode, 1)
+        self.assertEqual(remote("root", "pgrep -f '[h]oros-agentd run'").returncode, 1)
 
 
 class RA29SharedHome(Live):

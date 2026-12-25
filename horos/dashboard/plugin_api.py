@@ -725,7 +725,7 @@ class RetireBody(BaseModel):
 class AgentBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: Literal[True]
-    unit: Literal["auto", "user", "system"] = "auto"
+    unit: Literal["auto", "user", "system", "background"] = "auto"
     force_forget: bool = False
 
 
