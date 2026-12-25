@@ -120,7 +120,7 @@ Scope: plugin directory `horos/` (`__init__.py`, `plugin.yaml`, `store.py`,
     **Severity: low.**
     **Fix:** add `author`, `license`, `tags: [hardware, inventory]`, `homepage` before any
     catalog PR.
-    Status: open - `tags` added in 08f340c; `author`, `license`, `homepage` still absent from plugin.yaml.
+    Status: open - `tags` added in 08f340c, `license` with the MIT license; `author`, `homepage` still absent from plugin.yaml.
 
 ## SDK LEVERS
 

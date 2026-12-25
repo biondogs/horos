@@ -569,7 +569,7 @@ optional monitoring and MCP wiring, upgrade, rollback). `install/seed-real-targe
 `install/ssh-config.example` are fill-in examples for a real-gateway proof.
 
 ## License
-No LICENSE file is included: the operator has not picked one yet. Add one when the operator chooses.
+MIT, see [LICENSE](LICENSE).
 
 ## Docs in this repo
 `ROADMAP.md`, `RELEASE-2-REQUESTS.md` (operator requests), `PC-013-stock-surface-findings.md`,

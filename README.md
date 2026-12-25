@@ -58,3 +58,7 @@ env -u HOROS_E2E_REMOTE -u HOROS_E2E_KEY -u HOROS_E2E_AGENTD_BIN python3 -m e2e.
 ```
 
 Run `cargo test` from `agentd/` for the daemon.
+
+## License
+
+[MIT](LICENSE)

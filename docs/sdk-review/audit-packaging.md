@@ -62,7 +62,7 @@ Audited v1.3.0. Plugin paths (including `README.md`) are relative to the plugin 
    these; their absence is a review friction point, not a failure. **Severity: low.** Fix: add
    `author`, `tags: [hardware, inventory, ssh, health]`, `homepage`, and `license` once chosen
    (see finding 9).
-   Status: open - `tags` added in 08f340c; `author`, `homepage`, `license` still absent from plugin.yaml.
+   Status: open - `tags` added in 08f340c, `license` with the MIT license; `author`, `homepage` still absent from plugin.yaml.
 
 7. **`config_schema` is used without `manifest_version: 2`.** `plugin.yaml:16` starts `config_schema`
    but the manifest never sets `manifest_version: 2` or `api_version`. Unknown-field tolerance means
@@ -85,7 +85,7 @@ Audited v1.3.0. Plugin paths (including `README.md`) are relative to the plugin 
    scanner and reviewers read the tree, and `license` is a manifest field (finding 6).
    **Severity: low.** Fix: pick a license, add the file, and set `license:` in `plugin.yaml` before
    submitting.
-   Status: open - no LICENSE file; README.md:270 still says the operator has not picked one.
+   Status: fixed - MIT; LICENSE at the repo root and in `horos/`, `license:` in plugin.yaml.
 
 10. **Desktop half never declares `defaultEnabled`.** `desktop/plugin.js:536–543` exports
     `{id, name, register}` only. README (`README.md:104` area) states the unified-package desktop
