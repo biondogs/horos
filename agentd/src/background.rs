@@ -114,11 +114,14 @@ pub fn dial(path: &Path) -> io::Result<UnixStream> {
 /// Whether a daemon that a unit started from this home (`<bin> run`) runs here, whatever socket it listens on.
 pub fn unit_daemon_runs(host: &Host) -> bool {
     let ours = host.home.join(".horos/agentd");
+    let from_ours = |arg: &[u8]| Path::new(OsStr::from_bytes(arg)).starts_with(&ours);
+    any_process(host.uid, |line| line.ends_with(b"\0run\0") && line.split(|b| *b == 0).any(from_ours))
+}
+
+/// Whether a process of this uid has a command line (arguments that each end in NUL) that `fits`.
+pub fn any_process(uid: u32, fits: impl Fn(&[u8]) -> bool) -> bool {
     let is_one = |dir: PathBuf| {
-        let line = fs::read(dir.join("cmdline")).unwrap_or_default();
-        line.ends_with(b"\0run\0")
-            && line.split(|b| *b == 0).any(|arg| Path::new(OsStr::from_bytes(arg)).starts_with(&ours))
-            && fs::metadata(&dir).is_ok_and(|m| m.uid() == host.uid)
+        fits(&fs::read(dir.join("cmdline")).unwrap_or_default()) && fs::metadata(&dir).is_ok_and(|m| m.uid() == uid)
     };
     let numbered = |e: &fs::DirEntry| e.file_name().as_bytes().iter().all(u8::is_ascii_digit);
     fs::read_dir("/proc").into_iter().flatten().flatten().filter(numbered).any(|e| is_one(e.path()))
@@ -263,6 +266,19 @@ impl Site {
         Ok(None)
     }
 
+    /// Empties the socket directory and gives up the lock. The lock file goes last: from then on another may work here.
+    pub fn clear(&self, lock: &Lock) -> io::Result<()> {
+        for entry in fs::read_dir(self.socket_dir())?.flatten().filter(|e| e.path() != self.lock_file()) {
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        self.leave(lock);
+        Ok(())
+    }
+
     /// Takes the lock file away, and the socket directory when nothing else is in it.
     pub fn leave(&self, _lock: &Lock) {
         let _ = fs::remove_file(self.lock_file());
@@ -271,19 +287,28 @@ impl Site {
 
     /// The process `background.pid` names, if that very process is still alive.
     fn recorded(&self) -> Option<Process> {
+        fs::symlink_metadata(self.pid_file()).ok().filter(fs::Metadata::is_file)?; // reading a pipe could block
         let text = fs::read_to_string(self.pid_file()).ok()?;
         let (pid, start) = text.trim().split_once(' ')?;
         let process = Process { pid: pid.parse().ok().filter(|p| *p > 1)?, start: start.parse().ok()? };
         (process.is_alive(self.uid) && self.role(&process) != Role::Other).then_some(process)
     }
 
-    /// What the process does, by its command line. The name alone is not proof: anyone can call a program horos-agentd.
+    /// What the process does, by its command line and the file it runs. Neither its name nor its arguments are proof alone.
     fn role(&self, process: &Process) -> Role {
         let line = fs::read(format!("/proc/{}/cmdline", process.pid)).unwrap_or_default();
         let ours = [b"\0run\0--socket\0", self.socket().as_os_str().as_bytes(), b"\0"].concat();
+        let Ok(exe) = fs::read_link(format!("/proc/{}/exe", process.pid)) else { return Role::Ending };
+        let named = |path: &Path| {
+            let name = path.file_name().unwrap_or_default().as_bytes();
+            name.strip_suffix(b" (deleted)").unwrap_or(name) == PROCESS_NAME.as_bytes() // an upgrade removes the old file
+        };
+        let mut args = line.split(|b| *b == 0).map(|a| Path::new(OsStr::from_bytes(a)));
+        // Under user emulation the file is the emulator, and it puts itself in front of the command line.
+        let emulated = args.next() == Some(&exe) && args.next().is_some_and(named);
         if line.is_empty() {
             Role::Ending
-        } else if line.ends_with(&ours) {
+        } else if line.ends_with(&ours) && (named(&exe) || emulated) {
             Role::Helper
         } else {
             Role::Other
@@ -369,6 +394,7 @@ impl Site {
         keep_open_files_here();
         let mut cmd = Command::new(bin);
         cmd.args(["run", "--socket"]).arg(&socket).current_dir(&self.home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
+        let _ = fs::remove_file(self.pid_file()); // the helper creates its own
         let record = CString::new(self.pid_file().as_os_str().as_bytes()).map_err(|e| e.to_string())?;
         let mut child = detach(&mut cmd, record).spawn().map_err(|e| failed(format!("cannot start {}: {e}", bin.display())))?;
         let started = Instant::now();
@@ -463,7 +489,7 @@ fn record_self(path: &CStr) -> io::Result<()> {
     let stat = CStr::from_bytes_until_nul(&stat).map_err(|_| ErrorKind::InvalidData)?;
     let len = read(open(stat, OFlag::O_RDONLY | OFlag::O_CLOEXEC, Mode::empty())?, &mut buf)?;
     let (pid, start) = pid_and_start(&buf[..len]).ok_or(ErrorKind::InvalidData)?;
-    let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_CLOEXEC;
+    let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
     let file = open(path, flags, Mode::from_bits_truncate(0o600))?;
     for part in [pid, b" ", start, b"\n"] {
         if write(&file, part)? != part.len() {

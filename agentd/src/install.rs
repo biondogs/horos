@@ -80,11 +80,11 @@ fn check_bin_path(bin: &Path) -> Result<(), String> {
     ok.then_some(()).ok_or_else(|| format!("{} must match ^/[A-Za-z0-9._/-]+$", bin.display()))
 }
 
-/// Stops a unit. A user manager that is gone took its services with it, so failing to reach it matters only while the
-/// daemon still runs.
+/// Stops a unit. A user manager that is gone took its services with it, so failing to reach it matters only while it or
+/// the daemon still runs.
 fn stop_unit(manager: &Manager, unit: &Unit, host: &Host, disable: bool) -> Result<(), String> {
     manager.deactivate(unit, host, disable).or_else(|e| {
-        if background::unit_daemon_runs(host) {
+        if background::unit_daemon_runs(host) || (unit.kind == UnitKind::User && manager.user_manager_runs(host)) {
             return Err(e);
         }
         eprintln!("horos-agentd: {e}");
@@ -106,7 +106,7 @@ fn lock_host(site: &Site) -> Result<Option<Lock>, String> {
 }
 
 /// On a shared home the user unit file stays for the other hosts. When the version it starts was removed, it gets the
-/// version of a host that still has one, first of those that run it as a unit.
+/// version of a host that still has one: best of a host in user mode, then of a 0.1.0 host, which does not say.
 fn point_unit_at_a_kept_version(manager: &Manager, host: &Host, layout: &Layout) -> Result<(), String> {
     let unit = manager.unit(UnitKind::User, host).expect("a user unit has a file");
     let Some(text) = manager.read_unit(&unit)? else { return Ok(()) };
@@ -115,12 +115,17 @@ fn point_unit_at_a_kept_version(manager: &Manager, host: &Host, layout: &Layout)
     if !bin.is_some_and(|b| b.starts_with(&layout.agentd) && !b.exists()) {
         return Ok(());
     }
-    let mut kept: Vec<(bool, PathBuf)> = fs::read_dir(&layout.hosts)
+    let rank = |host_dir: &Path| match host::read_mode(host_dir) {
+        Some(UnitKind::User) => 0,
+        None => 1,
+        Some(UnitKind::System | UnitKind::Background) => 2,
+    };
+    let mut kept: Vec<(u8, PathBuf)> = fs::read_dir(&layout.hosts)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.file_name() != host.hostname.as_str())
-        .filter_map(|e| Some((host::read_mode(&e.path()) == Some(UnitKind::Background), layout.agentd.join(read_ref(&e.path())?).join(BIN_NAME))))
+        .filter_map(|e| Some((rank(&e.path()), layout.agentd.join(read_ref(&e.path())?).join(BIN_NAME))))
         .filter(|(_, bin)| bin.exists())
         .collect();
     kept.sort();
@@ -348,7 +353,7 @@ pub fn install(choice: UnitChoice) -> Result<Value, String> {
         if linger_enabled {
             errors.push(format!("linger was turned on for {} and is still on", run.host.user));
         }
-        return Err(errors.join("; "));
+        return Ok(json!({"ok": false, "error": errors.join("; "), "linger_enabled": linger_enabled}));
     };
 
     // Upgrade (7.2): the old version directory goes once no host state names it.
@@ -394,14 +399,11 @@ fn prune_empty(dir: &Path, removed: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 /// In background mode the order matters, because Horos's health monitor may be connecting at this moment: with the lock
-/// held, the mode goes first so that no bridge can start the helper again, then the helper, then the socket directory.
-fn end_background(site: &Site, lock: Option<&Lock>, state_dir: &Path, removed: &mut Vec<PathBuf>) -> Result<(), String> {
+/// held, the mode goes first so that no bridge can start the helper again, then the helper. The socket directory goes at
+/// the very end, because the lock is in it.
+fn end_background(site: &Site, lock: Option<&Lock>, state_dir: &Path) -> Result<(), String> {
     host::write_mode(state_dir, None).map_err(io_err(state_dir))?;
-    site.stop_helper(lock)?;
-    if lock.is_some() {
-        remove_tree(&site.socket_dir(), removed)?;
-    }
-    Ok(())
+    site.stop_helper(lock)
 }
 
 pub fn uninstall() -> Result<Value, String> {
@@ -415,8 +417,9 @@ pub fn uninstall() -> Result<Value, String> {
     let mut removed = Vec::new();
 
     let mode = site.mode();
-    if mode == Some(UnitKind::Background) || site.has_record() {
-        end_background(&site, lock.as_ref(), &host.state_dir(), &mut removed)?;
+    let had_helper = mode == Some(UnitKind::Background) || site.has_record();
+    if had_helper {
+        end_background(&site, lock.as_ref(), &host.state_dir())?;
     }
     for unit in [UnitKind::User, UnitKind::System].into_iter().filter_map(|k| manager.unit(k, &host)) {
         if !unit.path.exists() {
@@ -456,7 +459,12 @@ pub fn uninstall() -> Result<Value, String> {
         prune_empty(dir, &mut removed)?;
     }
     if let Some(lock) = lock {
-        site.leave(&lock);
+        if had_helper {
+            site.clear(&lock).map_err(io_err(&site.socket_dir()))?;
+            removed.push(site.socket_dir());
+        } else {
+            site.leave(&lock);
+        }
     }
     Ok(json!({"ok": true, "removed": removed, "binary_removed": refs_left == 0, "refs_left": refs_left}))
 }

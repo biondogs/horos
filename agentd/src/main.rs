@@ -55,17 +55,13 @@ enum Cmd {
 
 /// Prints the lifecycle result as one JSON object: `{ok:false, error}` and exit 1 on failure.
 fn emit(result: Result<serde_json::Value, String>) -> ExitCode {
-    match result {
-        Ok(report) => {
-            println!("{report}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            println!("{}", serde_json::json!({"ok": false, "error": error}));
-            eprintln!("horos-agentd: {error}");
-            ExitCode::FAILURE
-        }
+    let report = result.unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error}));
+    println!("{report}");
+    if report["ok"] == true {
+        return ExitCode::SUCCESS;
     }
+    eprintln!("horos-agentd: {}", report["error"].as_str().unwrap_or_default());
+    ExitCode::FAILURE
 }
 
 fn run_daemon(socket: Option<PathBuf>, stats_interval_s: u64, deadline_s: f64) -> ExitCode {

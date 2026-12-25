@@ -7,7 +7,8 @@ use common::lab::{files, listing, wait_until, Lab, VER};
 use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal};
 use nix::sys::socket::{connect, socket, AddressFamily, SockFlag, SockType, UnixAddr};
-use nix::unistd::{getsid, Pid};
+use nix::sys::stat::Mode;
+use nix::unistd::{getsid, mkfifo, Pid};
 use serde_json::{json, Value};
 use std::fs;
 use std::os::fd::AsRawFd;
@@ -132,6 +133,7 @@ fn a_failed_install_still_says_that_it_turned_linger_on() {
     symlink(&lab.root, &dir).unwrap(); // background mode refuses this directory
     let (ok, report) = lab.json(&lab.upload(VER), "alpha", &["install", "--json"]);
     assert!(!ok && report["error"].as_str().unwrap().contains("linger was turned on"), "{report}");
+    assert_eq!(report["linger_enabled"], true, "{report}");
 }
 
 #[test]
@@ -548,10 +550,17 @@ fn another_hosts_unit_that_runs_here_is_stopped_before_the_helper_starts() {
 
 #[test]
 fn a_process_with_the_helpers_name_but_another_command_is_never_signalled() {
+    not_signalled("/bin/sleep", |_| vec!["600".into()]);
+    let like_the_helper = |socket: &str| ["-c", "sleep 600; :", "run", "--socket", socket].map(String::from).to_vec();
+    not_signalled("/bin/bash", like_the_helper);
+}
+
+fn not_signalled(program: &str, args: impl Fn(&str) -> Vec<String>) {
     let (lab, bin) = background_lab("alpha");
     let fake = lab.root.join("horos-agentd");
-    fs::copy("/bin/sleep", &fake).unwrap();
-    let mut other = Command::new(&fake).arg("600").spawn().unwrap();
+    symlink(program, &fake).unwrap(); // the process then has the link's name
+    let socket = lab.background_dir("alpha").join("agentd.sock");
+    let mut other = Command::new(&fake).args(args(socket.to_str().unwrap())).spawn().unwrap();
     crash(&lab);
     let stat = fs::read_to_string(format!("/proc/{}/stat", other.id())).unwrap();
     let start = stat.rsplit(')').next().unwrap().split_whitespace().nth(19).unwrap().to_string();
@@ -648,4 +657,58 @@ fn fill_queue(path: &Path) -> Vec<UnixStream> {
             Err(e) => panic!("{} connections, then {e}", held.len()),
         }
     }
+}
+
+#[test]
+fn a_shared_unit_is_pointed_at_a_host_that_uses_it() {
+    let lab = Lab::new();
+    install(&lab, "gamma", VER, "user");
+    fs::remove_file(lab.state_dir("gamma").join("mode")).unwrap(); // a 0.1.0 host: it does not say how it runs
+    let used = install(&lab, "beta", NEWER, "user");
+    let bin = install(&lab, "alpha", "0.2.0-99887766", "user");
+    assert!(lab.json(&bin, "alpha", &["uninstall"]).0);
+    let unit = fs::read_to_string(lab.stub.join("user/horos-agentd.service")).unwrap();
+    assert!(unit.contains(used.to_str().unwrap()), "{unit}");
+}
+
+#[test]
+fn a_live_user_manager_that_cannot_be_reached_stops_the_change() {
+    let lab = Lab::new();
+    install(&lab, "alpha", VER, "user");
+    fs::create_dir_all(lab.state_dir("beta")).unwrap();
+    fs::write(lab.state_dir("beta").join("version"), VER).unwrap(); // so the unit file has to stay
+    crash(&lab);
+    lab.stub_flag("no-bus");
+    let (ok, report) = lab.json(&lab.upload(NEWER), "alpha", &["install", "--json", "--unit", "background"]);
+    assert!(!ok, "it could still start the unit: {report}");
+    assert_eq!(lab.mode("alpha").as_deref(), Some("user"));
+    assert!(lab.helpers().iter().all(|(_, args)| !args.contains("--socket")));
+}
+
+#[test]
+fn uninstall_keeps_its_lock_until_everything_else_is_gone() {
+    let (lab, bin) = background_lab("alpha");
+    fs::create_dir_all(lab.stub.join("user/horos-agentd.service")).unwrap(); // not a file, so removing it fails
+    assert!(!lab.json(&bin, "alpha", &["uninstall", "--json"]).0);
+    assert!(lab.helpers().is_empty() && lab.background_dir("alpha").join("start.lock").exists());
+}
+
+#[test]
+fn a_record_that_is_not_a_plain_file_neither_blocks_the_start_nor_is_written_through() {
+    let (lab, bin) = background_lab("alpha");
+    let (record, target) = (lab.state_dir("alpha").join("background.pid"), lab.root.join("target"));
+    fs::write(&target, "original").unwrap();
+    for kind in ["a pipe", "a link"] {
+        crash(&lab);
+        fs::remove_file(&record).unwrap();
+        if kind == "a pipe" {
+            mkfifo(&record, Mode::S_IRWXU).unwrap();
+        } else {
+            symlink(&target, &record).unwrap();
+        }
+        let out = returns(lab.command(&bin, "alpha", &["bridge"]), Duration::from_secs(20));
+        assert!(out.status.success(), "{kind}: {}", stderr(&out));
+        assert!(fs::symlink_metadata(&record).unwrap().is_file(), "{kind}");
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), "original");
 }

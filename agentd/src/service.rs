@@ -2,6 +2,7 @@
 //! `HOROS_AGENTD_SERVICE_MANAGER=stub:<dir>` stand-in the sshd fixture tests use because containers have no systemd.
 //! Every external command is a fixed argv; unit bytes reach `sudo tee` on stdin.
 
+use crate::background;
 use crate::host::Host;
 use crate::runner::{self, Limits};
 use crate::{probe, selftest};
@@ -206,14 +207,29 @@ impl Manager {
             fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             let _ = fs::remove_dir(dir);
         }
-        if let (Manager::Systemd, Err(e)) = (self, self.reload(unit, host)) {
-            eprintln!("horos-agentd: {e}"); // no user manager runs here: the next one reads the file
+        self.reload(unit, host).or_else(|e| {
+            if skip && self.user_manager_runs(host) {
+                return Err(e); // it would still start the unit
+            }
+            eprintln!("horos-agentd: {e}"); // the next user manager reads the file
+            Ok(())
+        })
+    }
+
+    /// Whether a user manager of this login runs here, whether or not it can be reached.
+    pub fn user_manager_runs(&self, host: &Host) -> bool {
+        match self {
+            Manager::Stub(dir) => dir.join("no-bus").exists(),
+            Manager::Systemd => background::any_process(host.uid, |line| {
+                let args: Vec<&[u8]> = line.split(|b| *b == 0).collect();
+                args[0].ends_with(b"systemd") && args.contains(&&b"--user"[..])
+            }),
         }
-        Ok(())
     }
 
     fn reload(&self, unit: &Unit, host: &Host) -> Result<(), String> {
         match self {
+            Manager::Stub(dir) if dir.join("no-bus").exists() => Err("stub: no-bus is set".into()),
             Manager::Stub(_) => Ok(()),
             Manager::Systemd => systemctl(unit.kind, host, &["daemon-reload"]),
         }
@@ -235,7 +251,7 @@ impl Manager {
     /// Stops the service; `disable` also removes its enable link (skipped while other hosts share a user unit).
     pub fn deactivate(&self, unit: &Unit, host: &Host, disable: bool) -> Result<(), String> {
         match self {
-            Manager::Stub(dir) if dir.join("fail-stop").exists() => Err("stub: fail-stop is set".into()),
+            Manager::Stub(dir) if ["fail-stop", "no-bus"].iter().any(|f| dir.join(f).exists()) => Err("stub: it cannot be stopped".into()),
             Manager::Stub(dir) => stop_stub(dir, host),
             Manager::Systemd if disable => systemctl(unit.kind, host, &["disable", "--now", &unit.name]),
             Manager::Systemd => systemctl(unit.kind, host, &["stop", &unit.name]),

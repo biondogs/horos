@@ -174,9 +174,12 @@ client (M2) must match.
   (`Restart=on-failure` then leaves the unit stopped). A 0.1.0 binary named by the unit does not know that rule, and an
   uninstalled host has no `mode`, so such a host also gets `horos-agentd.service.d/not-on-<hostname>.conf` with
   `ConditionHost=!<hostname>`: systemd itself skips the unit there. When the version the shared unit starts is removed with
-  its host, the unit is pointed at the version of a host that stays.
-- **A unit that cannot be stopped** (no user bus) counts as stopped only when no `<bin> run` process of this home is left on
-  the machine. Otherwise the change fails and the old way stays: a socket path worked out here may not be the daemon's.
+  its host, the unit is pointed at the version of a host that stays: one in user mode if there is one, else a 0.1.0 host.
+  One file still means one version for all hosts in user mode, as in 0.1.0. A 0.1.0 daemon that is the last to be removed
+  leaves `horos-agentd.service.d/` behind, because it does not know it.
+- **A unit that cannot be stopped** (no user bus) counts as stopped only when neither a `<bin> run` process of this home nor
+  a user manager of this login is left on the machine. Otherwise the change fails and the old way stays: a socket path worked
+  out here may not be the daemon's, and a manager that was not told would still start the unit.
 - **Hostnames:** `HOROS_AGENTD_HOSTNAME` overrides the hostname (still reduced to a safe path component). It is the
   test seam that lets two fake nodes share one HOME.
 - **Stub service manager:** `HOROS_AGENTD_SERVICE_MANAGER=stub:<absolute dir>` writes units to
@@ -203,8 +206,9 @@ running, and it stays when the connection ends.
   still `background`. Not covered: a cleaner that deletes `start.lock` during the seconds it is held.
 - **`background.pid`** holds the pid and the start time from `/proc/<pid>/stat`. The helper writes it itself between fork and
   exec, while it still shares the bridge's lock: a bridge killed at any moment leaves no helper that the next lock holder
-  cannot find. A process is signalled only while pid, start time, uid and program name match and its command line ends in
-  `run --socket <this socket>`; pids are reused. A zombie counts as gone once its last thread has exited:
+  cannot find. The file is always created new, so a pipe or a link in its place can neither block the start nor be written
+  through. A process is signalled only while pid, start time, uid and program name match, the file it runs is
+  itself called `horos-agentd` (a link of that name to another program is not) and its command line ends in `run --socket <this socket>`; pids are reused. A zombie counts as gone once its last thread has exited:
   the main thread turns zombie first, while the others still hold the listening socket.
 - **A live helper whose socket does not answer** may still be starting under a bridge that was killed, so it is given until
   30 s after its own start, then TERM, then KILL after 10 s. A helper that lost its socket long ago is replaced at once.
@@ -212,7 +216,7 @@ running, and it stays when the connection ends.
   30 s as a start, and is then replaced.
 - **30 s to start**, because the login environment is captured before the socket opens and may take 10 s. A child that ends
   earlier ends the wait. The bridge then exits 2 with one line naming the log and quoting its last line.
-- **Uninstall:** lock, remove `mode`, stop the helper, remove the socket directory, then the rest. A health check that
+- **Uninstall:** lock, remove `mode`, stop the helper, remove everything else, and the socket directory with the lock last. A health check that
   connects meanwhile finds no mode and starts nothing.
 - **Test seam:** `HOROS_AGENTD_SOCKET_ROOT` replaces `/tmp` in debug builds only.
 
