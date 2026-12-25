@@ -286,7 +286,7 @@ The exit code is 0 only when nothing failed.
 ## Human QC environment (`qc_up.py`)
 
 A long-lived copy of the credentials suite's setup for manual checks: a real Hermes container `horos-qc-<rid>` with this
-checkout's plugin, a disposable Vaultwarden, machine e02 registered with throwaway key K1 (marker-tagged on the remote)
+checkout's plugin, a disposable Vaultwarden, machine qc-box registered with throwaway key K1 (marker-tagged on the remote)
 and `horos-agentd` connected. Nothing is torn down; access details go to `$HOROS_QC_DIR/qc-access.json` (0600).
 Command: `HOROS_QC_DIR=<dir> TMPDIR=<dir>/tmp HOROS_E2E_REMOTE=user@host HOROS_E2E_KEY=key
 HOROS_E2E_AGENTD_BIN=<build> python3 -m e2e.qc_up` (TMPDIR must outlive the run: it holds the container's plugin mount).

@@ -1,6 +1,6 @@
 # plugin-catalog: add horos (community, tools)
 
-Adds `plugin-catalog/horos.yaml`: Horos 2.0.0, pinned to `f77a7037de97d729129bca80e5292e3b67fe80d6`,
+Adds `plugin-catalog/horos.yaml`: Horos 2.0.0, pinned to `7df0c018e06aff10438e9f813312eb24ac83d062`,
 `subdir: horos` (37 files; the repo root holds tests, the e2e harness and the Rust daemon sources, none installed).
 
 ## What it does

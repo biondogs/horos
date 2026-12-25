@@ -1,6 +1,6 @@
 """Bring up a human QC environment from the Horos e2e harness: `python3 -m e2e.qc_up` from the repo root.
 
-Real Hermes container with this checkout's plugin, a disposable Vaultwarden with the real bw CLI, machine e02 registered
+Real Hermes container with this checkout's plugin, a disposable Vaultwarden with the real bw CLI, machine qc-box registered
 with one throwaway credential (key K1, marker-tagged on the remote) and the agent installed, so contact=connected.
 Nothing is torn down here. HOROS_QC_DIR names a lasting dir for qc-access.json (0600) and report/; TMPDIR must be a
 lasting dir too: the staged plugin there is the container's bind-mount source.
@@ -14,7 +14,7 @@ from e2e import checks_credentials as cc
 from e2e.lib import USERNAME, HermesContainer, docker
 
 QC = Path(os.environ["HOROS_QC_DIR"])
-cc.MACHINE = "e02"  # the suite's machine name, read at call time by its steps
+cc.MACHINE = "qc-box"  # the suite's machine name, read at call time by its steps
 
 
 def main():
@@ -30,7 +30,7 @@ def main():
              "remote_backup": None, "steps": {}}
     access = QC / "qc-access.json"
     for name, fn in (("snapshot", s.ce1), ("throwaway key K1", s.ce2), ("vault", s.vault_up),
-                     ("register e02 + credential", s.ce3), ("agent install", s.agent_install)):
+                     ("register qc-box + credential", s.ce3), ("agent install", s.agent_install)):
         state["steps"][name] = str(fn())
         state["remote_backup"] = getattr(s.safe, "backup", None)
         print("OK", name, flush=True)
