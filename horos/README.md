@@ -295,7 +295,7 @@ Reconnect timers use `ctx.setTimeout`, and every pane socket is closed in `ctx.o
 ## Agents: skill and MCP server (R2)
 `skills/horos/SKILL.md` teaches an agent when to use the inventory, the contact policy (default never;
 only the operator raises it), when an agent may ssh itself (`agent_ssh`), the level table, and the rules that on a `connected` machine it uses the `hw_*` agent
-tools for every command, file, process and terminal (never its own ssh/scp/rsync, ssh strings or nested quotes), that
+tools for every command, file, process and terminal (its own ssh only as a backup where `agent_ssh` allows it), that
 it builds no ssh string to a Horos machine itself unless `agent_ssh` is `allowed` there, that Horos owns machine access (the agent uses no keys of
 its own and asks for no password, key or passphrase), that it calls `hw_stats` before heavy work, and that a refused
 `hw_*` call is final (no terminal or ssh fallback). The plugin registers it with `ctx.register_skill`, so an enabled
@@ -307,10 +307,12 @@ The skill only *tells* the model not to ssh. The guard enforces it: the plugin r
 (`ssh_guard.py`) that refuses a `terminal` command or an `execute_code` body which would open ssh to an inventory
 machine. The command is parsed as shell: `ssh`, `slogin`, `mosh`, `autossh`, `ssh-copy-id`, `sftp`, `scp`, `rsync` and
 `sshfs`, behind `sudo`, `env`, `timeout`, `xargs` or `sshpass`, inside `sh -c`/`bash -lc`/`eval` and `$( )`, plus
-`user@host:` and `ssh://` remotes (git). The command an ssh call runs on the far side is parsed the same way, so
+`user@host:` and `ssh://` remotes (git), jump hosts (`-J`, `ProxyJump`, `ProxyCommand`, also in `scp` options and rsync's
+`-e`), each line of a multi-line command, and the bodies of `if`, `for` and `while`. So a script or heredoc whose line
+starts with `ssh <machine>` is refused as well. The command an ssh call runs on the far side is parsed the same way, so
 `ssh box-a 'ssh box-b id'` reaches both. A machine is matched by its name, its console ssh alias, the `HostName` either
 resolves to in the gateway's ssh config (`ssh -G`), any other literal `Host` alias with that `HostName`, and any alias
-whose `ProxyJump` goes through it. The config is resolved once per change of the inventory or the config file, for at
+whose `ProxyJump` or `ProxyCommand` goes through it. The config is resolved once per change of the inventory or the config file, for at
 most about 5 seconds; past that a warning is logged and what was resolved is used. Code is checked by word match: an
 ssh program or library name together with a machine name. The refusal tells the model to use `hw_exec`/`hw_script` on a
 connected machine or to ask the operator otherwise, and is audited as `ssh_guard_refused` in `console-audit.jsonl`
@@ -322,7 +324,8 @@ that machine's own agent is down. The record field `agent_ssh` lets agents ssh t
 `blocked` (the default; an absent or mistyped value is `blocked`). It is independent of `contact`.
 - **Who sets it:** the operator, with `hw ssh <machine> allow` / `block` or **Agent ssh** in the page's Edit form
   (`PATCH /machines/<id>`, `agent_ssh`). No agent tool can; `hw_list` rows, `hw report` and `/entities` show it. Each
-  change is audited as `agent_ssh_set` (machine, old, new, who) and takes effect on the next call.
+  change is audited as `agent_ssh_set` (machine, old, new, who) and takes effect on the next call. If that audit line
+  cannot be written, the change is not made.
 - **When a call passes:** only if every inventory machine it reaches is allowed. A machine is not while it is `frozen`,
   invalid, `restricted`, or outside the calling agent's team; an unreadable teams file blocks too. A call that reaches an
   allowed and a blocked machine is refused and names the blocked one. A call let through is audited as

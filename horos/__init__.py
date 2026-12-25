@@ -441,16 +441,19 @@ def agent_log_tail(inv, machine, env, lines) -> list:
     return reply.result.get("entries", [])
 
 
-def agent_ssh_set(inv, machine, value, audit, who) -> dict:
-    """The operator's agent ssh change, shared by hw ssh and PATCH /machines: stored, then audited when it changed."""
-    old = inv.get(machine)["agent_ssh"]
-    rec = inv.set_agent_ssh(machine, value)
-    if rec["agent_ssh"] != old:
+def agent_ssh_audit(machine, audit, who):
+    """The ``changed`` callback of set_agent_ssh / set_type: one agent_ssh_set line, or the change does not happen."""
+    def changed(old, new):
         try:
-            audit.write("agent_ssh_set", machine=machine, old=old, new=rec["agent_ssh"], who=who)
+            audit.write("agent_ssh_set", machine=machine, old=old, new=new, who=who)
         except console_mod.AuditError as exc:
-            raise HorosError(f"agent ssh for {machine!r} is now {rec['agent_ssh']} but its audit line could not be written: {exc}") from exc
-    return rec
+            raise HorosError(f"{machine!r} is unchanged: the agent ssh audit line could not be written: {exc}") from exc
+    return changed
+
+
+def agent_ssh_set(inv, machine, value, audit, who) -> dict:
+    """The operator's agent ssh change, shared by hw ssh and PATCH /machines."""
+    return inv.set_agent_ssh(machine, value, changed=agent_ssh_audit(machine, audit, who))
 
 
 def _agent_cli(args, inv) -> int:
@@ -490,6 +493,7 @@ def _agent_cli(args, inv) -> int:
 def cli(args) -> int:
     cmd = getattr(args, "hw_command", None)
     inv, cfg = _inv(), _state["cfg"]
+    operator = console_mod.Audit(data_dir() / "console-audit.jsonl"), {"user_id": getpass.getuser(), "provider": "cli"}
     try:
         if cmd == "list":
             w = {"yes": True, "no": False, None: None}[args.watched]
@@ -507,7 +511,7 @@ def cli(args) -> int:
             _lifecycle(inv).retire(args.machine, args.force_forget); _health().forget(args.machine)
             print(f"retired {args.machine}")
         elif cmd == "type":
-            inv.set_type(args.machine, args.type, operator=True); print("ok")
+            inv.set_type(args.machine, args.type, operator=True, changed=agent_ssh_audit(args.machine, *operator)); print("ok")
         elif cmd == "board":
             inv.set_board(args.machine, args.board, operator=True); print("ok")
         elif cmd == "lock":
@@ -520,8 +524,7 @@ def cli(args) -> int:
             if args.value is None:
                 print(inv.get(args.machine)["agent_ssh"])
             else:
-                agent_ssh_set(inv, args.machine, {"allow": "allowed", "block": "blocked"}[args.value],
-                              console_mod.Audit(data_dir() / "console-audit.jsonl"), {"user_id": getpass.getuser(), "provider": "cli"})
+                agent_ssh_set(inv, args.machine, {"allow": "allowed", "block": "blocked"}[args.value], *operator)
                 print("ok")
         elif cmd == "report":
             text = report_mod.render(inv, args.format, _health()); print(text)
@@ -559,7 +562,7 @@ def cli(args) -> int:
         elif cmd == "bindings":
             print(json.dumps({"bindings": bindings_mod.list_bindings(_state.get("hermes_root"))}, sort_keys=True))
         elif cmd in ("bind", "unbind"):
-            audit, who = console_mod.Audit(data_dir() / "console-audit.jsonl"), {"user_id": getpass.getuser(), "provider": "cli"}
+            audit, who = operator
             kw = {"audit": audit, "who": who, "runner": _state.get("hermes_runner"), "root": _state.get("hermes_root")}
             if cmd == "bind":
                 bindings_mod.bind(inv, args.profile, args.machine, **kw)

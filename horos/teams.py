@@ -69,9 +69,11 @@ class Teams:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def load(self) -> list:
-        if not self.path.exists():
+        try:
+            text = self.path.read_text()
+        except FileNotFoundError:  # only a missing file means no teams: one that cannot be read must not lift every limit
             return []
-        data = _load(self.path.read_text()) or {}
+        data = _load(text) or {}
         raw = data.get("teams", []) if isinstance(data, dict) else None
         if not isinstance(raw, list):
             raise HorosError(f"{self.path}: 'teams' must be a list")

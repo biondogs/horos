@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -41,8 +42,10 @@ WRAPPERS = {"sudo", "doas", "env", "command", "exec", "nohup", "time", "nice", "
 WRAPPER_VALUE_OPTS = {"sudo": "ugpChDrtUT", "doas": "uC", "nice": "n", "timeout": "sk", "watch": "nd", "sshpass": "pfdP",
                       "env": "uSC", "xargs": "nPsdEIL", "stdbuf": "ioe"}
 SSH_VALUE_OPTS = "BbcDEeFIiJLlmOoPpQRSWw"
+COPY_VALUE_OPTS = {"scp": "cDFiJloPSX", "sshfs": "Fop", "rsync": "BefMT"}
 CODE_HINT = re.compile(r"\b(ssh|slogin|scp|sftp|rsync|sshfs|mosh|autossh|paramiko|asyncssh|fabric|pexpect|ssh2)\b")
-SEPARATORS = set(";|&()<>$`")
+SEPARATORS = set(";|&()<>$`\n")
+SHELL_WORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}  # a command may follow these directly
 SSH_URL = re.compile(r"^(?:ssh|sftp|scp)://(?:[^@/]+@)?(\[[^\]]+\]|[^:/]+)")
 USER_REMOTE = re.compile(r"^[^@/:\s]+@(\[[^\]]+\]|[^:/\s]+):")
 BARE_REMOTE = re.compile(r"^(\[[^\]]+\]|[A-Za-z0-9][A-Za-z0-9._-]*):(?!//)")
@@ -52,6 +55,7 @@ RESOLVE_TIMEOUT_S = 3.0  # one ssh -G call
 RESOLVE_WORKERS = 8
 
 _state = {"inventory": None, "enabled": lambda: True, "audit": None, "ssh_config": None, "resolve": None, "cache": None}
+_refresh = threading.Lock()  # concurrent tool calls share one refresh of the targets
 
 
 def configure(inventory=None, enabled=None, audit=None, ssh_config=None, resolve=None):
@@ -72,8 +76,27 @@ def _host(token):
     return token.split(":", 1)[0] if token.count(":") == 1 else token
 
 
-def _ssh_hosts(args, depth):
-    """ssh-style argv after the program: the destination (first positional), every -J / ProxyJump hop, and the hosts
+def _short_option(args, i, value_opts):
+    """The getopt cluster at args[i]: (the letter that takes a value or "", that value, the next index)."""
+    flag = args[i][1:]
+    for j, ch in enumerate(flag):
+        if ch in value_opts:
+            return (ch, flag[j + 1:], i + 1) if flag[j + 1:] else (ch, " ".join(args[i + 1:i + 2]), i + 2)
+    return "", "", i + 1
+
+
+def _hop_hosts(opt, value, depth):
+    """The hosts an ssh or scp option leads to: -J, or an -o naming a jump host, a HostName or a command ssh runs."""
+    if opt == "J":
+        return value.split(",")
+    m = re.match(r"(?is)\s*(proxyjump|hostname|proxycommand|remotecommand)(?:\s*=\s*|\s+)(.+)$", value) if opt == "o" else None
+    if m is None:
+        return []
+    return m.group(2).split(",") if m.group(1).lower() in ("proxyjump", "hostname") else command_hosts(m.group(2), depth + 1)
+
+
+def _ssh_hosts(args, depth, value_opts=SSH_VALUE_OPTS):
+    """ssh-style argv after the program: the destination (first positional), every hop its options name, and the hosts
     the remote command reaches. ssh reads options after the destination too, and joins the command's words by spaces."""
     hosts, i, destination, remote = [], 0, False, []
     while i < len(args):
@@ -85,33 +108,51 @@ def _ssh_hosts(args, depth):
             hosts.extend(args[i + 1:i + 2])
             destination = True
             i += 2
-            continue
-        if a.startswith("-") and len(a) > 1 and not a.startswith("--"):
-            flag = a[1:]
-            for j, ch in enumerate(flag):
-                if ch in SSH_VALUE_OPTS:
-                    value = flag[j + 1:] or (args[i + 1] if i + 1 < len(args) else "")
-                    if not flag[j + 1:]:
-                        i += 1
-                    if ch == "J":
-                        hosts.extend(value.split(","))
-                    elif ch == "o" and re.match(r"(?i)(proxyjump|hostname)\s*=?", value):
-                        hosts.extend(re.split(r"\s*=\s*|\s+", value, maxsplit=1)[-1].split(","))
-                    break
+        elif a.startswith("--"):
             i += 1
-            continue
-        if a.startswith("--"):
-            i += 1
-            continue
-        if destination:
+        elif a.startswith("-") and len(a) > 1:
+            opt, value, i = _short_option(args, i, value_opts)
+            hosts.extend(_hop_hosts(opt, value, depth))
+        elif destination:
             remote = args[i:]
             break
-        m = SSH_URL.match(a)
-        hosts.append(m.group(1) if m else a)
-        destination = True
-        i += 1
-    if remote and depth < MAX_DEPTH:
+        else:
+            m = SSH_URL.match(a)
+            hosts.append(m.group(1) if m else a)
+            destination = True
+            i += 1
+    if remote:
         hosts.extend(command_hosts(" ".join(remote), depth + 1))
+    return hosts
+
+
+def _copy_hosts(prog, args, depth):
+    """scp, rsync and sshfs: the [user@]host:path arguments, and the hops in their options or in rsync's remote shell."""
+    hosts, i = [], 0
+
+    def remote_shell(value):
+        argv = shlex.split(value)
+        if argv and os.path.basename(argv[0]) in SSH_PROGS:
+            hosts.extend(_ssh_hosts(argv[1:], depth))
+
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--"):
+            name, eq, value = a.partition("=")
+            i += 1
+            if prog == "rsync" and name == "--rsh":
+                remote_shell(value if eq else " ".join(args[i:i + 1]))
+        elif a.startswith("-") and len(a) > 1:
+            opt, value, i = _short_option(args, i, COPY_VALUE_OPTS[prog])
+            if prog != "rsync":
+                hosts.extend(_hop_hosts(opt, value, depth))
+            elif opt == "e":
+                remote_shell(value)
+        else:
+            m = USER_REMOTE.match(a) or BARE_REMOTE.match(a) or SSH_URL.match(a)
+            if m:
+                hosts.append(m.group(1))
+            i += 1
     return hosts
 
 
@@ -141,8 +182,9 @@ def _unwrap(words):
 
 
 def _segments(command):
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&()<>")
+    lexer = shlex.shlex(command.replace("\\\n", ""), posix=True, punctuation_chars=";|&()<>\n")
     lexer.whitespace_split = True
+    lexer.whitespace = " \t\r"  # a newline ends a command
     lexer.commenters = ""
     words = []
     for tok in lexer:
@@ -164,34 +206,29 @@ def _segments(command):
 def command_hosts(command, depth=0):
     """Every host a shell command line would open an ssh-based connection to (raw tokens, not yet matched)."""
     out = []
-    for words in _segments(command):
+    for words in _segments(command) if depth <= MAX_DEPTH else ():
+        while words and words[0] in SHELL_WORDS:
+            words = words[1:]
         words = _unwrap(words)
         if not words:
             continue
         prog, args = os.path.basename(words[0]), words[1:]
         if prog in SHELLS or prog == "eval":
-            script = None
+            inner = None
             if prog == "eval":
-                script = " ".join(args)
+                inner = " ".join(args)
             else:
                 for k, a in enumerate(args):
                     if a.startswith("-") and not a.startswith("--") and "c" in a[1:] and k + 1 < len(args):
-                        script = args[k + 1]
+                        inner = args[k + 1]
                         break
-            if script and depth < MAX_DEPTH:
-                out.extend(command_hosts(script, depth + 1))
+            if inner:
+                out.extend(command_hosts(inner, depth + 1))
             continue
         if prog in SSH_PROGS:
-            out.extend(_ssh_hosts(args, depth))
+            out.extend(_ssh_hosts(args, depth, SSH_VALUE_OPTS + ("M" if prog == "autossh" else "")))
         elif prog in COPY_PROGS:
-            for a in args:
-                if a.startswith("-"):
-                    for inner in re.findall(r"(?:^|\s)ssh\s.*", a) if prog == "rsync" else ():
-                        out.extend(_ssh_hosts(shlex.split(inner)[1:], depth))
-                    continue
-                m = USER_REMOTE.match(a) or BARE_REMOTE.match(a) or SSH_URL.match(a)
-                if m:
-                    out.append(m.group(1))
+            out.extend(_copy_hosts(prog, args, depth))
         for a in args:  # git, curl and friends: an explicit ssh remote anywhere on the line
             m = SSH_URL.match(a) or USER_REMOTE.match(a)
             if m:
@@ -204,11 +241,15 @@ def _resolve_alias(cfg, alias, timeout):
     try:
         r = subprocess.run(["ssh", "-G", "-F", str(cfg), "--", alias], capture_output=True, text=True, timeout=timeout,
                            stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):  # ValueError: a name no process can be given, or not text
         return None, []
     found = dict(line.split(" ", 1) for line in r.stdout.splitlines() if " " in line) if r.returncode == 0 else {}
-    jump = found.get("proxyjump", "none").strip()
-    return found.get("hostname", "").strip() or None, [] if jump.lower() == "none" else jump.split(",")
+    jumps = _hop_hosts("J", found.get("proxyjump", "none"), 0)
+    try:
+        jumps += _hop_hosts("o", "proxycommand " + found.get("proxycommand", "none"), 0)
+    except ValueError:  # unbalanced quotes in the config's own command
+        pass
+    return found.get("hostname", "").strip() or None, [j for j in jumps if j.strip().lower() != "none"]
 
 
 def _resolve_all(cfg, names):
@@ -224,7 +265,7 @@ def _resolve_all(cfg, names):
         got = {name: res for name, res in zip(names, pool.map(one, names)) if res}
     if time.monotonic() >= deadline:
         log.warning("ssh guard: resolving the ssh config took over %s s; %d of %d names resolved", RESOLVE_BUDGET_S,
-                    len(got), len(names))
+                    sum(1 for hostname, _jumps in got.values() if hostname), len(names))
     return got
 
 
@@ -242,10 +283,18 @@ def targets():
     inv = _state["inventory"]() if callable(_state["inventory"]) else _state["inventory"]
     cfg = _state["ssh_config"]() if callable(_state["ssh_config"]) else _state["ssh_config"]
     key = (str(inv.path), _stamp(inv.path), str(cfg), _stamp(cfg) if cfg else None)
-    cache = _state["cache"]
-    if cache and cache[0] == key:
-        return cache[1]
-    out = {}
+    with _refresh:
+        cache = _state["cache"]
+        if cache and cache[0] == key:
+            return cache[1]
+        table, complete = _build_targets(inv, cfg)
+        _state["cache"] = (key, table) if complete else None
+        return table
+
+
+def _build_targets(inv, cfg):
+    """(the targets table, False when the ssh config could not be resolved at all: tried again on the next call)."""
+    out, complete = {}, True
 
     def add(token, recs):
         have = out.setdefault(token.lower(), [])
@@ -260,7 +309,11 @@ def targets():
     resolved = {}
     if own and cfg and Path(cfg).exists():
         aliases = ssh_config_aliases(Path(cfg).parent.parent, Path(_passwd_home()) / ".ssh")
-        resolved = _resolve_all(cfg, list(dict.fromkeys([n for _, names in own for n in names] + sorted(aliases))))
+        try:
+            resolved = _resolve_all(cfg, list(dict.fromkeys([n for _, names in own for n in names] + sorted(aliases))))
+        except RuntimeError:  # no thread to be had: the names Horos knows are still guarded
+            log.warning("ssh guard could not resolve the ssh config", exc_info=True)
+            complete = False
     for rec, names in own:
         for n in names:
             add(n, [rec])
@@ -273,8 +326,7 @@ def targets():
     grew = True
     while grew:  # a jump host may itself jump
         grew = any([add(name, out.get(_host(hop), [])) for name, (_h, jumps) in resolved.items() for hop in jumps])
-    _state["cache"] = (key, out)
-    return out
+    return out, complete
 
 
 def _word_hits(text, table):
@@ -317,7 +369,8 @@ def message(tool_name, recs):
     parts = []
     for rec in recs:
         m = rec["machine"]
-        live = rec.get("contact") == CONNECTED and (rec.get("agent") or {}).get("state") in AGENT_LIVE
+        agent = rec.get("agent")
+        live = rec.get("contact") == CONNECTED and isinstance(agent, dict) and agent.get("state") in AGENT_LIVE
         if live:
             parts.append(f"{m} is connected: run it with hw_exec (machine={m!r}, argv list) or hw_script (machine={m!r}, "
                          "the script as body), and use hw_read/hw_write/hw_patch for files")

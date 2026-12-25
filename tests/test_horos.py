@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -24,6 +25,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import horos  # noqa: E402
 from horos import probe, report, store  # noqa: E402
+from horos.console import Audit, AuditError  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
 
 PLUGIN_DIR = REPO_ROOT / "horos"
@@ -781,6 +783,27 @@ class AgentSshSetting(Base):
         self.assertEqual([(x["event"], x["machine"], x["old"], x["new"], x["who"]["provider"]) for x in self.audit()],
                          [("agent_ssh_set", "box-a", "blocked", "allowed", "cli"), ("agent_ssh_set", "box-a", "allowed", "blocked", "cli")])
         self.assertTrue(self.audit()[0]["who"]["user_id"])
+
+    def test_retyping_an_allowed_machine_to_restricted_is_audited(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        self.assertEqual(self.cli("type", "box-a", "restricted")[0], 0)
+        self.assertEqual(self.cli("type", "box-a", "dev")[0], 0)
+        self.assertEqual([(x["event"], x["old"], x["new"]) for x in self.audit()], [("agent_ssh_set", "allowed", "blocked")])
+
+    def test_the_audit_line_is_written_with_the_change_and_not_at_all_without_it(self):
+        audit = Audit(self.tmp / "changes.jsonl")
+        with mock.patch.object(Audit, "write", side_effect=AuditError("disk full")), self.assertRaisesRegex(HorosError, "audit"):
+            horos.agent_ssh_set(self.inv, "box-a", "allowed", audit, {})
+        self.assertEqual(self.inv.get("box-a")["agent_ssh"], "blocked")
+        threads = [threading.Thread(target=horos.agent_ssh_set, args=(Inventory(self.path), "box-a", v, audit, {}))
+                   for v in store.AGENT_SSH * 10]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        lines = [json.loads(ln) for ln in audit.path.read_text().splitlines()]
+        steps = [("start", "blocked")] + [(x["old"], x["new"]) for x in lines] + [(self.inv.get("box-a")["agent_ssh"], "end")]
+        self.assertTrue(all(a[1] == b[0] for a, b in zip(steps, steps[1:])), steps)  # an unbroken chain up to the stored value
 
     def test_cli_refusals_exit_1_and_write_no_audit_line(self):
         self.inv.set_lock("box-a", "frozen")

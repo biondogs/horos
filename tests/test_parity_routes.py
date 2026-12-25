@@ -199,6 +199,7 @@ class AgentSsh(Base):
     def test_a_frozen_or_restricted_machine_and_a_bad_value_are_refused(self):
         self.assertIn("frozen", self.refused(self.patch("box-f", agent_ssh="allowed")))
         self.assertIn("restricted", self.refused(self.patch(type="restricted", contact="never", agent_ssh="allowed")))
+        self.refused(self.patch("box-w", agent_ssh="allowed", notes="x" * 4097))  # a refused edit opens nothing
         for bad in ("yes", "Allowed", True, ""):
             self.assertEqual(self.patch(agent_ssh=bad).status_code, 422)
         self.assertEqual({r["agent_ssh"] for r in self.inv.list()}, {"blocked"})

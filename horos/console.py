@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
 import time
 import uuid
@@ -62,6 +63,14 @@ def valid_url(url) -> bool:
     return "@" not in parts.netloc
 
 
+def _config_words(rest: str) -> list:
+    """The arguments of an ssh config line, quoted as ssh reads them."""
+    try:
+        return shlex.split(rest)
+    except ValueError:
+        return rest.split()
+
+
 def _host_tokens(path: Path, ssh_dir: Path, seen: set, depth: int, out: set):
     if depth > 8 or path in seen:
         return
@@ -79,12 +88,12 @@ def _host_tokens(path: Path, ssh_dir: Path, seen: set, depth: int, out: set):
             continue
         key, rest = m.group(1).lower(), m.group(2).strip()
         if key == "host":
-            for tok in rest.split():
+            for tok in _config_words(rest):
                 if not any(c in tok for c in "*?!"):
-                    out.add(tok.strip('"'))
+                    out.add(tok)
         else:
-            for quoted, plain in re.findall(r'"([^"]*)"|(\S+)', rest):
-                pat = os.path.expanduser(quoted or plain)
+            for pat in _config_words(rest):
+                pat = os.path.expanduser(pat)
                 if not os.path.isabs(pat):
                     pat = str(ssh_dir / pat)  # relative Include is relative to ~/.ssh
                 for hit in sorted(glob.glob(pat)):

@@ -3,11 +3,14 @@
 Run: TMPDIR=$(mktemp -d /tmp/horos.XXXXXX) python3 -m unittest discover -s tests -t . -p 'test_ssh_guard.py'
 """
 
+import hashlib
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -25,9 +28,12 @@ BLOCK = ["ssh box-a uptime", "ssh -p 22 -i ~/.ssh/k root@box-a-ssh 'ls -la'", "s
          "echo hi && ssh box-a", "x=$(ssh box-a hostname)", "timeout 5 ssh box-a true", "ssh -J box-b other-host",
          "git clone git@box-a:repo.git", "git push ssh://me@box-a/srv/repo", "sftp box-b", "mosh box-a",
          "ssh -o ProxyJump=box-a host9", "sshpass -p x ssh box-a", "/usr/bin/ssh BOX-A", "ls | xargs -I{} ssh box-a {}",
-         "rsync -e 'ssh -p 2222' f box-a:/x", "ssh box-a.example.test id"]
+         "rsync -e 'ssh -p 2222' f box-a:/x", "ssh box-a.example.test id",
+         "cd /x\nssh box-b id", "if true; then ssh box-a id; fi", "for i in 1 2; do ssh box-b id; done", "! ssh box-a id",
+         "{ ssh box-b id; }", "while ssh box-a true; do sleep 1; done", "ssh -v \\\n  box-a id", "autossh -M 0 box-b", "autossh -M0 -N box-a"]
 ALLOW = ["ls -la", "echo ssh box-a", "ssh other-host", "grep box-a /etc/hosts", "cat notes-box-a.txt", "scp a b",
-         "git clone https://github.com/x/box-a", "python3 -c 'print(1)'", "ssh-keygen -t ed25519", "curl http://box-a:8080/"]
+         "git clone https://github.com/x/box-a", "python3 -c 'print(1)'", "ssh-keygen -t ed25519", "curl http://box-a:8080/",
+         "cd /x\nls box-a\necho ssh box-b", "if grep box-a /etc/hosts; then echo ssh; fi", "autossh -M 0 other-host"]
 
 
 class Base(unittest.TestCase):
@@ -59,7 +65,7 @@ class Base(unittest.TestCase):
         self.assertEqual((r or {}).get("action"), "block", command)
         return r["message"]
 
-    def edit(self, machine, **fields):
+    def edit(self, machine, /, **fields):
         """A hand edit of the file, past the store's own checks."""
         records = self.inv.load()
         next(r for r in records if r["machine"] == machine).update(fields)
@@ -178,7 +184,23 @@ class AgentSsh(Base):
                 msg = self.refused(call, tool)
                 self.assertIn("box-b", msg)
                 self.assertNotIn("box-a", msg)
-        self.assertEqual({(x["event"], *x["machines"]) for x in self.audit()}, {("ssh_guard_refused", "box-b")})
+        self.assertEqual([(x["event"], *x["machines"]) for x in self.audit()], [("ssh_guard_refused", "box-b")] * 3)
+
+    def test_a_blocked_jump_host_of_a_copy_is_reached_too(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        for cmd in ("scp -J box-b f box-a:/tmp", "scp -rJbox-b f box-a:/tmp", "scp -o ProxyJump=u@box-b:22 f box-a:/tmp",
+                    "rsync -e 'ssh -J box-b' f box-a:/tmp", "rsync -avze 'ssh -J box-b' f box-a:/tmp",
+                    "rsync --rsh='ssh -J box-b' f box-a:/tmp", "sftp -J box-b box-a",
+                    "ssh -o ProxyCommand='ssh -W %h:%p box-b' box-a id"):
+            with self.subTest(cmd=cmd):
+                self.assertNotIn("box-a", self.refused(cmd))
+        for cmd in ("scp -P 22 -i key f box-a:/tmp", "rsync -avz -e 'ssh -p 2222' f box-a:/tmp"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hook(cmd), cmd)
+
+    def test_a_malformed_agent_block_still_refuses(self):
+        self.edit("box-b", contact="connected", agent="bad")
+        self.refused("ssh box-b id")
 
     def test_a_frozen_restricted_or_invalid_machine_stays_blocked(self):
         for fields in ({"lock": "frozen"}, {"type": "restricted"}, {"type": "no-such-level"}, {"id": "NOT VALID"},
@@ -210,6 +232,18 @@ class AgentSsh(Base):
                 path.write_text(text)
                 with self.assertLogs("horos.ssh_guard", "WARNING"):
                     self.refused("ssh box-a id")
+        path.unlink()
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        (locked / "teams.yaml").write_text("teams: []\n")
+        path.symlink_to(locked / "teams.yaml")
+        self.assertIsNone(self.hook("ssh box-a id"))
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        if os.access(path, os.R_OK):
+            self.skipTest("running as root: no file is unreadable")
+        with self.assertLogs("horos.ssh_guard", "WARNING"):  # no access is not "no teams"
+            self.refused("ssh box-a id")
 
     def test_a_change_takes_effect_on_the_next_call(self):
         self.refused("ssh box-a id")
@@ -219,11 +253,14 @@ class AgentSsh(Base):
         self.refused("ssh box-a id")
 
     def test_an_allowed_call_is_audited_with_the_refusals_fields_and_never_the_command(self):
-        self.refused("ssh box-a 'cat /etc/secret-token-123'")
+        cmd = "ssh box-a 'cat /etc/secret-token-123'"
+        self.refused(cmd)
         self.inv.set_agent_ssh("box-a", "allowed")
-        self.assertIsNone(self.hook("ssh box-a 'cat /etc/secret-token-123'"))
+        self.assertIsNone(self.hook(cmd))
         self.assertIsNone(self.hook("ls"))  # reaches no machine: no line
         refused, allowed = self.audit()
+        self.assertEqual((allowed["machines"], allowed["tool"], allowed["session_id"], allowed["command_len"], allowed["command_sha256"]),
+                         (["box-a"], "terminal", "s1", len(cmd), hashlib.sha256(cmd.encode()).hexdigest()))
         self.assertEqual((refused["event"], allowed["event"]), ("ssh_guard_refused", "ssh_guard_allowed"))
         self.assertEqual({k: v for k, v in allowed.items() if k not in ("ts", "event")},
                          {k: v for k, v in refused.items() if k not in ("ts", "event")})
@@ -266,6 +303,15 @@ class Aliases(Base):
         self.ssh_config(f'Host *\n  User u\nInclude "{extra}"\n')
         self.assertEqual(self.reached("ssh from-include id"), ["box-a"])
 
+    def test_a_quoted_alias_counts(self):
+        self.ssh_config("Host 'spare' \"spare two\" other\n  HostName box-a.example.test\n")
+        self.assertEqual(self.reached("ssh spare id"), ["box-a"])
+        self.assertEqual(self.reached("run(['ssh', 'spare'])", "execute_code"), ["box-a"])
+
+    def test_an_alias_that_goes_through_a_machine_by_proxy_command_reaches_it(self):
+        self.ssh_config("Host far\n  HostName far.example.test\n  ProxyCommand ssh -W [%h]:%p box-b\n")
+        self.assertEqual(self.reached("ssh far id"), ["box-b"])
+
     def test_two_machines_at_one_address_are_both_reached_and_one_blocked_refuses(self):
         self.inv.add("box-c", "board-x", "ssh", "dev", console={"kinds": ["ssh"], "ssh_alias": "box-c-ssh"})
         self.ssh_config("Host box-c-ssh\n  HostName box-a.example.test\n  Port 2222\n")
@@ -296,15 +342,34 @@ class Aliases(Base):
 
     def test_resolving_is_bounded_and_uses_what_it_has(self):
         self.ssh_config("Host spare-name\n  HostName box-a.example.test\n")
-        with mock.patch.object(ssh_guard, "RESOLVE_BUDGET_S", 0), self.assertLogs("horos.ssh_guard", "WARNING"):
+        cfg = self.cfg.read_text() + "Host " + " ".join(f"slow{i}" for i in range(20)) + "\n  HostName slow.example.test\n"
+        self.cfg.write_text(cfg + 'Match originalhost slow* exec "exec sleep 30"\n  User u\n')
+        started = time.monotonic()
+        with mock.patch.object(ssh_guard, "RESOLVE_BUDGET_S", 1.5), self.assertLogs("horos.ssh_guard", "WARNING"):
             self.assertEqual(self.reached("ssh box-a-ssh id"), ["box-a"])
-            self.assertEqual(self.reached("ssh spare-name id"), [])
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(self.reached("ssh box-a.example.test id"), ["box-a"])  # resolved before the slow ones
+
+    def test_a_name_that_cannot_be_resolved_leaves_the_others_guarded(self):
+        self.edit("box-a", machine="bad\0name", id="box-a")
+        self.refused("ssh box-b id")
+        ssh_guard._state["cache"] = None
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")), \
+                self.assertLogs("horos.ssh_guard", "WARNING"):
+            self.refused("ssh box-b id")
 
     def test_the_config_is_resolved_once_per_change(self):
         seen = []
         ssh_guard.configure(resolve=lambda cfg, alias, timeout: seen.append(alias))
-        self.hook("ssh box-a id"); self.hook("ssh box-b id")
+        calls = [threading.Thread(target=self.hook, args=("ssh box-b id",)) for _ in range(4)]
+        for t in calls:
+            t.start()
+        for t in calls:
+            t.join(10)
         self.assertEqual(sorted(seen), ["box-a", "box-a-ssh", "box-b"])
+        self.cfg.write_text(self.cfg.read_text() + "Host new-name\n  HostName box-a.example.test\n")
+        self.hook("ssh box-b id")
+        self.assertIn("new-name", seen)
 
 
 class Hops(Base):
@@ -314,6 +379,8 @@ class Hops(Base):
         self.inv.set_agent_ssh("box-a", "allowed")
         for cmd in ("ssh box-a 'ssh box-b id'", "ssh box-a ssh box-b id", "ssh -t u@box-a -- ssh box-b", "ssh box-a -J box-b id",
                     "ssh box-a \"bash -c 'scp /f box-b:/tmp'\"", "ssh box-a 'cd /x && rsync -a . u@box-b:/srv'",
+                    "ssh box-a 'if true; then ssh box-b id; fi'", "ssh box-a 'for i in 1 2; do ssh box-b id; done'",
+                    "ssh box-a 'cd /x\nssh box-b id'", "ssh -o RemoteCommand='ssh box-b id' box-a", "ssh box-a -o 'RemoteCommand ssh box-b id'",
                     "ssh other-host 'ssh box-b id'", "mosh box-a -- ssh box-b", "ssh box-a \"ssh box-a 'ssh box-b id'\""):
             with self.subTest(cmd=cmd):
                 msg = self.refused(cmd)

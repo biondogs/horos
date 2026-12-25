@@ -832,6 +832,7 @@ async def edit_machine(entity_id: str, body: EditBody, request: Request):
     """Type, contact, lock, agent ssh, board and notes. Frozen refuses the others (the store's own rule); lock is the way out."""
     def go():
         inv, name = RT.inventory(), _machine_of(entity_id)
+        operator = RT.audit(), _who(getattr(request.state, "session", None))
         _check_alias(body.ssh_alias)  # R2-04 P1: refused before anything changes
         rec = None
         if body.lock is not None:  # lock first, so {lock: none, type: x} unlocks then edits
@@ -839,15 +840,15 @@ async def edit_machine(entity_id: str, body: EditBody, request: Request):
         if body.contact is not None:
             rec = inv.set_contact(name, body.contact, operator=True)
         if body.type is not None:
-            rec = inv.set_type(name, body.type, operator=True)
-        if body.agent_ssh is not None:
-            rec = _pkg().agent_ssh_set(inv, name, body.agent_ssh, RT.audit(), _who(getattr(request.state, "session", None)))
+            rec = inv.set_type(name, body.type, operator=True, changed=_pkg().agent_ssh_audit(name, *operator))
         if body.board is not None:
             rec = inv.set_board(name, body.board, operator=True)
         if body.notes is not None:  # R2-04 T1
             rec = inv.set_notes(name, body.notes)
         if body.ssh_alias is not None:  # R2-04 P1
             rec = _set_ssh_alias(inv, name, body.ssh_alias)
+        if body.agent_ssh is not None:  # last: an edit refused at any other field must not leave ssh open
+            rec = _pkg().agent_ssh_set(inv, name, body.agent_ssh, *operator)
         return _row(rec if rec is not None else inv.get(name))
     return _guarded(request, go)
 

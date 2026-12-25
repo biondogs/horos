@@ -64,9 +64,10 @@ ssh config the health check and the Console read: `$HOME/.ssh/config` of the gat
 there: `hermes hw console <machine> --kind ssh --ssh-alias <alias>`.
 
 Agents may not ssh to an inventory machine themselves. For one the helper cannot run on (macOS, Windows), allow it with
-`hermes hw ssh <machine> allow` (`block` takes it back); see *SSH guard* in `README.md`. An inventory from 2.0.0 needs no
+`hermes hw ssh <machine> allow` (`block` takes it back). It sets the record's `agent_ssh` field (`blocked`, the default, or
+`allowed`), whatever its `contact`; see *SSH guard* in `README.md`. An inventory from 2.0.0 needs no
 edit: every machine starts blocked. The guard now also refuses the other `Host` aliases of an inventory machine, aliases
-that jump through one, and an ssh run on the far side of another, so check any alias your agents rely on.
+that jump through one, an ssh run on the far side of another, and ssh on a later line or inside `if`/`for`/`while`, so check any alias your agents rely on.
 
 Existing files from before the `contact` field: `hermes hw migrate-contact` (dry run), then `--write`.
 

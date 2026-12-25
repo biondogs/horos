@@ -14,7 +14,7 @@ Horos is the operator's hardware inventory: one file of machines, each with a bo
 
 ## When to use
 - **If your terminal is bound to a Horos machine (your environment says you run on "the Horos machine <name>"), you already work on that machine: use your own terminal and file tools there.** A bound profile's `hw_*` machine tools are refused (`hw_stats` excepted); that refusal is final too.
-- **On a machine whose contact is `connected`, use the `hw_*` agent tools for every command, file read/write/edit, process and terminal. Never run ssh/scp/rsync to it from your own terminal or code tools, never compose an ssh string, never nest quotes.**
+- **On a machine whose contact is `connected`, use the `hw_*` agent tools for every command, file read/write/edit, process and terminal. Do not run ssh/scp/rsync to it from your own terminal or code tools, except as the backup *Agent ssh* describes; never nest quotes.**
 - Before touching any machine: `hw_list` to see what exists, its level and its contact policy.
 - To answer "what hardware do we have": `hw_report` (md or json).
 - To record a new or changed machine, only where the level table below allows it.
@@ -55,7 +55,7 @@ The MCP server enforces this before any handler runs: a write on a machine whose
 Type changes are the operator's call. At `propose` levels you may suggest a type; `hw_type` is refused on a `restricted` machine, and never set a machine to `restricted` yourself.
 
 ## Agent tools on connected machines
-**On a machine whose contact is `connected`, use these tools for every command, file read/write/edit, process and terminal. Never run ssh/scp/rsync to it from your own terminal or code tools, never compose an ssh string, never nest quotes.** They run on the machine through its agent daemon: `hw_stats` (latest stats sample, or `since` a timestamp), `hw_exec` (`machine`, `argv` array), `hw_script` (`machine`, script as `body`), `hw_read` / `hw_write` / `hw_patch` / `hw_ls` / `hw_search` (files and directories on the machine), and the background-job and PTY tools `hw_proc_start` / `hw_proc_poll` / `hw_proc_read` / `hw_proc_kill` and `hw_pty_open` / `hw_pty_run` / `hw_pty_send` / `hw_pty_screen` / `hw_pty_close`.
+**On a machine whose contact is `connected`, use these tools for every command, file read/write/edit, process and terminal. Your own ssh/scp/rsync to it is only the backup *Agent ssh* describes, and never a way around a refusal.** They run on the machine through its agent daemon: `hw_stats` (latest stats sample, or `since` a timestamp), `hw_exec` (`machine`, `argv` array), `hw_script` (`machine`, script as `body`), `hw_read` / `hw_write` / `hw_patch` / `hw_ls` / `hw_search` (files and directories on the machine), and the background-job and PTY tools `hw_proc_start` / `hw_proc_poll` / `hw_proc_read` / `hw_proc_kill` and `hw_pty_open` / `hw_pty_run` / `hw_pty_send` / `hw_pty_screen` / `hw_pty_close`.
 
 - **`hw_script` carries the script as `body`, raw data.** Never compose an ssh string, and never nest quotes to squeeze a command into a string: quotes, `$VARS`, backslashes and heredocs pass through byte-identical. Default interpreter is `bash -l`; non-UTF-8 bodies go as `body_b64`.
 - **`hw_exec` takes an argv array**, nothing shell-parsed: program and each argument are separate list items.

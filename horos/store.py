@@ -430,7 +430,8 @@ class Inventory:
         return {"retired": machine}
 
     @_mutator
-    def set_type(self, machine, type, operator=False):
+    def set_type(self, machine, type, operator=False, changed=None):
+        """``changed(old, new)``: called as in set_agent_ssh when the new type takes agent ssh away."""
         _check(type, TYPES, "type")
         records = self.load()
         rec = self._find(records, machine)
@@ -442,6 +443,8 @@ class Inventory:
             if effective_contact(rec) == CONNECTED:  # ...and must not silently leave connected (5.1)
                 raise HorosError("connected machine: decommission the agent before making it restricted")
             rec["contact"], rec["watched"] = "never", False
+            if agent_ssh_of(rec) == "allowed" and changed:
+                changed("allowed", "blocked")
             rec.pop("agent_ssh", None)
         rec["type"] = type
         rec.pop("proposed_type", None)
@@ -480,18 +483,24 @@ class Inventory:
         return effective(rec)
 
     @_mutator
-    def set_agent_ssh(self, machine, value):
-        """Operator path only (CLI, page), never a tool: may agents ssh to this machine themselves?"""
+    def set_agent_ssh(self, machine, value, changed=None):
+        """Operator path only (CLI, page), never a tool: may agents ssh to this machine themselves?
+
+        ``changed(old, new)`` runs under the lock just before a real change is saved, so audit lines keep the order of the
+        changes, and one that cannot be written (it raises) leaves the machine as it was."""
         _check(value, AGENT_SSH, "agent ssh")
         records = self.load()
         rec = self._find(records, machine)
         if rec.get("lock") == "frozen":
             raise HorosError(f"{machine!r} is frozen; agent ssh change refused")
         _refuse_restricted_agent_ssh(level_of(rec), value)
+        old = agent_ssh_of(rec)
         if value == "blocked":
             rec.pop("agent_ssh", None)
         else:
             rec["agent_ssh"] = value
+        if changed and agent_ssh_of(rec) != old:
+            changed(old, agent_ssh_of(rec))
         self.save(records)
         return effective(rec)
 
