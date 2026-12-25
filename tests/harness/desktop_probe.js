@@ -39,6 +39,7 @@
 //        | notes (box-a has notes, box-n none, box-c is connected; PATCH writes notes back) | notes-refuse (every PATCH: 409)
 //        steps "notes" (details, the edit form's field, a Save that changes nothing, a changed one, an emptied one, a
 //        connected machine's) and "notes-install" (notes typed in the Save that enters connected: install, then one PATCH)
+//        step "agent-ssh" (modes notes and restricted: the edit form's Agent ssh select, the type that disables it, and what a Save sends)
 //        | parity (R2-04 P1: an in-memory backend of ssh hosts, Hermes profiles, machines and credentials. box-a has an ssh
 //          alias, vault refs, a credential and a bound profile; box-n is contact never; box-f is frozen)
 //        | parity-nolists (GET /ssh-hosts and GET /bindings answer 404) | parity-empty (both lists are empty)
@@ -283,6 +284,7 @@ const press = (k) => {
           if (mode === "notes-refuse") return json(409, { detail: PATCH_REFUSAL });
           const b = JSON.parse(opts.body), ent = mode === "notes" && noteEnts.filter((e) => url.endsWith("/machines/" + e.id))[0];
           if (ent && "notes" in b) ent.notes = b.notes;
+          if (ent && "agent_ssh" in b) ent.agent_ssh = b.agent_ssh;
           return json(200, { ok: true });
         }
         if (url.endsWith("/retire")) return json(200, { ok: true });
@@ -350,7 +352,7 @@ const press = (k) => {
   const agentSteps = ["agent", "agent-cancel", "decom", "retire-connected"];
   const paritySteps = ["alias", "alias-open", "alias-install", "alias-install-refused", "cred-forms", "bound", "bound-open"];
   const policySteps = ["policy", "policy-save", "policy-cancel"];
-  if (agentSteps.indexOf(step) < 0 && policySteps.indexOf(step) < 0 && step !== "load" && step !== "inline" && step !== "multi" && step !== "reconnect" && step !== "dispose" && step !== "dock" && step !== "refresh" && step !== "popin" && step.indexOf("teams") !== 0 && step.indexOf("notes") !== 0 && paritySteps.indexOf(step) < 0 && !isConsole) {
+  if (agentSteps.indexOf(step) < 0 && policySteps.indexOf(step) < 0 && step !== "load" && step !== "agent-ssh" && step !== "inline" && step !== "multi" && step !== "reconnect" && step !== "dispose" && step !== "dock" && step !== "refresh" && step !== "popin" && step.indexOf("teams") !== 0 && step.indexOf("notes") !== 0 && paritySteps.indexOf(step) < 0 && !isConsole) {
     const b = find(mount, "horos-console-ssh");
     if (b && !b.disabled) {
       click(b); await settle();
@@ -769,6 +771,29 @@ const press = (k) => {
       notes = { detail, none, form, unchanged, saved, refilled, cleared, connected: onConnected };
     }
   }
+  // The operator's agent ssh setting in the details and the edit form
+  let agentSsh = null;
+  if (step === "agent-ssh") {
+    const tap = async (e) => { click(e); await settle(); };
+    const field = () => find(mount, "horos-f-agent-ssh");
+    const read = () => ({ value: field().value, disabled: !!field().disabled, why: find(mount, "horos-f-agent-ssh-note").textContent });
+    const row = () => { const dt = findAll(find(mount, "horos-detail"), "dt").filter((d) => d.textContent === "Agent ssh")[0], kids = dt.parentNode.children; return kids[kids.indexOf(dt) + 1].textContent; };
+    const edit = async () => { if (!find(mount, "horos-edit")) await tap(findAllId(mount, "horos-expand")[0]); await tap(find(mount, "horos-edit")); };
+    const pickType = (v) => { const t = find(mount, "horos-f-type"); t.value = v; (t.listeners.change || []).forEach((f) => f({})); };
+    const save = async () => { const from = calls.length; find(mount, "horos-form").listeners.submit.forEach((f) => f({ preventDefault() {} })); await settle();
+      return calls.slice(from).filter((c) => c.method !== "GET").map((c) => ({ call: c.method + " " + c.url, body: JSON.parse(c.body) })); };
+    await tap(findAllId(mount, "horos-expand")[0]);
+    const detail = row();
+    await edit();
+    agentSsh = { detail, open: read() };
+    if (mode !== "restricted") {
+      pickType("restricted"); agentSsh.picked_restricted = read();
+      pickType("staging"); agentSsh.picked_back = read();
+      agentSsh.unchanged = await save();
+      await edit(); field().value = "allowed"; agentSsh.allowed = { sent: await save(), row: row() };
+      await edit(); agentSsh.reopened = read(); pickType("restricted"); agentSsh.to_restricted = await save();
+    }
+  }
   // R2-04 P1: the parity steps (the ssh alias picker, the credential forms, bound agents). Every reading is taken after
   // settle(). same: the part of the page a refused or failed call could have changed reads as it did before the call.
   const P = {
@@ -1005,7 +1030,7 @@ const press = (k) => {
     }
   }
   console.log(JSON.stringify({
-    mode, step, inline, multi, life, dock, refresh, consolePage, opened, store, agent, policy, panel, creds, teams, notes, alias, credForms, bound, rows, registered: regs.map((r) => ({ id: r.id, area: r.area, data: r.data })), plugin_id: plugin.id,
+    mode, step, inline, multi, life, dock, refresh, consolePage, opened, store, agent, policy, panel, creds, teams, notes, agentSsh, alias, credForms, bound, rows, registered: regs.map((r) => ({ id: r.id, area: r.area, data: r.data })), plugin_id: plugin.id,
     default_enabled: plugin.defaultEnabled === undefined ? null : plugin.defaultEnabled,
     navs, replaced, disposed: disposed.length, events: events.map((e) => e.type),
     on_load: onLoad, calls_on_load: callsOnLoad, calls, sockets: sockets.map((s) => ({ url: s.url, protocols: s.protocols, closed: s.closed })), after: snap(),

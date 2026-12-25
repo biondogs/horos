@@ -871,6 +871,7 @@ async function start(list, dock, g, ctx) {
     const dl = st('dl', S.dl)
     dlRow(dl, 'Id', ent.id || '\u2014'); dlRow(dl, 'Board', ent.board); dlRow(dl, 'Type', ent.type + (ent.tagged === false ? ' (untagged: treated as production, capped)' : ''))
     dlRow(dl, 'Access', ent.access || '\u2014'); dlRow(dl, 'Lock', ent.lock); dlRow(dl, 'Contact', ent.contact); dlRow(dl, 'Watched', ent.watched ? 'yes' : 'no')
+    dlRow(dl, 'Agent ssh', ent.agent_ssh === 'allowed' && frozen ? 'allowed (blocked while frozen)' : ent.agent_ssh || 'blocked')
     // R2-04 T1: only a machine that has notes gets the row, so the details of one without are as short as before
     const notes = ent.notes ? st('div', S.notes, ent.notes, { 'data-testid': 'horos-notes' }) : null
     if (notes) dlRow(dl, 'Notes', notes)
@@ -979,10 +980,13 @@ async function start(list, dock, g, ctx) {
     if (!add) grid.appendChild(field('Board', boardIn))
     grid.appendChild(field('SSH alias', alias.sel))
     if (add) grid.appendChild(field('Vault refs (names only, never values)', vaultIn))
+    const agentSsh = add ? null : agentSshPicker(ent, typeSel2)
+    if (!add) grid.appendChild(field('Agent ssh', agentSsh.sel))
     p.appendChild(grid)
     p.appendChild(st('p', S.why, 'Contact never = not monitored. On-request = checked only when you click Check now. Watched = checked on a schedule. Connected installs the agent daemon on the machine (you confirm first); leaving it uninstalls.'))
     p.appendChild(alias.note)
     if (!add) {
+      p.appendChild(agentSsh.note)
       p.appendChild(field('Notes', notesIn))
       p.appendChild(st('p', S.why, 'Plain text, up to ' + NOTES_MAX + ' characters. Agents read these notes with the machine: never put credentials here.'))
     }
@@ -1006,6 +1010,7 @@ async function start(list, dock, g, ctx) {
         if (board && board !== ent.board) body.board = board
         if (notesIn.value !== (ent.notes || '')) body.notes = notesIn.value // R2-04 T1: as typed; empty clears them
         if (alias.pick() !== undefined) body.ssh_alias = alias.pick() // R2-04 P1: "" removes the ssh console
+        if (agentSsh.pick() !== undefined) body.agent_ssh = agentSsh.pick()
         const rest = Object.assign({}, body) // what a Save into connected still has to write once the agent is installed
         if (contactSel.value !== ent.contact) body.contact = contactSel.value
         if (!Object.keys(body).length) { closeInline(); return }
@@ -1551,6 +1556,26 @@ async function start(list, dock, g, ctx) {
     const list = r && r.ok ? (r.body || {})[key] : null
     state[key] = Array.isArray(list) ? { list: list } : { err: 'could not be loaded' + (r ? ': ' + refusal(r) : ' (network error)') }
     redraw()
+  }
+
+  // May agents ssh to this machine themselves? A restricted machine never allows it, so the select follows the type picked
+  // beside it: off and Blocked while that is restricted, back to the operator's choice when it is not.
+  function agentSshPicker(ent, typeSel) {
+    const cur = ent.agent_ssh || 'blocked', note = st('p', S.why, null, { 'data-testid': 'horos-f-agent-ssh-note' })
+    const sel = select([['blocked', 'Blocked'], ['allowed', 'Allowed']], cur, 'horos-f-agent-ssh', 'Agent ssh')
+    let choice = cur
+    function follow() {
+      const off = (typeSel.value || ent.type) === 'restricted'
+      if (off && !sel.disabled) choice = sel.value
+      sel.value = off ? 'blocked' : sel.disabled ? choice : sel.value
+      sel.disabled = off
+      sel.setAttribute('style', S.field + (off ? ';' + S.btnOff : ''))
+      note.textContent = off ? 'Agent ssh: a restricted machine always blocks it. Pick another type to change it.'
+        : 'Agent ssh: Allowed lets agents ssh to this machine themselves. Use it where the helper cannot run.'
+    }
+    typeSel.addEventListener('change', follow)
+    follow()
+    return { sel: sel, note: note, pick() { return sel.disabled || sel.value === cur ? undefined : sel.value } }
   }
 
   // The ssh alias picker of the Add and Edit forms: the Hosts of the gateway's ssh config are the only aliases the routes

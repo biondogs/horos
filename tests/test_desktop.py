@@ -862,6 +862,35 @@ class DesktopNotes(unittest.TestCase):
         self.assertIn(i["refusal"], i["msg"]["text"])
 
 
+class DesktopAgentSsh(unittest.TestCase):
+    """The edit form's Agent ssh select: Blocked or Allowed, sent only when it changed, off on a restricted machine."""
+
+    PATCH = "PATCH /api/plugins/horos/machines/box-a"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.a = probe("notes", "agent-ssh")["agentSsh"]
+
+    def test_a_machine_without_the_field_reads_blocked_in_the_details_and_the_form(self):
+        self.assertEqual((self.a["detail"], self.a["open"]["value"], self.a["open"]["disabled"]), ("blocked", "blocked", False))
+        self.assertIn("Use it where the helper cannot run.", self.a["open"]["why"])
+
+    def test_it_is_sent_only_when_it_changed_and_the_details_then_show_it(self):
+        self.assertEqual(self.a["unchanged"], [])
+        self.assertEqual(self.a["allowed"], {"sent": [{"call": self.PATCH, "body": {"agent_ssh": "allowed"}}], "row": "allowed"})
+        self.assertEqual(self.a["reopened"]["value"], "allowed")
+
+    def test_a_restricted_machine_disables_it_and_says_why(self):
+        r = probe("restricted", "agent-ssh")["agentSsh"]
+        for form in (r["open"], self.a["picked_restricted"]):
+            self.assertEqual((form["value"], form["disabled"]), ("blocked", True))
+            self.assertIn("restricted", form["why"])
+        self.assertEqual(self.a["picked_back"], self.a["open"])
+
+    def test_a_save_that_makes_the_machine_restricted_sends_the_type_alone(self):
+        self.assertEqual(self.a["to_restricted"], [{"call": self.PATCH, "body": {"type": "restricted"}}])
+
+
 class DesktopAliasPicker(unittest.TestCase):
     """R2-04 P1 page side: the ssh alias picker of the Add and Edit machine forms. It offers the gateway's ssh Hosts (GET
     /ssh-hosts, read with the inventory), and a Save carries ssh_alias only when a choice was made. Edit starts on the alias
