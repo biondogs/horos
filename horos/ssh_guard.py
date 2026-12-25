@@ -130,9 +130,8 @@ def _ssh_hosts(args, depth, value_opts=SSH_VALUE_OPTS):
 
 def _copy_hosts(prog, args, depth):
     """scp, rsync and sshfs: the [user@]host:path arguments, and the hops in their options or in rsync's remote shell."""
-    end = args.index("--") if "--" in args else len(args)
     hosts, i = [], 0
-    while i < end:
+    while i < len(args):  # past a "--" too: it may be an option's value, and a file named like an option is rare
         a = args[i]
         if a.startswith("--"):
             name, eq, value = a.partition("=")
@@ -147,8 +146,8 @@ def _copy_hosts(prog, args, depth):
                 hosts.extend(command_hosts(value, depth + 1))
         else:
             i += 1
-    for a in [a for a in args[:end] if not a.startswith("-")] + args[end + 1:]:  # an option's value may look like a remote too
-        m = USER_REMOTE.match(a) or BARE_REMOTE.match(a) or SSH_URL.match(a)
+    for a in args:  # an option's value may look like a remote too
+        m = None if a.startswith("-") else USER_REMOTE.match(a) or BARE_REMOTE.match(a) or SSH_URL.match(a)
         if m:
             hosts.append(m.group(1))
     return hosts

@@ -808,6 +808,23 @@ class AgentSshSetting(Base):
         steps = [("start", "blocked")] + [(x["old"], x["new"]) for x in lines] + [(self.inv.get("box-a")["agent_ssh"], "end")]
         self.assertTrue(all(a[1] == b[0] for a, b in zip(steps, steps[1:])), steps)  # an unbroken chain up to the stored value
 
+    def test_a_failed_audit_write_leaves_no_line_and_no_change(self):
+        audit = Audit(self.tmp / "audit.jsonl")
+        audit.write("before")
+        kept, real_write, calls = audit.path.read_bytes(), os.write, []
+
+        def full_disk(fd, data):
+            calls.append(data)
+            if len(calls) > 1:
+                raise OSError("no space left")
+            return real_write(fd, data[:10])
+
+        for patch in (mock.patch.object(os, "write", side_effect=full_disk),
+                      mock.patch.object(os, "fsync", side_effect=OSError("sync failed"))):
+            with self.subTest(patch=patch.attribute), patch, self.assertRaises(HorosError):
+                horos.agent_ssh_set(self.inv, "box-a", "allowed", audit, {"user_id": "op"})
+            self.assertEqual((audit.path.read_bytes(), self.inv.get("box-a")["agent_ssh"]), (kept, "blocked"))
+
     def test_cli_refusals_exit_1_and_write_no_audit_line(self):
         self.inv.set_lock("box-a", "frozen")
         self.assertEqual((self.cli("ssh", "box-a", "allow")[0], self.cli("ssh", "nope", "allow")[0]), (1, 1))

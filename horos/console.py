@@ -8,13 +8,13 @@ by the dashboard routes in ``dashboard/plugin_api.py`` after a confirmed click.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import glob
 import itertools
 import json
 import os
 import re
 import secrets
-import shlex
 import signal
 import time
 import uuid
@@ -64,13 +64,15 @@ def valid_url(url) -> bool:
     return "@" not in parts.netloc
 
 
+_QUOTED = r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+CONFIG_QUOTED = re.compile(_QUOTED)
+CONFIG_WORD = re.compile(r"(?:" + _QUOTED + r"|\\.|[^\s\"'\\])+|\S")
+
+
 def _config_words(rest: str) -> list:
     """The arguments of an ssh config line, quoted as ssh reads them, up to a word that starts a comment."""
-    try:
-        words = shlex.split(rest)
-    except ValueError:  # an apostrophe in the comment
-        words = [w.strip("\"'") for w in rest.split()]
-    return list(itertools.takewhile(lambda w: not w.startswith("#"), words))
+    words = itertools.takewhile(lambda w: not w.startswith("#"), CONFIG_WORD.findall(rest))
+    return [re.sub(r'\\(["\'\\ ])', r"\1", CONFIG_QUOTED.sub(lambda m: m.group()[1:-1], w)) for w in words]
 
 
 def _host_tokens(path: Path, ssh_dir: Path, seen: set, depth: int, out: set):
@@ -205,7 +207,8 @@ class AuditError(OSError):
 
 
 class Audit:
-    """Append-only JSONL, mode 0600. start is fsynced before spawn (fail closed)."""
+    """Append-only JSONL, mode 0600. start is fsynced before spawn (fail closed). A write that fails leaves no line, not
+    even part of one: the lock keeps other writers out until it is whole or gone."""
 
     def __init__(self, path):
         self.path = Path(path)
@@ -217,14 +220,19 @@ class Audit:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(str(self.path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
-                data = line.encode()
-                while data:  # a short write is not an audit line yet
-                    done = os.write(fd, data)
-                    if not done:
-                        raise OSError("nothing could be written")
-                    data = data[done:]
-                if durable:
-                    os.fsync(fd)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                end, data = os.fstat(fd).st_size, line.encode()
+                try:
+                    while data:  # a short write is not an audit line yet
+                        done = os.write(fd, data)
+                        if not done:
+                            raise OSError("nothing could be written")
+                        data = data[done:]
+                    if durable:
+                        os.fsync(fd)
+                except OSError:
+                    os.ftruncate(fd, end)
+                    raise
             finally:
                 os.close(fd)
         except OSError as exc:

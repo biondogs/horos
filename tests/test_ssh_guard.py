@@ -31,7 +31,7 @@ BLOCK = ["ssh box-a uptime", "ssh -p 22 -i ~/.ssh/k root@box-a-ssh 'ls -la'", "s
          "ssh -o ProxyJump=box-a host9", "sshpass -p x ssh box-a", "/usr/bin/ssh BOX-A", "ls | xargs -I{} ssh box-a {}",
          "rsync -e 'ssh -p 2222' f box-a:/x", "ssh box-a.example.test id",
          "cd /x\nssh box-b id", "if true; then ssh box-a id; fi", "for i in 1 2; do ssh box-b id; done", "! ssh box-a id",
-         "scp -- -i box-b:/tmp", "rsync -- -e box-b:/tmp", "rsync --rsh='env ssh -J box-b' f other:/tmp",
+         "scp -- -i box-b:/tmp", "scp -i -- -J box-b f other:/tmp", "rsync -T -- -e 'ssh -J box-b' f other:/tmp", "rsync -- -e box-b:/tmp", "rsync --rsh='env ssh -J box-b' f other:/tmp",
          "{ ssh box-b id; }", "while ssh box-a true; do sleep 1; done", "ssh -v \\\n  box-a id", "autossh -M 0 box-b", "autossh -M0 -N box-a"]
 ALLOW = ["ls -la", "echo ssh box-a", "ssh other-host", "grep box-a /etc/hosts", "cat notes-box-a.txt", "scp a b",
          "git clone https://github.com/x/box-a", "python3 -c 'print(1)'", "ssh-keygen -t ed25519", "curl http://box-a:8080/",
@@ -319,6 +319,12 @@ class Aliases(Base):
             self.assertEqual(self.reached(f"ssh {alias} id"), ["box-a"], alias)
         self.assertEqual(self.reached("ssh not-an-alias id"), [])
         self.assertEqual(self.reached("run(['ssh', 'spare'])", "execute_code"), ["box-a"])
+
+    def test_an_apostrophe_in_a_comment_does_not_hide_a_quoted_include(self):
+        extra = self.cfg.parent / "more hosts.conf"  # a space on purpose
+        extra.write_text("Host from-include\n  HostName box-a.example.test\n")
+        self.ssh_config(f'Host *\nInclude "{extra}" # the team\'s hosts\n')
+        self.assertEqual(self.reached("ssh from-include id"), ["box-a"])
 
     def test_an_alias_that_goes_through_a_machine_by_proxy_command_reaches_it(self):
         self.ssh_config("Host far\n  HostName far.example.test\n  ProxyCommand ssh -W [%h]:%p box-b\n")
