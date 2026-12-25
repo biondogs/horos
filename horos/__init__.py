@@ -897,7 +897,9 @@ def register(ctx, entries=None):
     _state["limits"] = console_limits(getattr(ctx, "get_config", None))
     agent_tools.configure(inventory=_inv, binding=lambda: _terminal_binding(getattr(ctx, "get_config", None)))
     for name, handler in HANDLERS.items():
-        ctx.register_tool(name=name, toolset=PLUGIN_ID, schema=SCHEMAS[name], handler=handler,
+        # Hermes reads a tool's arguments from schema["parameters"]; SCHEMAS stays bare because MCP serves it as inputSchema
+        schema = {"name": name, "description": SCHEMAS[name]["description"], "parameters": SCHEMAS[name]}
+        ctx.register_tool(name=name, toolset=PLUGIN_ID, schema=schema, handler=handler,
                           description=SCHEMAS[name]["description"])
     ctx.register_cli_command("hw", help="Horos hardware inventory", setup_fn=setup_cli, handler_fn=cli)
     skill = Path(__file__).parent / "skills" / PLUGIN_ID / "SKILL.md"

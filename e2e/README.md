@@ -144,7 +144,7 @@ URLs. Without it every container is always removed, even when a check or the sta
   no remote: (a) the skill file `find_plugin_skill('horos:horos')` resolves is byte-identical (sha256, size) to the
   repo's `horos/skills/horos/SKILL.md`; (b) `agent.prompt_builder.build_skills_system_prompt()` has an `<available_skills>`
   block with the `horos:horos` row carrying the skill's description; (c) all 29 `hw_*` tools: the registry entry's
-  schema and description and the `get_definitions()` payload the model receives equal `horos.SCHEMAS`, and
+  schema and description and the `get_definitions()` payload the model receives carry `horos.SCHEMAS` as their `parameters`, and
   `horos.agent_tools.SCHEMAS` is unchanged inside it. (d) "live model uses hw_* not ssh" is opt-in
   (`HOROS_E2E_LLM_ENV`, else SKIP with that reason): it installs the pinned agent on a test machine as the tools
   suite does (needs `HOROS_E2E_REMOTE`, `HOROS_E2E_KEY`, `HOROS_E2E_AGENTD_BIN`), registers the endpoint as a

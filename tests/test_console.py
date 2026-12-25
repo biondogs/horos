@@ -972,7 +972,7 @@ class C15Defaults(unittest.TestCase):
                                                 "hw_pty_close"]))
         agent_tools = {"hw_exec", "hw_script", "hw_proc_start", "hw_pty_open"}  # M4/M5: argv/env as data (spec 9.2), never a shell string
         for c in ctx.register_tool.call_args_list:
-            props = set(c.kwargs["schema"]["properties"])
+            props = set(c.kwargs["schema"]["parameters"]["properties"])
             banned = {"command", "argv", "cmd", "env", "alias", "ssh_alias", "console", "nonce", "url"}
             allowed = ({"argv", "env"} if c.kwargs["name"] in agent_tools else set()) | ({"command"} if c.kwargs["name"] == "hw_pty_run" else set())
             self.assertFalse(props & (banned - allowed), c.kwargs["name"])

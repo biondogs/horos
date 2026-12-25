@@ -221,14 +221,15 @@ def run(ctx):
             len(names), len(plugin), sorted(set(names) - set(plugin)), sorted(set(plugin) - set(names)))
         bad = []
         for n in names:
-            want, entry, sent = plugin[n], got["entries"][n], got["defs"].get(n)
+            want = {"name": n, "description": plugin[n]["description"], "parameters": plugin[n]}
+            entry, sent = got["entries"][n], got["defs"].get(n)
             if entry["schema"] != want or entry["description"] != want["description"]:
                 bad.append("%s: registry entry differs from SCHEMAS" % n)
             elif sent is None or {k_: v for k_, v in sent.items() if k_ != "name"} != {k_: v for k_, v in want.items() if k_ != "name"}:
                 bad.append("%s: get_definitions() payload differs from SCHEMAS: %s" % (n, json.dumps(sent)[:200]))
         assert not bad, "; ".join(bad)
         return ev("all %d hw_* tools: registry entry schema+description and the get_definitions() payload (what the model receives) "
-                  "== horos.SCHEMAS, and the %d agent_tools.SCHEMAS entries are unchanged inside it" % (len(names), len(tools)))
+                  "carry horos.SCHEMAS as their parameters, and the %d agent_tools.SCHEMAS entries are unchanged inside it" % (len(names), len(tools)))
 
     def save_snapshot(label, text):
         ctx.report.dir.mkdir(parents=True, exist_ok=True)

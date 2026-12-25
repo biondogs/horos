@@ -247,6 +247,18 @@ class Tests(Base):
         self.assertIn("nothing sent", run("report", "--notify")[1])
         self.assertIn("discovery is off", run("discover")[1])
 
+    def test_every_registered_tool_tells_hermes_its_arguments(self):
+        """Hermes builds the definition as {**schema, "name": ...} and reads the arguments from schema["parameters"]."""
+        ctx = self._ctx({"inventory_path": str(self.path)})
+        horos.register(ctx)
+        for name, tool in ctx.tools.items():
+            with self.subTest(tool=name):
+                schema = tool["schema"]
+                self.assertEqual((schema["name"], schema["description"]), (name, tool["description"]))
+                self.assertEqual(schema["parameters"]["type"], "object")
+                self.assertTrue(schema["parameters"]["properties"])  # every hw_* tool takes at least one argument
+        self.assertEqual(ctx.tools["hw_type"]["schema"]["parameters"]["required"], ["machine", "type"])
+
     def test_notify_only_when_target_set(self):
         sent = []
         self.assertFalse(report.notify("x", ""))
@@ -563,7 +575,7 @@ class Tests(Base):
         # M4 agent tools take argv/env as data (spec 9.2: argv array, never a shell string, no credentials).
         agent_tools = {"hw_exec", "hw_script", "hw_proc_start", "hw_pty_open"}  # M4/M5: argv/env as data (spec 9.2), never a shell string
         for name, tool in ctx.tools.items():
-            props = set(tool["schema"]["properties"])
+            props = set(tool["schema"]["parameters"]["properties"])
             banned = {"command", "argv", "cmd", "env", "password", "token", "secret", "url"}
             allowed = ({"argv", "env"} if name in agent_tools else set()) | ({"command"} if name == "hw_pty_run" else set())
             self.assertFalse(props & (banned - allowed), name)
