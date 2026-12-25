@@ -1,143 +1,14 @@
 mod common;
 
-use horos_agentd::digest;
+use common::lab::{files, listing, wait_until, Lab, VER};
 use common::{Client, BIN};
-use nix::sys::signal::{kill, Signal};
-use nix::unistd::Pid;
+use horos_agentd::digest;
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::path::Path;
 
-static SEQ: AtomicU32 = AtomicU32::new(0);
-const VER: &str = "0.1.0-aabbccdd";
 const AK_NAME: &str =
     "authorized_keys";
-
-/// A temp HOME shared by fake nodes; each node has its own runtime dir (sockets are node-local), the stub
-/// service manager's directory is shared like the home's `~/.config/systemd/user` would be.
-struct Lab {
-    root: PathBuf,
-    home: PathBuf,
-    stub: PathBuf,
-}
-
-impl Lab {
-    fn new() -> Lab {
-        let root = PathBuf::from(format!("/tmp/agentd-i-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
-        let _ = fs::remove_dir_all(&root);
-        let lab = Lab { home: root.join("home"), stub: root.join("stub"), root };
-        fs::create_dir_all(&lab.home).unwrap();
-        lab
-    }
-
-    fn runtime(&self, node: &str) -> PathBuf {
-        let dir = self.root.join(format!("run-{node}"));
-        fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        dir
-    }
-
-    fn socket(&self, node: &str) -> PathBuf {
-        self.runtime(node).join("horos-agentd.sock")
-    }
-
-    fn version_dir(&self, version: &str) -> PathBuf {
-        self.home.join(".horos/agentd").join(version)
-    }
-
-    fn state_dir(&self, node: &str) -> PathBuf {
-        self.home.join(".horos/agentd/hosts").join(node)
-    }
-
-    fn upload(&self, version: &str) -> PathBuf {
-        let dir = self.version_dir(version);
-        fs::create_dir_all(&dir).unwrap();
-        let part = dir.join("horos-agentd.part");
-        fs::copy(BIN, &part).unwrap();
-        part
-    }
-
-    fn run(&self, exe: &Path, node: &str, args: &[&str]) -> Output {
-        Command::new(exe)
-            .args(args)
-            .env_clear()
-            .env("HOME", &self.home)
-            .env("XDG_RUNTIME_DIR", self.runtime(node))
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("SHELL", "/bin/bash")
-            .env("HOROS_AGENTD_SERVICE_MANAGER", format!("stub:{}", self.stub.display()))
-            .env("HOROS_AGENTD_HOSTNAME", node)
-            .output()
-            .unwrap()
-    }
-
-    fn json(&self, exe: &Path, node: &str, args: &[&str]) -> (bool, Value) {
-        let out = self.run(exe, node, args);
-        let report = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|e| panic!("not JSON ({e}): {} / {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
-        (out.status.success(), report)
-    }
-
-    fn installed(&self, exe: &Path, node: &str, extra: &[&str]) -> Value {
-        let args: Vec<&str> = ["install", "--json"].iter().chain(extra).copied().collect();
-        let (ok, report) = self.json(exe, node, &args);
-        assert!(ok && report["ok"] == true, "install failed: {report}");
-        report
-    }
-
-    fn connects(&self, node: &str) -> bool {
-        UnixStream::connect(self.socket(node)).is_ok()
-    }
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        for pid_file in fs::read_dir(&self.stub).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "pid")) {
-            if let Ok(pid) = fs::read_to_string(pid_file.path()).unwrap_or_default().trim().parse::<i32>() {
-                let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
-            }
-        }
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn listing(root: &Path) -> Vec<String> {
-    fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
-        for entry in fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            let rel = path.strip_prefix(base).unwrap().display().to_string();
-            if entry.file_type().unwrap().is_dir() {
-                out.push(format!("{rel}/"));
-                walk(&path, base, out);
-            } else {
-                out.push(rel);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    if root.exists() {
-        walk(root, root, &mut out);
-    }
-    out.sort();
-    out
-}
-
-fn files(root: &Path) -> Vec<String> {
-    listing(root).into_iter().filter(|p| !p.ends_with('/')).collect()
-}
-
-fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !cond() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
 
 fn user_unit(bin: &Path) -> String {
     format!(
@@ -290,7 +161,7 @@ fn install_outside_the_agentd_tree_fails_and_creates_nothing() {
     let elsewhere = lab.root.join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     let part = elsewhere.join("horos-agentd.part");
-    fs::copy(BIN, &part).unwrap();
+    common::lab::copy_binary(&part);
     let before = listing(&lab.home);
 
     let (ok, report) = lab.json(&part, "alpha", &["install", "--json"]);

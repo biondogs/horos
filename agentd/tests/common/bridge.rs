@@ -15,18 +15,22 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn open(d: &Daemon) -> Bridge {
-        let mut child = Command::new(BIN)
-            .args(["bridge", "--socket"])
-            .arg(&d.socket)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut cmd = Command::new(BIN);
+        cmd.args(["bridge", "--socket"]).arg(&d.socket);
+        Bridge::over(cmd)
+    }
+
+    /// Runs `cmd` as the bridge; its first bytes are the hello, as a real client's are.
+    pub fn over(mut cmd: Command) -> Bridge {
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let mut b = Bridge { child, stdin, stdout, next_id: 0 };
         b.ok("sys.hello", json!({"protocol": 1, "client": "horos/test-bridge"}));
         b
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.child.id() as i32
     }
 
     pub fn ok(&mut self, method: &str, params: Value) -> Value {

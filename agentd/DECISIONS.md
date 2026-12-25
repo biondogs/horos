@@ -109,7 +109,11 @@ client (M2) must match.
   v1** (open item 13.3: it waits for R2 item 5). Under `agentd`, `procs` counts running jobs and `sessions` live PTY shells (M5).
 
 ## Process and files
-- Socket: `$XDG_RUNTIME_DIR/horos-agentd.sock`, else `/tmp/horos-agentd-<uid>/agentd.sock`. The socket dir must
+- Socket: `$XDG_RUNTIME_DIR/horos-agentd.sock`, else `/tmp/horos-agentd-<uid>/agentd.sock`. **In background mode always
+  the `/tmp` path**, even when `XDG_RUNTIME_DIR` is set: without linger systemd may remove that directory at logout while
+  the helper still runs, which would then be unreachable, and the next connection would start a second one. It is not in
+  the home, which can be shared between machines over NFS. `host::socket_path(mode, uid)` is the only place that decides,
+  for daemon, bridge, install, uninstall and self-test. The socket dir must
   be owned by the daemon's uid and is forced to 0700; the socket itself is 0600. A path over `sun_path` (107 bytes on
   Linux, 103 elsewhere) fails start and self-test. A stale socket is replaced; a live one makes `run` refuse to start.
 - SIGTERM/SIGINT are blocked in every thread and taken by one waiter, which logs `stop` and removes the socket.
@@ -130,12 +134,18 @@ client (M2) must match.
   M1. M3 only adds the tests.
 - **install** runs from `<home>/.horos/agentd/<version dir>/horos-agentd.part` (or an already renamed
   `horos-agentd`, so a re-run is idempotent). Anything outside `<home>/.horos/agentd/<dir>/` is refused before
-  anything is touched. Order: choose the unit, rename `.part` (mode 0755), write the host state dir and its `version`
-  ref (the version dir's name), write the unit, activate, wait up to 30 s for the socket. Output keys are exactly the
-  contract's. Exit 0, or exit 1 with `{ok:false, error}`; `--json` is accepted and the output is always JSON.
+  anything is touched. Order: rename `.part` (mode 0755), write the host state dir and its `version` ref (the version
+  dir's name), then for each candidate way: write `mode`, take the old way down if it was another, write and activate the
+  unit or start the background helper, wait up to 30 s for the socket. `linger_enabled` in the output says whether this
+  install turned linger on; `unit_name` and `unit_path` are null in background mode. When nothing starts, the state files,
+  the unit file and the old daemon are put back, and a fresh install leaves the home as it was, so that a later `auto` is
+  not mistaken for an upgrade. Exit 0, or exit 1 with `{ok:false, error}`; `--json` is accepted and the output is always JSON.
 - **Unit choice (`auto`):** user unit when `/var/lib/systemd/linger/<user>` exists or `loginctl enable-linger <user>`
-  succeeds; else system unit when `sudo -n true` works; else "needs linger or passwordless sudo". `--unit user|system`
-  forces one. User unit: `~/.config/systemd/user/horos-agentd.service`, `WantedBy=default.target`. System unit:
+  succeeds; system unit when `sudo -n true` works; background. The first that really **starts** is kept: a login can have
+  linger and no user bus. A unit that did not start is stopped and its file removed, or restored when there was one.
+  `--unit user|system|background` forces one and never falls back. On a host that already has an install, `auto` means the
+  way it runs now: `mode`, or for a 0.1.0 install the unit file on the machine (the system unit first, because a user
+  unit file on a shared home may be another host's). User unit: `~/.config/systemd/user/horos-agentd.service`, `WantedBy=default.target`. System unit:
   `/etc/systemd/system/horos-agentd-<user>.service` with `User=<user>`, `WantedBy=multi-user.target`, written by
   `sudo -n tee <path>` with the bytes on stdin. Both have `ExecStart=<bin> run`, `Restart=on-failure`, `RestartSec=5`.
   Commands are fixed argv through `runner` (30 s deadline, no shell); user-manager commands get `XDG_RUNTIME_DIR`
@@ -156,13 +166,42 @@ client (M2) must match.
   cleaned up.
 - **Shared homes:** a *user* unit on a shared home is one file for every node, so while another host still has a
   ref, uninstall only stops this node's service and leaves the unit file and enable link; the last host removes
-  them. System units are node-local and always go.
+  them. System units are node-local and always go. A host that changed to background mode may still have such a unit, so
+  `run` without `--socket` exits 0 there at once (`Restart=on-failure` then leaves the unit stopped).
 - **Hostnames:** `HOROS_AGENTD_HOSTNAME` overrides the hostname (still reduced to a safe path component). It is the
   test seam that lets two fake nodes share one HOME.
 - **Stub service manager:** `HOROS_AGENTD_SERVICE_MANAGER=stub:<absolute dir>` writes units to
   `<dir>/{user,system}/<unit name>`, starts `<bin> run` as a detached child (own process group, output in
-  `<dir>/<hostname>.log`, pid in `<dir>/<hostname>.pid`) and stops it with SIGTERM (up to 10 s). `auto` always picks
-  the user unit under the stub; tests ask for `--unit system` by name. Nothing calls systemctl, loginctl or sudo.
+  `<dir>/<hostname>.log`, pid in `<dir>/<hostname>.pid`) and stops it with SIGTERM (up to 10 s). `auto` picks the user
+  unit unless files in `<dir>` say otherwise: `no-user` / `no-system` (that way is unavailable), `fail-user` /
+  `fail-system` (its unit does not start), `linger-off` (linger had to be turned on). Nothing calls systemctl, loginctl
+  or sudo.
+
+## Background mode (0.2.0, `background.rs`)
+The VS Code remote server's way: no unit, no sudo, no linger. The helper is started when Horos connects and it is not
+running, and it stays when the connection ends.
+- **Only `mode` = `background` starts anything.** Without a `mode` file, or with `user` or `system`, `bridge` behaves as in
+  0.1.0. `bridge --socket` never starts a helper.
+- **Start:** the bridge's own binary with `run --socket <path>`, its own session (`setsid`), umask 077, the home as working
+  directory, stdin and stdout on `/dev/null`, stderr in `log/background.log` (0600, emptied at a start when over 1 MiB). An
+  inherited stream would keep the ssh channel open and hang the client. Other inherited descriptors are marked
+  close-on-exec in the parent; closing them in the child would also close the pipe through which std reports a failed exec.
+- **The socket directory** must be a real directory of this uid with no access for others, checked without following
+  symlinks before every connect and start. `/tmp` is shared, so anything else is refused and nothing is started.
+- **One helper:** whoever starts or stops it holds an exclusive `flock` on `start.lock` in the socket directory until the
+  new socket answers or the start has failed. The lock is node-local, as the socket is. Uninstall removes the file with
+  its directory, so after getting the lock a bridge checks that it is still the file at that path and that the mode is
+  still `background`.
+- **`background.pid`** holds the pid and the start time from `/proc/<pid>/stat`. A process is signalled only while pid,
+  start time, uid and program name all match; pids are reused. A zombie counts as gone once its last thread has exited:
+  the main thread turns zombie first, while the others still hold the listening socket.
+- **A live helper whose socket does not answer** may still be starting under a bridge that was killed, so it is given until
+  30 s after its own start, then TERM, then KILL after 10 s. A helper that lost its socket long ago is replaced at once.
+- **30 s to start**, because the login environment is captured before the socket opens and may take 10 s. A child that ends
+  earlier ends the wait. The bridge then exits 2 with one line naming the log and quoting its last line.
+- **Uninstall:** lock, remove `mode`, stop the helper, remove the socket directory, then the rest. A health check that
+  connects meanwhile finds no mode and starts nothing.
+- **Test seam:** `HOROS_AGENTD_SOCKET_ROOT` replaces `/tmp` in debug builds only.
 
 ## Background jobs and PTYs (M5: proc.*, pty.*)
 - **Dependencies:** `portable-pty` 0.9 and `vt100` 0.18, as the plan names. Both build for

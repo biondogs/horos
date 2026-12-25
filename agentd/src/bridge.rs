@@ -1,5 +1,9 @@
 //! `bridge`: the stdio <-> Unix socket relay that ssh runs. It parses nothing; frames pass through as bytes.
+//! stdout carries the protocol, so messages go to stderr.
 
+use crate::background::Site;
+use crate::host;
+use nix::unistd::getuid;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -20,14 +24,30 @@ fn relay(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
     }
 }
 
+/// To this host's daemon. In background mode a helper that is not running is started first.
+pub fn run_default() -> i32 {
+    let site = Site::here().ok();
+    match site.as_ref().map_or(Ok(None), Site::stream) {
+        Ok(Some(stream)) => serve(stream),
+        Ok(None) => run(&host::socket_path(site.and_then(|s| s.mode()), getuid().as_raw())),
+        Err(why) => {
+            eprintln!("horos-agentd bridge: {why}");
+            2
+        }
+    }
+}
+
 pub fn run(socket: &Path) -> i32 {
-    let stream = match UnixStream::connect(socket) {
-        Ok(s) => s,
+    match UnixStream::connect(socket) {
+        Ok(stream) => serve(stream),
         Err(e) => {
             eprintln!("horos-agentd bridge: cannot connect to {}: {e}", socket.display());
-            return 2;
+            2
         }
-    };
+    }
+}
+
+fn serve(stream: UnixStream) -> i32 {
     let upstream = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {

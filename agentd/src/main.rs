@@ -1,6 +1,7 @@
 use horos_agentd::state::{Daemon, Options, VERSION};
-use horos_agentd::service::UnitChoice;
-use horos_agentd::{bridge, host, install, selftest, server};
+use horos_agentd::background::Site;
+use horos_agentd::service::{UnitChoice, UnitKind};
+use horos_agentd::{bridge, install, selftest, server};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,7 +25,7 @@ enum Cmd {
         #[arg(long, default_value_t = 10.0)]
         login_env_deadline_s: f64,
     },
-    /// Relay stdin/stdout to the daemon socket (ssh runs this).
+    /// Relay stdin/stdout to the daemon socket (ssh runs this). Without --socket, starts a background helper that is down.
     Bridge {
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -36,14 +37,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Rename .part into place, write the host state and the service unit, start it (spec 7.1 step 5).
+    /// Rename .part into place, write the host state, set up the unit or background mode, start it (spec 7.1 step 5).
     Install {
         #[arg(long)]
         json: bool,
         #[arg(long, value_enum, default_value_t = UnitChoice::Auto)]
         unit: UnitChoice,
     },
-    /// Stop and remove the service unit, this host's state and an unreferenced binary (spec 7.3).
+    /// Stop the daemon and remove its unit, this host's state and an unreferenced binary (spec 7.3).
     Uninstall {
         #[arg(long)]
         json: bool,
@@ -85,12 +86,17 @@ fn run_daemon(socket: Option<PathBuf>, stats_interval_s: u64, deadline_s: f64) -
 
 fn main() -> ExitCode {
     match Cli::parse().cmd {
+        // A unit file shared through the home may outlive this host's switch to background mode. Exit 0, so that
+        // Restart=on-failure leaves the unit stopped.
+        Cmd::Run { socket: None, .. } if Site::here().is_ok_and(|s| s.mode() == Some(UnitKind::Background)) => {
+            eprintln!("horos-agentd: this host runs in background mode, where the bridge starts the helper; nothing to do");
+            ExitCode::SUCCESS
+        }
         Cmd::Run { socket, stats_interval_s, login_env_deadline_s } => {
             run_daemon(socket, stats_interval_s, login_env_deadline_s)
         }
         Cmd::Bridge { socket } => {
-            let socket = socket.unwrap_or_else(|| host::default_socket(nix::unistd::getuid().as_raw()));
-            ExitCode::from(bridge::run(&socket) as u8)
+            ExitCode::from(socket.map_or_else(bridge::run_default, |s| bridge::run(&s)) as u8)
         }
         Cmd::SelfTest { expect_sha256, json: _ } => ExitCode::from(selftest::run(expect_sha256.as_deref()) as u8),
         Cmd::Install { json: _, unit } => emit(install::install(unit)),

@@ -56,7 +56,7 @@ pub fn run(expect_sha256: Option<&str>) -> i32 {
     if let Some(want) = expect_sha256.filter(|w| *w != host.exe_sha256) {
         failures.push(format!("sha256 mismatch: binary is {}, expected {want}", host.exe_sha256));
     }
-    let socket = host.default_socket();
+    let socket = host.socket();
     if let Err(e) = host::check_socket_len(&socket) {
         failures.push(e);
     }

@@ -54,7 +54,7 @@ impl Daemon {
             let _ = fs::remove_file(leftover.path());
         }
         let log = Log::open(state_dir.join("log/agentd.jsonl"))?;
-        let socket = opts.socket.unwrap_or_else(|| host.default_socket());
+        let socket = opts.socket.unwrap_or_else(|| host.socket());
         host::check_socket_len(&socket).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let loaded = policy::load(&state_dir.join("policy.json"), host.uid);
         if let Source::Invalid(why) = &loaded.source {

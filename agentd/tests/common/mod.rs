@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub mod bridge;
+pub mod lab;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_horos-agentd");
 const START_DEADLINE: Duration = Duration::from_secs(30);

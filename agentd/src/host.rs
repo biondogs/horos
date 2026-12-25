@@ -1,6 +1,7 @@
 //! Host identity and the on-disk layout of spec 7.4 (per-host state dir, node-local socket).
 
 use crate::digest;
+use crate::service::UnitKind;
 use nix::unistd::{getuid, User};
 use std::env;
 use std::fs::{self, DirBuilder};
@@ -29,10 +30,7 @@ impl Host {
         let uid = getuid();
         let account = User::from_uid(uid).map_err(io::Error::other)?;
         let user = account.as_ref().map(|u| u.name.clone()).or_else(|| env::var("USER").ok()).unwrap_or_default();
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .or_else(|| account.as_ref().map(|u| u.dir.clone()))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no HOME and no passwd entry"))?;
+        let home = home_dir()?;
         let shell = env::var("SHELL")
             .ok()
             .filter(|s| !s.is_empty())
@@ -44,19 +42,64 @@ impl Host {
     }
 
     pub fn state_dir(&self) -> PathBuf {
-        self.home.join(".horos/agentd/hosts").join(&self.hostname)
+        state_dir(&self.home, &self.hostname)
     }
 
-    pub fn default_socket(&self) -> PathBuf {
-        default_socket(self.uid)
+    /// The socket of the way this host runs the daemon.
+    pub fn socket(&self) -> PathBuf {
+        socket_path(read_mode(&self.state_dir()), self.uid)
     }
 }
 
-pub fn default_socket(uid: u32) -> PathBuf {
+/// `$HOME`, else the passwd entry's home.
+pub fn home_dir() -> io::Result<PathBuf> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| User::from_uid(getuid()).ok().flatten().map(|u| u.dir))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no HOME and no passwd entry"))
+}
+
+pub fn state_dir(home: &Path, hostname: &str) -> PathBuf {
+    home.join(".horos/agentd/hosts").join(hostname)
+}
+
+/// Where the daemon listens, for bridge, daemon, install and uninstall alike. A background helper outlives the login, and
+/// without linger systemd removes `$XDG_RUNTIME_DIR` at logout, so its socket is never there. It is not in the home either:
+/// homes can be shared between machines.
+pub fn socket_path(mode: Option<UnitKind>, uid: u32) -> PathBuf {
     match env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("horos-agentd.sock"),
-        None => PathBuf::from(format!("/tmp/horos-agentd-{uid}")).join("agentd.sock"),
+        Some(dir) if mode != Some(UnitKind::Background) => PathBuf::from(dir).join("horos-agentd.sock"),
+        _ => tmp_socket_dir(uid).join("agentd.sock"),
     }
+}
+
+/// `HOROS_AGENTD_SOCKET_ROOT` replaces `/tmp` in debug builds only: the test seam that lets fake nodes run side by side.
+pub fn tmp_socket_dir(uid: u32) -> PathBuf {
+    let seam = if cfg!(debug_assertions) { env::var_os("HOROS_AGENTD_SOCKET_ROOT") } else { None };
+    seam.map_or_else(|| PathBuf::from("/tmp"), PathBuf::from).join(format!("horos-agentd-{uid}"))
+}
+
+const MODE_FILE: &str = "mode";
+
+/// How install set this host up. `None` for a 0.1.0 install, which wrote no mode, and for anything unknown.
+pub fn read_mode(state_dir: &Path) -> Option<UnitKind> {
+    let text = fs::read_to_string(state_dir.join(MODE_FILE)).ok()?;
+    [UnitKind::User, UnitKind::System, UnitKind::Background].into_iter().find(|k| k.as_str() == text.trim())
+}
+
+pub fn write_mode(state_dir: &Path, mode: Option<UnitKind>) -> io::Result<()> {
+    let path = state_dir.join(MODE_FILE);
+    match mode {
+        Some(kind) => replace_file(&path, &format!("{}\n", kind.as_str())),
+        None => fs::remove_file(path).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+    }
+}
+
+/// Replaces a small state file in one step: a bridge reading it meanwhile sees the old text or the new, never half.
+pub fn replace_file(path: &Path, text: &str) -> io::Result<()> {
+    let next = path.with_extension("next");
+    fs::write(&next, text)?;
+    fs::rename(next, path)
 }
 
 /// The hostname as a single safe path component (state dirs are keyed by it on shared homes).

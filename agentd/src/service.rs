@@ -23,12 +23,15 @@ pub enum UnitChoice {
     Auto,
     User,
     System,
+    Background,
 }
 
+/// How this host runs the daemon: under one of systemd's managers, or started by the bridge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnitKind {
     User,
     System,
+    Background,
 }
 
 impl UnitKind {
@@ -36,6 +39,7 @@ impl UnitKind {
         match self {
             UnitKind::User => "user",
             UnitKind::System => "system",
+            UnitKind::Background => "background",
         }
     }
 }
@@ -75,9 +79,10 @@ fn runtime_dir(host: &Host) -> PathBuf {
 }
 
 fn systemctl(kind: UnitKind, host: &Host, args: &[&str]) -> Result<(), String> {
-    let (mut argv, runtime) = match kind {
-        UnitKind::User => (vec!["systemctl", "--user"], Some(runtime_dir(host))),
-        UnitKind::System => (vec!["sudo", "-n", "systemctl"], None),
+    let (mut argv, runtime) = if kind == UnitKind::System {
+        (vec!["sudo", "-n", "systemctl"], None)
+    } else {
+        (vec!["systemctl", "--user"], Some(runtime_dir(host)))
     };
     argv.extend_from_slice(args);
     exec(&argv, None, runtime.as_deref())
@@ -101,10 +106,7 @@ pub fn render(kind: UnitKind, bin: &Path, host: &Host, runtime: Option<&Path>) -
         }
     }
     unit.push_str(&format!("ExecStart={} run\nRestart=on-failure\nRestartSec=5\n\n[Install]\n", bin.display()));
-    unit.push_str(match kind {
-        UnitKind::User => "WantedBy=default.target\n",
-        UnitKind::System => "WantedBy=multi-user.target\n",
-    });
+    unit.push_str(if kind == UnitKind::System { "WantedBy=multi-user.target\n" } else { "WantedBy=default.target\n" });
     unit
 }
 
@@ -119,28 +121,38 @@ impl Manager {
         }
     }
 
-    pub fn unit(&self, kind: UnitKind, host: &Host) -> Unit {
-        let name = match kind {
-            UnitKind::User => "horos-agentd.service".to_string(),
-            UnitKind::System => format!("horos-agentd-{}.service", host.user),
+    /// The unit of a systemd way of running; background mode has none.
+    pub fn unit(&self, kind: UnitKind, host: &Host) -> Option<Unit> {
+        let (name, real_dir) = match kind {
+            UnitKind::User => ("horos-agentd.service".to_string(), host.home.join(".config/systemd/user")),
+            UnitKind::System => (format!("horos-agentd-{}.service", host.user), "/etc/systemd/system".into()),
+            UnitKind::Background => return None,
         };
-        let path = match (self, kind) {
-            (Manager::Stub(dir), kind) => dir.join(kind.as_str()).join(&name),
-            (Manager::Systemd, UnitKind::User) => host.home.join(".config/systemd/user").join(&name),
-            (Manager::Systemd, UnitKind::System) => Path::new("/etc/systemd/system").join(&name),
+        let dir = match self {
+            Manager::Stub(dir) => dir.join(kind.as_str()),
+            Manager::Systemd => real_dir,
         };
-        Unit { kind, name, path }
+        Some(Unit { kind, path: dir.join(&name), name })
     }
 
-    /// `auto`: a user unit when linger is on or can be enabled without a password, else a system unit when
-    /// `sudo -n` works, else an error. The stub always takes a user unit; tests ask for `system` by name.
-    pub fn choose(&self, choice: UnitChoice, host: &Host) -> Result<UnitKind, String> {
-        match (choice, self) {
-            (UnitChoice::User, _) | (UnitChoice::Auto, Manager::Stub(_)) => Ok(UnitKind::User),
-            (UnitChoice::System, _) => Ok(UnitKind::System),
-            (UnitChoice::Auto, Manager::Systemd) if linger_on(host) || enable_linger(host) => Ok(UnitKind::User),
-            (UnitChoice::Auto, Manager::Systemd) if selftest::sudo_n() == Some(true) => Ok(UnitKind::System),
-            (UnitChoice::Auto, Manager::Systemd) => Err("needs linger or passwordless sudo".into()),
+    /// The way a 0.1.0 install, which wrote no `mode`, runs here. The system unit is this machine's own; a user unit may
+    /// be another host's on a shared home, so it counts only without one.
+    pub fn installed(&self, host: &Host) -> Option<UnitKind> {
+        [UnitKind::System, UnitKind::User].into_iter().find(|k| self.unit(*k, host).is_some_and(|u| u.path.exists()))
+    }
+
+    /// Whether `auto` may try `kind` here: a user unit needs linger, turned on now if that takes no password; a system unit
+    /// needs `sudo -n`. True: this call turned linger on. The stub reads both from flag files in its directory.
+    pub fn prepare(&self, kind: UnitKind, host: &Host) -> Result<bool, String> {
+        match (self, kind) {
+            (_, UnitKind::Background) => Ok(false),
+            (Manager::Stub(dir), _) if dir.join(format!("no-{}", kind.as_str())).exists() => Err("the stub says no".into()),
+            (Manager::Stub(dir), _) => Ok(kind == UnitKind::User && dir.join("linger-off").exists()),
+            (Manager::Systemd, UnitKind::User) if linger_on(host) => Ok(false),
+            (Manager::Systemd, UnitKind::User) if enable_linger(host) => Ok(true),
+            (Manager::Systemd, UnitKind::User) => Err("linger is off and could not be turned on".into()),
+            (Manager::Systemd, UnitKind::System) if selftest::sudo_n() == Some(true) => Ok(false),
+            (Manager::Systemd, UnitKind::System) => Err("sudo is missing or asks for a password".into()),
         }
     }
 
@@ -160,6 +172,9 @@ impl Manager {
     /// Reload, enable and (re)start, so an upgrade's new `ExecStart` takes effect on a unit that is already running.
     pub fn activate(&self, unit: &Unit, host: &Host, bin: &Path) -> Result<(), String> {
         match self {
+            Manager::Stub(dir) if dir.join(format!("fail-{}", unit.kind.as_str())).exists() => {
+                Err(format!("stub: fail-{} is set", unit.kind.as_str()))
+            }
             Manager::Stub(dir) => stop_stub(dir, host).and_then(|()| start_stub(dir, host, bin)),
             Manager::Systemd => systemctl(unit.kind, host, &["daemon-reload"])
                 .and_then(|()| systemctl(unit.kind, host, &["enable", &unit.name]))
@@ -184,9 +199,17 @@ impl Manager {
             }
             _ => fs::remove_file(&unit.path).map_err(|e| format!("{}: {e}", unit.path.display()))?,
         }
-        match self {
-            Manager::Stub(_) => Ok(()),
-            Manager::Systemd => systemctl(unit.kind, host, &["daemon-reload"]),
+        match (self, unit.kind) {
+            (Manager::Stub(_), _) => Ok(()),
+            (Manager::Systemd, UnitKind::System) => systemctl(unit.kind, host, &["daemon-reload"]),
+            (Manager::Systemd, _) => {
+                // Without a user manager nothing is loaded and `disable` could not run: the enable link goes by hand.
+                let _ = fs::remove_file(unit.path.with_file_name("default.target.wants").join(&unit.name));
+                systemctl(unit.kind, host, &["daemon-reload"]).or_else(|e| {
+                    eprintln!("horos-agentd: {e}");
+                    Ok(())
+                })
+            }
         }
     }
 }
