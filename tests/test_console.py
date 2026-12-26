@@ -229,6 +229,24 @@ class C2Auth(Env):
         r = c.post(NONCE.format("box-a"), json={"confirm": True}, headers={"X-Hermes-Gateway-Ticket": "g"})
         self._refused(r)
 
+    def test_the_deployment_token_sent_as_the_cookie_is_refused(self):
+        self._refused(self.nonce(self.client("deployment")))
+
+    def test_a_token_or_native_caller_is_refused_on_every_operator_route(self):
+        api, cred = "/api/plugins/horos", "/machines/box-a/credentials/k"
+        c = self.client()
+        for principal in ("token_authenticated", "native_http_principal"):
+            for path, body in ((NONCE.format("box-a"), {"confirm": True}), (api + cred + "/nonce", {"confirm": True}),
+                               (api + cred + "/apply", {"plan_id": "0" * 32, "nonce": "n"}), (api + cred + "/issue", None),
+                               (api + "/health/box-a/check", None)):
+                with self.subTest(principal=principal, path=path):
+                    self._refused(c.post(path, json=body, headers={"X-Test-Principal": principal}))
+
+    def test_a_bearer_with_another_gateways_cookie_is_refused(self):
+        c = self.client(user=None)
+        c.cookies.set("hermes_session_at_0a1b2c3d4e5f6071", "planted")
+        self._refused(self.nonce(c, headers={"Authorization": "Bearer tok-alice"}))
+
     def test_token_authenticated_or_native_principal_is_refused(self):
         for kw in ({"token_authenticated": True}, {"native_principal": {"u": 1}}):
             with self.assertRaises(con.ConsoleRefused) as cm:

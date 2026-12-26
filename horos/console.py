@@ -183,6 +183,8 @@ def check_cookie_session(*, gated: bool, headers, query, cookie_present: bool, s
         raise no
     if token_authenticated or native_principal:
         raise no
+    if getattr(session, "provider", None) == "session-token":  # the deployment's shared token: Hermes offers no sign-in with it
+        raise no
     h = {k.lower() for k in headers}
     if any(name in h for name in _REFUSE_HEADERS):
         raise no

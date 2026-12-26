@@ -106,6 +106,9 @@ class CR29Routes(CredEnv):
         c = self.client()
         self.assertEqual(c.get("/api/plugins/horos/machines/ghost/credentials").status_code, 409)
         self.assertEqual(c.post("/api/plugins/horos/machines/box-a/credentials/nope/plan").status_code, 409)
+        for path in ("ghost/credentials/login-key", "box-a/credentials/nope"):
+            r = c.post(f"/api/plugins/horos/machines/{path}/nonce", json={"confirm": True})
+            self.assertEqual((r.status_code, "unknown" in r.json()["detail"]), (409, True))
 
 
 class CR30Apply(CredEnv):

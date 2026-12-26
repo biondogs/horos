@@ -26,6 +26,7 @@ LEGACY_TOKEN = "legacy-shared-session-token"  # stands in for the page-embedded 
 USERS = {  # access token -> (user_id, provider)
     "tok-alice": ("alice", "basic"),
     "tok-bob": ("bob", "basic"),
+    "tok-deployment": ("session-token", "session-token"),  # HERMES_DASHBOARD_SESSION_TOKEN sent as the cookie
 }
 
 _n = itertools.count(1)
@@ -90,6 +91,8 @@ def make_app(plugin_api, *, gated=True, plugin_tickets=True, auth_required=None)
                 return JSONResponse({"detail": "no_cookie"}, status_code=401)
             session = SimpleNamespace(user_id=u[0], provider=u[1])
         request.state.session = session
+        if h.get("x-test-principal"):  # what Hermes' token and native legs leave on the request
+            setattr(request.state, h["x-test-principal"], True)
         return await call_next(request)
 
     @app.post("/api/webapp/socket-ticket")

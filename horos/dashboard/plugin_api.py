@@ -316,7 +316,8 @@ SESSION_COOKIE = re.compile(r"(?:__Host-|__Secure-)?hermes_session_(?:at|rt)(?:_
 
 def has_session_cookie(request) -> bool:
     """True when the request carries a dashboard session cookie, whichever gateway's: Hermes verified the session before the
-    route ran, and check_cookie_session refuses the other ways to one (bearer, session header, ticket)."""
+    route ran, and check_cookie_session refuses the other ways to one (bearer, session header, ticket, deployment token).
+    A native app's own token sent as this cookie cannot be told apart: it has the same user and provider."""
     return any(value and SESSION_COOKIE.fullmatch(name) for name, value in request.cookies.items())
 
 
@@ -558,19 +559,17 @@ async def cred_plan(entity_id: str, cid: str, request: Request):
 @router.post("/machines/{entity_id}/credentials/{cid}/nonce")
 async def cred_nonce(entity_id: str, cid: str, body: CredNonceBody, request: Request):
     """Spec 6.2: the Console nonce mechanism (single-use, 30 s, session-bound) for the Rotate confirm."""
-    _p, con, _s = _mods()
+    _p, con, store = _mods()
     sess = getattr(request.state, "session", None)
     try:
-        con.check_cookie_session(
-            gated=_gated(request.app), headers=request.headers.keys(), query=set(request.query_params.keys()),
-            cookie_present=has_session_cookie(request), session=sess,
-            token_authenticated=getattr(request.state, "token_authenticated", False),
-            native_principal=getattr(request.state, "native_http_principal", None))
+        _user_click(request)
         _cred_of(entity_id, cid)  # an unknown machine or credential is refused before a nonce exists
         nonce = RT.registry().issue(user_id=_who(sess)["user_id"], provider=_who(sess)["provider"],
                                     entity_id=entity_id)
     except con.ConsoleRefused as exc:
         return JSONResponse(status_code=exc.status, content={"detail": exc.reason})
+    except store.HorosError as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
     return {"nonce": nonce, "expires_in_s": con.NONCE_TTL_S, "entity_id": entity_id}
 
 
@@ -584,11 +583,7 @@ async def cred_apply(entity_id: str, cid: str, body: CredApplyBody, request: Req
     cm = _cred_mod()
     sess = getattr(request.state, "session", None)
     try:
-        con.check_cookie_session(
-            gated=_gated(request.app), headers=request.headers.keys(), query=set(request.query_params.keys()),
-            cookie_present=has_session_cookie(request), session=sess,
-            token_authenticated=getattr(request.state, "token_authenticated", False),
-            native_principal=getattr(request.state, "native_http_principal", None))
+        _user_click(request)
         rec, cred = _cred_of(entity_id, cid)
         actor = {"kind": "operator", **_who(sess)}
         claimed = RT.registry().claim(body.nonce, user_id=actor["user_id"], provider=actor["provider"])
@@ -633,11 +628,7 @@ async def cred_issue(entity_id: str, cid: str, request: Request, body: Optional[
     cm, ca = _cred_mod(), _cred_ca_mod()
     sess = getattr(request.state, "session", None)
     try:
-        con.check_cookie_session(
-            gated=_gated(request.app), headers=request.headers.keys(), query=set(request.query_params.keys()),
-            cookie_present=has_session_cookie(request), session=sess,
-            token_authenticated=getattr(request.state, "token_authenticated", False),
-            native_principal=getattr(request.state, "native_http_principal", None))
+        _user_click(request)
         rec, cred = _cred_of(entity_id, cid)
         if cred.get("kind") != "ssh-cert":
             return JSONResponse(status_code=501, content={"detail": "not_implemented"})
@@ -1037,11 +1028,7 @@ async def issue_nonce(entity_id: str, body: NonceBody, request: Request):
     base = {"entity_id": entity_id, "kind": "ssh", "alias": None, "who": _who(sess), "client_ip": _ip(request),
             "session_id": None}
     try:
-        con.check_cookie_session(
-            gated=_gated(request.app), headers=request.headers.keys(), query=set(request.query_params.keys()),
-            cookie_present=has_session_cookie(request), session=sess,
-            token_authenticated=getattr(request.state, "token_authenticated", False),
-            native_principal=getattr(request.state, "native_http_principal", None))
+        _user_click(request)
         rec = _entity(entity_id)
         if rec is None:
             raise con.ConsoleRefused(404, "unknown_entity")
