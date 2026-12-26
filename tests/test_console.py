@@ -22,6 +22,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -128,8 +129,6 @@ class Env(unittest.TestCase):
         self.inv.add("box-f", "board-x", "ssh", contact="on-request", console={"kinds": ["ssh"], "ssh_alias": "box-d"})
         self.inv.set_lock("box-f", "frozen")
         self.asgi, self.app, self.tickets = gated_app.make_app(self.api, gated=self.gated)
-        if not _cookie_reader_present():  # plugin_api.has_session_cookie fails closed without hermes_cli: read the fixture's cookie
-            self.api.has_session_cookie = lambda request: bool(request.cookies.get(gated_app.COOKIE))
 
     def _spawn(self, argv, env, cols=80, rows=24):
         self.spawned.append((argv, env))
@@ -236,6 +235,19 @@ class C2Auth(Env):
                 con.check_cookie_session(gated=True, headers=[], query=set(), cookie_present=True,
                                          session=object(), **kw)
             self.assertEqual((cm.exception.status, cm.exception.reason), (403, "console_requires_cookie_session"))
+
+    def test_only_a_session_cookie_by_any_of_its_names_counts(self):
+        def carries(**cookies):
+            return self.api.has_session_cookie(SimpleNamespace(cookies=cookies))
+        for name in ("hermes_session_at", "hermes_session_rt", "hermes_session_at_0a1b2c3d4e5f6071", "__Host-hermes_session_at",
+                     "__Secure-hermes_session_rt_0a1b2c3d4e5f6071"):
+            with self.subTest(name):
+                self.assertTrue(carries(**{name: "token"}))
+                self.assertFalse(carries(**{name: ""}))
+        for name in ("hermes_session_provider", "hermes_session_pkce", "hermes_webapp_signin", "hermes_session_attempt",
+                     "x_hermes_session_at", "session"):
+            with self.subTest(name):
+                self.assertFalse(carries(**{name: "token"}))
 
     def test_no_cookie_means_refused_even_with_a_session_object(self):
         with self.assertRaises(con.ConsoleRefused):
@@ -771,15 +783,6 @@ class C11Audit(Env):
             self.procs[0].finish(0)
 
 
-def _cookie_reader_present():
-    try:
-        import hermes_cli.dashboard_auth.cookies  # noqa: F401 - the plugin's cookie-only rule needs the real reader
-    except ImportError:
-        return False
-    return True
-
-
-@unittest.skipUnless(_cookie_reader_present(), "hermes_cli cookie reader not installed")
 class C17Concurrent(Env):
     """R2 item 6: one user holds several live sessions at once; each is confirmed (own nonce) and audited alone."""
 

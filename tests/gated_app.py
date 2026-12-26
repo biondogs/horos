@@ -6,7 +6,7 @@ It mimics only the pieces the Console depends on, in the same order the real sta
   * ``POST /api/webapp/socket-ticket``: one-use plugin ticket for a cookie session;
   * ``PluginApiWebSocketGate``: redeems the ``hermes-plugin-ticket.<t>`` subprotocol, strips it, and stamps
     ``scope["state"]["plugin_ws_ticket_principal"]``.
-The real cookie reader (``hermes_cli.dashboard_auth.cookies.read_session_cookies``) is used by the plugin.
+The cookie has the name Hermes gives it; the plugin's own check reads it.
 """
 
 from __future__ import annotations

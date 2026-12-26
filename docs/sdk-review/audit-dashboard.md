@@ -26,7 +26,8 @@ under the plugin directory (now `horos/`). Guidance = [guidance.md](guidance.md)
    (`hermes_cli.dashboard_auth` is a whole-module public row) or ask for a hook/exported name
    instead of reaching into `webapp_sign_in`; until then, at least document the import as
    knowingly private.
-   Status: open - still a private import of `hermes_cli.webapp_sign_in` (dashboard/plugin_api.py:200-201).
+   Status: fixed in 2.4.0 - the page recognizes the session cookie by its public name; Hermes verified the session, and
+   `check_cookie_session` refuses every other way to one.
 
 3. **`GET /entities` can raise a bare 500 instead of JSON error** —
    `dashboard/plugin_api.py:214-233` (route body has no try/except; any `Inventory`/health-store

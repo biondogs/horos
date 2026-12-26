@@ -366,7 +366,6 @@ class RA32Audit(Live):
     def test_clicks_and_refusals_land_in_the_console_audit_and_nothing_else_does(self):
         from starlette.testclient import TestClient
         api = gated_app.load_plugin_api()
-        api.has_session_cookie = lambda request: gated_app.COOKIE in request.cookies  # hermes_cli's cookie reader
         rt = api.reset_runtime()
         rt.inventory_path, rt.data_dir = self.inv.path, self.tmp
         rt.agent_env = lambda who: dataclasses.replace(self.env, who=who)

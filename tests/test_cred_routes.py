@@ -44,7 +44,6 @@ class CredEnv(Env):
 
     def setUp(self):
         super().setUp()
-        self.api.has_session_cookie = lambda request: bool(request.cookies.get(gated_app.COOKIE))
         self.c = canary()
         self.rt.cred_vault = FakeVault({REF: self.c.encode()})
         self.inv.cred_add("box-a", self._cred())

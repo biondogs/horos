@@ -40,7 +40,6 @@ class PolicyRoutes(unittest.TestCase):
                                    Audit(self.tmp / "console-audit.jsonl"), {"user_id": "op", "provider": "test"},
                                    spawn=spawn, heartbeat_s=1)
         api = gated_app.load_plugin_api()
-        api.has_session_cookie = lambda request: gated_app.COOKIE in request.cookies
         rt = api.reset_runtime()
         rt.inventory_path, rt.data_dir = self.inv.path, self.tmp
         rt.agent_env = lambda who: self.env

@@ -1,6 +1,6 @@
 # plugin-catalog: add horos (community, tools)
 
-Adds `plugin-catalog/horos.yaml`: Horos 2.3.0, pinned to the commit in the entry, `subdir: horos` (39 files, MIT; the
+Adds `plugin-catalog/horos.yaml`: Horos 2.4.0, pinned to the commit in the entry, `subdir: horos` (46 files, MIT; the
 repo root holds tests, the e2e harness and the Rust daemon sources, none installed).
 
 ## What it does
@@ -35,7 +35,7 @@ the operator allows it for that machine (off by default; no agent tool can chang
 
 ## Review notes
 
-- `hermes plugins validate --install-deps` at the pinned sha (stock `nousresearch/hermes-agent:latest`, 1.0.8):
+- `hermes plugins validate --install-deps` at the pinned sha (stock `nousresearch/hermes-agent:v1.1.1`):
   Validation passed. Dependencies pinned with upper bounds; no committed binaries: the daemon is
   Rust source in the repo. The plugin neither ships nor downloads a binary (rule 17): the operator builds the daemon with
   `e2e/build_agentd_linux.sh` and pins it by sha256; no self-update; the Desktop page stays inside the plugin SDK.
@@ -44,13 +44,9 @@ the operator allows it for that machine (off by default; no agent tool can chang
     reads/writes of `~/.ssh` and `~/.gnupg` on managed machines.
   - `console.py:100` (`ssh_dir_access`): reads the gateway's ssh config to list Host aliases for the Console.
   - `skills/.../SKILL.md:76` (`ssh_dir_access`): the skill tells the agent those paths are refused.
-- Private core imports (rule 9), each with no public equivalent we could find; we would gladly
-  switch to a public seam:
-  - `terminal_backend.py`: `tools.environments.base.FileFetchError` (raised from the provider's `fetch_file`).
-  - `dashboard/plugin_api.py`: `hermes_cli.webapp_sign_in.cookie_gateway` (operator routes require the signed-in cookie
-    leg; without it only the standalone dashboard's cookie names are read).
-- Tests: 883 unit tests run, 11 skipped, none fails. 98 daemon tests pass on Linux. Real-Hermes e2e (smoke, parity),
-  run on 2.2.0: 24 pass, 0 fail, 1 skipped.
+- Private core imports (rule 9): none. The Python package imports Hermes only through `hermes_sdk`.
+- Tests: 940 unit tests run, 10 skipped, none fails. 98 daemon tests pass on Linux. Real-Hermes e2e (smoke, parity),
+  on Hermes 1.1.1: 24 pass, 0 fail, 1 skipped.
 
 ## Screenshots
 

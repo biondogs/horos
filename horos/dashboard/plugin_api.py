@@ -16,6 +16,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -309,20 +310,14 @@ def _gated(app) -> bool:
     return bool(getattr(app.state, "auth_required", False))
 
 
+# hermes_session_at / _rt: a prefix over HTTPS, and on the Webapp a suffix that names the gateway
+SESSION_COOKIE = re.compile(r"(?:__Host-|__Secure-)?hermes_session_(?:at|rt)(?:_[0-9a-f]+)?")
+
+
 def has_session_cookie(request) -> bool:
-    """True when the request carries a dashboard session cookie (the cookie leg's input)."""
-    try:
-        from hermes_cli.dashboard_auth import cookies  # whole module is public API; the .cookies path is not
-    except Exception:  # noqa: BLE001 - cannot tell: fail closed
-        return False
-    gateway = ""
-    try:
-        from hermes_cli import webapp_sign_in  # private: no public API names the per-gateway cookie suffix (cookie_gateway)
-        gateway = webapp_sign_in.cookie_gateway(request)
-    except Exception:  # noqa: BLE001
-        pass
-    at, rt = cookies.read_session_cookies(request, gateway)
-    return bool(at or rt)
+    """True when the request carries a dashboard session cookie, whichever gateway's: Hermes verified the session before the
+    route ran, and check_cookie_session refuses the other ways to one (bearer, session header, ticket)."""
+    return any(value and SESSION_COOKIE.fullmatch(name) for name, value in request.cookies.items())
 
 
 def _who(session) -> dict:
