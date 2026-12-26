@@ -170,6 +170,8 @@ class FakeDaemon(threading.Thread):
     def run(self):
         try:
             self.serve()
+        except BrokenPipeError:
+            pass  # the client went away before its answer
         finally:  # also when on_call failed: the client must see a hang-up, not wait
             with contextlib.suppress(OSError):
                 self.sock.shutdown(socket.SHUT_RDWR)

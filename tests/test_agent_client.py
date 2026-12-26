@@ -283,7 +283,7 @@ class ModelCase(unittest.TestCase):
         session = pool.session(self.inv.get("m1") if self.inv.list() else self.make())
 
         def waiting():
-            return any(turn[1] == 2 for turn in list(pool._turns.values()))
+            return any(turn.wanted == 2 for turn in list(pool._turns.values()))
         with ThreadPoolExecutor(2) as both:
             calls = [both.submit(session.call, method, one)]
             try:
@@ -337,6 +337,72 @@ class ModelCase(unittest.TestCase):
         session = pool.session(entity)
         self.assertEqual(rig.machine["pushed"][-1], self.inv.get("m1")["agent"]["policy"])
         self.assertEqual(session.policy, self.inv.get("m1")["agent"]["policy"])
+
+    def test_a_slow_opening_does_not_leave_the_old_policy_in_force(self):
+        slow, go_on, first = threading.Event(), threading.Event(), [1]
+        self.addCleanup(go_on.set)
+
+        def on_call(method):
+            if method == "sys.hello" and first:
+                first.pop()
+                slow.set()
+                go_on.wait(10)
+        rig, pool, entity = self.recorded(on_call=on_call)
+        with ThreadPoolExecutor(1) as one:
+            late = one.submit(pool.session, entity)
+            self.assertTrue(slow.wait(5))
+            new = self.narrowed(entity)
+            pool.session(new).call("sys.ping")  # puts the new policy in force and leaves an open bridge
+            go_on.set()
+            session = late.result(10)
+        self.assertEqual(rig.machine["pushed"][-1], new["agent"]["policy"])
+        self.assertEqual(session.policy, new["agent"]["policy"])
+
+    def test_a_bridge_opened_for_a_machine_removed_meanwhile_is_closed(self):
+        rig, entity = Rig(), self.make()
+        for record, error in ((mock.Mock(side_effect=HorosError("unknown machine")), HorosError),
+                              (lambda machine: {**entity, "agent": {"state": "none"}}, agent.AgentRefused)):
+            with self.assertRaises(error):
+                agent.Pool(rig.env(), record).open(entity, "tool")
+            self.assertTrue(rig.daemons[-1].gone.wait(5))
+
+    def test_a_bridge_that_comes_after_the_limit_is_ended(self):
+        rig, go_on, came = Rig(), threading.Event(), []
+        self.addCleanup(go_on.set)
+
+        def spawn(argv):
+            go_on.wait(10)
+            came.append(rig.spawn(argv))
+            came[0].abort = ended.set
+            return came[0]
+        ended = threading.Event()
+        pool = agent.Pool(dataclasses.replace(rig.env(), spawn=spawn))
+        with mock.patch.object(agent, "ANSWER_S", 0.1), self.assertRaises(agent.BridgeDown):
+            pool.open(self.make(), "tool")
+        go_on.set()
+        self.assertTrue(ended.wait(5))
+        came[0].close()
+
+    def test_a_file_change_that_hangs_does_not_stop_the_others(self):
+        stuck, go_on, first = threading.Event(), threading.Event(), [1]
+        self.addCleanup(go_on.set)
+
+        def on_call(method):
+            if method == "fs.patch" and first:
+                first.pop()
+                stuck.set()
+                go_on.wait(20)
+        pool = agent.Pool(Rig(on_call=on_call).env())
+        self.addCleanup(pool.close)
+        session, edit = pool.session(self.make()), {"path": "/tmp/f", "edits": [{"old": "a", "new": "b"}]}
+        with mock.patch.object(agent, "ANSWER_S", 0.2), ThreadPoolExecutor(4) as four:
+            hangs = four.submit(session.call, "fs.patch", edit)
+            self.assertTrue(stuck.wait(5))
+            for f in [four.submit(session.call, "fs.patch", edit) for _ in range(3)]:
+                self.assertEqual(f.result(10).result, {"echo": "fs.patch"})
+            self.assertFalse(hangs.done())
+            go_on.set()
+        self.assertEqual(pool._turns, {})
 
     def test_a_kept_session_opens_no_bridge_to_a_machine_withdrawn_meanwhile(self):
         rig, pool, entity = self.recorded()

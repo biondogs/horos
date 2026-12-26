@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -83,6 +84,27 @@ class MonitorCase(unittest.TestCase):
 
 
 class TestRA53MappingAndBackoff(MonitorCase):
+    def test_a_policy_edited_while_the_monitor_connects_is_the_one_left_in_force(self):
+        new = entity()
+        new["agent"]["policy"] = {**new["agent"]["policy"], "tools": {"hw_exec": False}}
+        mon = self.monitor()
+        mon.pool = agent.Pool(mon.pool.env, lambda machine: new)
+        self.assertEqual(mon.update(entity())["status"], "up")
+        self.assertEqual(self.spawns[-1].machine["pushed"], [new["agent"]["policy"]])
+        self.assertTrue(self.spawns[0].gone.wait(5))
+
+    def test_a_daemon_that_stops_answering_does_not_hold_the_monitor(self):
+        go_on = threading.Event()
+        self.addCleanup(go_on.set)
+
+        def spawn(argv):
+            conn = self.spawn(argv)
+            self.spawns[-1].on_call = lambda method: method == "stats.subscribe" and go_on.wait(20)
+            return conn
+        with unittest.mock.patch.object(agent, "ANSWER_S", 0.3):
+            view = self.monitor(spawn).update(entity())
+        self.assertEqual((view["status"], "no answer" in self.status()["error"]), ("degraded", True))
+
     def test_check_now_as_the_first_contact_leaves_a_subscribed_bridge(self):
         mon = self.monitor()
         mon.check_now(entity())

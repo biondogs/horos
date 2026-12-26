@@ -437,11 +437,11 @@ class ConnectedMonitor:
             st["session"] = None
         session = self.pool.open(entity, "stats")
         try:
-            res = session.call("stats.subscribe", caller=agent.GATEWAY).result
+            res = session.ask("stats.subscribe", caller=agent.GATEWAY).result
             session.conn.start_reader()  # heartbeats now arrive without a call (9.1)
             prev = st["sample"]
             if isinstance(prev, dict) and prev.get("ts") is not None:  # RA56: fill the outage gap from the ring
-                gap = session.call("stats.since", {"ts": prev["ts"]}, caller=agent.GATEWAY).result.get("samples", [])
+                gap = session.ask("stats.since", {"ts": prev["ts"]}, caller=agent.GATEWAY).result.get("samples", [])
                 if gap:
                     st["sample"] = gap[-1]
                     self.store.record_samples(st["machine"], gap, now)
@@ -497,9 +497,9 @@ class ConnectedMonitor:
                 self._connect(entity, st, now)
             session = st["session"]
         t0 = time.monotonic()
-        session.call("sys.ping", caller=agent.GATEWAY)
+        session.ask("sys.ping", caller=agent.GATEWAY)
         latency = round((time.monotonic() - t0) * 1000)
-        sample = session.call("stats.current", caller=agent.GATEWAY).result
+        sample = session.ask("stats.current", caller=agent.GATEWAY).result
         st["sample"], st["last_beat"] = sample, now
         self.store.set_connected(m, "up", now, None, sample, latency_ms=latency, trigger="manual")
         return self._view(entity)

@@ -28,6 +28,7 @@ from .store import HorosError
 
 NAME = "horos"
 NOT_RUN_EXIT = 126  # the command never ran: refused by Horos or the bridge failed
+UNKNOWN_EXIT = 125  # it was started, and Horos lost sight of it
 MAX_TIMEOUT_S = 86_400
 HAND_OVER_S = 2  # a job can be killed, but its output stays on the machine for a while: quick commands leave none
 _EVAL_PREFIX = 'eval "$(printf %s '
@@ -79,6 +80,12 @@ class _Handle:
 
 def refused_text(machine, exc):
     return (f"[Horos refused this command on {machine}: {exc}. Do not reach the machine another way; tell the "
+            "operator.]")
+
+
+def lost_text(machine, exc):
+    return (f"[Horos can no longer follow this command on {machine}: {exc}. It was started and may run on until its time "
+            "limit; its output and exit code are unknown. Do not start it again or reach the machine another way; tell the "
             "operator.]")
 
 
@@ -183,7 +190,12 @@ def provider(machine_of):
                         params["background_after_s"] = HAND_OVER_S
                     r = session.call("exec.script", params, caller=caller).result
                     if r.get("running"):
-                        r = _finish(session, r["handle"], caller, cancel)
+                        try:
+                            r = _finish(session, r["handle"], caller, cancel)
+                        except (AgentError, HorosError, OSError) as exc:
+                            if getattr(exc, "code", None) == "timeout":
+                                raise
+                            return lost_text(self.machine, exc), UNKNOWN_EXIT
                 except (AgentError, HorosError) as exc:
                     return refused_text(self.machine, exc), NOT_RUN_EXIT
                 out = (r.get("stdout") or "") + (r.get("stderr") or "")

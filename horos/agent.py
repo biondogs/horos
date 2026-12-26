@@ -16,6 +16,7 @@ import stat
 import struct
 import subprocess
 import threading
+import time
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -234,6 +235,9 @@ class Connection:
     def abort(self):
         """Ends the bridge under a call another thread is still waiting in; close() would wait for that call."""
         self.broken = True
+        if self._sock is not None:
+            with contextlib.suppress(OSError):
+                self._sock.shutdown(socket.SHUT_RDWR)
         self._closer()
 
     def close(self):
@@ -255,11 +259,16 @@ ANSWER_S = 15  # a short question to a machine: ssh's own connect timeout, the h
 def within(seconds, spawn, work):
     """``work(spawn)`` for a question that must not hang on a daemon or network that stopped answering: after ``seconds``
     its bridges are ended and the machine counts as not reached."""
-    opened, box = [], {}
+    opened, box, lock = [], {}, threading.Lock()
 
     def dial(argv):
-        opened.append(spawn(argv))
-        return opened[-1]
+        conn = spawn(argv)
+        with lock:
+            opened.append(conn)
+            late = "late" in box
+        if late:
+            conn.abort()
+        return conn
 
     def go():
         try:
@@ -271,6 +280,8 @@ def within(seconds, spawn, work):
     worker.start()
     worker.join(seconds)
     if worker.is_alive():
+        with lock:
+            box["late"] = True
         for conn in opened:
             conn.abort()
         raise BridgeDown(f"no answer within {seconds:g} s")
@@ -424,6 +435,20 @@ class Session:
             raise RpcFailure("policy_denied", str(exc), {"rule": exc.rule}) from exc
         return self.conn.call(method, params, caller=caller, streams=streams, request_id=request_id)
 
+    def ask(self, method, params=None, *, caller) -> Reply:
+        """A short question: a daemon that stopped answering is given up, and the bridge with it."""
+        late = threading.Timer(ANSWER_S, self.conn.abort)
+        late.daemon = True
+        late.start()
+        try:
+            return self.call(method, params, caller=caller)
+        except RpcFailure:
+            raise
+        except (AgentError, OSError, ValueError) as exc:
+            raise BridgeDown(f"no answer to {method}: {exc}") from exc
+        finally:
+            late.cancel()
+
     @property
     def alive(self) -> bool:
         return not self.conn.broken and self.conn.returncode() is None
@@ -479,7 +504,8 @@ class PooledSession(Session):
             super().__init__(None, held.policy, held.hello)
 
     def call(self, method, params=None, *, caller=AGENT, streams=None, request_id=None) -> Reply:
-        with self._pool._turn(self._shared(method, params or {})), self._pool._bridge(self) as held:
+        turn = self._pool._turn(self._shared(method, params or {}), hangs=method != "pty.run")
+        with turn, self._pool._bridge(self) as held:
             return held.call(method, params, caller=caller, streams=streams, request_id=request_id)
 
     def _shared(self, method, params):
@@ -500,6 +526,11 @@ IDLE_MAX = 4  # bridges kept open per machine between calls
 OPENING_MAX = 4  # per machine at once: sshd drops logins at random when many come in together (MaxStartups)
 
 
+class Turn:
+    def __init__(self):
+        self.lock, self.wanted, self.since = threading.Lock(), 0, time.monotonic()  # since: when its holder got it
+
+
 def _bridge_key(entity):
     agent = entity["agent"]
     return agent.get("bin"), agent.get("sha256"), policy_sha256(agent.get("policy") or {})
@@ -513,7 +544,7 @@ class Pool:
     def __init__(self, env, record=None):
         self._env, self._record, self._lock = env, record, threading.Lock()  # never held while talking to a machine
         self._idle, self._opening = {}, {}  # machine id -> (key, sessions nobody uses), -> how many may open at once
-        self._turns = {}  # what calls take turns for -> [its lock, how many hold or want it]
+        self._turns = {}  # what calls take turns for -> Turn
         self.streams = itertools.count(1)  # never one id twice, whichever bridge the call gets
 
     @property
@@ -523,33 +554,64 @@ class Pool:
 
     def session(self, entity: dict, purpose="tool") -> PooledSession:
         """The machine's session, checked for ``purpose`` on every use."""
+        self._check(entity, purpose)
+        return PooledSession(self, entity, purpose)
+
+    def open(self, entity, purpose) -> Session:
+        """A new bridge for the caller alone, who closes it. A machine that does not answer is given up. Opening puts the
+        record's policy in force, so a record edited meanwhile is opened again: only a new bridge puts its policy back."""
+        while True:
+            env = self.env
+            held = within(ANSWER_S, env.spawn, lambda spawn: open_session(entity, replace(env, spawn=spawn), purpose))
+            held.entity, held.key = entity, _bridge_key(entity)
+            try:
+                entity = self._now(entity)
+                self._check(entity, purpose)
+                if _bridge_key(entity) == held.key:
+                    return held
+            except BaseException:
+                held.close()
+                raise
+            held.close()
+
+    def _now(self, entity):
+        return self._record(entity["machine"]) if self._record else entity
+
+    def _check(self, entity, purpose):
         why = access_refusal(entity, self.env.aliases, purpose)
         if why:
             self._use(entity["id"], None)
             raise AgentRefused(why)
-        return PooledSession(self, entity, purpose)
-
-    def open(self, entity, purpose) -> Session:
-        """A bridge for the caller alone, who closes it. A machine that does not answer is given up."""
-        env = self.env
-        return within(ANSWER_S, env.spawn, lambda spawn: open_session(entity, replace(env, spawn=spawn), purpose))
 
     @contextlib.contextmanager
-    def _turn(self, what):
+    def _turn(self, what, hangs=False):
+        """``hangs``: whoever holds the turn longer than ANSWER_S is taken for stuck, and the others go on without it."""
         if what is None:
             yield
             return
-        with self._lock:
-            turn = self._turns.setdefault(what, [threading.Lock(), 0])
-            turn[1] += 1
-        try:
-            with turn[0]:
-                yield
-        finally:
+        while True:
             with self._lock:
-                turn[1] -= 1
-                if not turn[1]:
+                turn = self._turns.setdefault(what, Turn())
+                turn.wanted += 1
+            left = turn.since + ANSWER_S - time.monotonic()
+            if turn.lock.acquire(timeout=max(left, 0.01) if hangs else -1):
+                break
+            with self._lock:
+                self._leave(what, turn)
+                if time.monotonic() - turn.since >= ANSWER_S and self._turns.get(what) is turn:
                     del self._turns[what]
+        turn.since = time.monotonic()
+        try:
+            yield
+        finally:
+            turn.lock.release()
+            with self._lock:
+                self._leave(what, turn)
+
+    def _leave(self, what, turn):
+        turn.wanted -= 1
+        if not turn.wanted and self._turns.get(what) is turn:
+            del self._turns[what]
 
     @contextlib.contextmanager
     def _bridge(self, session):
@@ -572,25 +634,13 @@ class Pool:
 
     def _reach(self, session):
         """A bridge under the machine's record as it is now, which the session takes on."""
-        now = self._now(session)
-        while True:
-            why = access_refusal(now, self.env.aliases, session.purpose)
-            if why:
-                raise AgentRefused(why)
-            entity, key = now, _bridge_key(now)
-            self._use(entity["id"], key)
-            held = self._take(entity["id"], key)
-            if held is None:
-                held = self.open(entity, session.purpose)
-                held.key = key  # what it was opened under, whatever the session becomes
-            now = self._now(session)
-            if self._record is None or _bridge_key(now) == key:
-                session.entity, session.policy, session.hello = entity, held.policy, held.hello
-                return held
-            held.close()  # edited meanwhile: the policy this bridge put in force is no longer the machine's
-
-    def _now(self, session):
-        return self._record(session.entity["machine"]) if self._record else session.entity
+        now = self._now(session.entity)
+        self._check(now, session.purpose)
+        key = _bridge_key(now)
+        self._use(now["id"], key)
+        held = self._take(now["id"], key) or self.open(now, session.purpose)
+        session.entity, session.policy, session.hello = held.entity, held.policy, held.hello
+        return held
 
     def _use(self, machine, key):
         """From now on only bridges opened under ``key`` serve the machine."""

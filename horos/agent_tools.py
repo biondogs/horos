@@ -10,7 +10,6 @@ handlers follow the plugin rule: (args, **kwargs) -> JSON string, never raise. p
 from __future__ import annotations
 
 import base64
-import dataclasses
 import json
 import logging
 import re
@@ -121,13 +120,9 @@ def _job(machine, handle):
     ended when the machine does not answer."""
     if (_inventory().get(machine).get("agent") or {}).get("state") == "installing":
         raise AgentError("the daemon is being upgraded")  # the next answer tells whether the job outlived it
-    rec, env, who = _checked("hw_proc_poll", {"machine": machine}), _bridge_env(), _caller({}, "hw_proc_poll")
-
-    def ask(spawn):
-        with agent.open_session(rec, dataclasses.replace(env, spawn=spawn)) as session:
-            return session.call("proc.poll", {"handle": handle}, caller=who).result
-
-    return agent.within(agent.ANSWER_S, env.spawn, ask)
+    rec, who = _checked("hw_proc_poll", {"machine": machine}), _caller({}, "hw_proc_poll")
+    with _pool().open(rec, "tool") as session:
+        return session.ask("proc.poll", {"handle": handle}, caller=who).result
 
 
 def _run_command(tool, args, kwargs, method, build):
