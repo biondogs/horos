@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hermes_sdk.testing import FakeServices  # noqa: E402
@@ -111,6 +113,31 @@ class Profile(Base):
             with self.subTest(home=home):
                 self.serve("custom", home=self.home(home))
                 self.assertEqual(host.profile(), want)
+
+    def test_a_path_is_read_as_the_os_and_hermes_read_it(self):
+        far = self.root.parent / "far" / "profiles" / "other"
+        far.mkdir(parents=True)
+        (self.root / "profiles").mkdir()
+        self.home("link").symlink_to(far)
+        (far.parent.parent / "config.yaml").touch()
+        self.serve("custom", home=self.home("link") / ".." / "other")  # ".." after a link leaves from its target
+        self.assertEqual(host.profile(), "other")
+        native = far / ".hermes"  # below a folder that looks like another Hermes home's profile
+        self.env(HOME=str(self.root.parent), HERMES_HOME=str(self.root))
+        self.serve("custom", home=native / "elsewhere")
+        self.assertEqual(host.profile(), "")
+
+    def test_hermes_default_home_is_known_with_a_suffix_and_through_variables(self):
+        user = self.root.parent
+        for suffix in ("", "-beta"):
+            home = user / (".hermes" + suffix)
+            for given in ("", f"~/{home.name}", f"$HOME/{home.name}", f"{home} "):
+                with self.subTest(suffix=suffix, given=given):
+                    self.env(HOME=str(user), HERMES_HOME=given, HERMES_DATA_DIR_SUFFIX=suffix)
+                    self.serve("default", home=home)
+                    self.assertEqual((host.hermes_root(), host.profile()), (home, "default"))
+                    self.serve("ops", home=home / "profiles" / "ops")
+                    self.assertEqual(host.profile(), "ops")
 
     def test_a_leftover_pin_names_nobody_outside_a_worker(self):
         self.env(HERMES_PROFILE_NAME="wide", HERMES_PROFILE="wide")
@@ -224,6 +251,8 @@ class Values(Base):
 
     def test_keys_are_compared_by_value(self):
         self.assertEqual(store._load("{1: a, '1': b}"), {1: "a", "1": "b"})
+        with self.assertRaises(yaml.YAMLError):
+            store._load("!!map text")
         for text in ("{true: a, True: b}", "{~: a, null: b}", "a: &a {x: 1}\nb: {<<: *a, <<: *a}"):
             with self.subTest(text), self.assertRaises(store.HorosError):
                 store._load(text)

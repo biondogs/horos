@@ -68,9 +68,19 @@ def _plain(home: Path) -> Path:
     return plain
 
 
+def _native_home() -> Path:
+    return Path.home() / (".hermes" + os.environ.get("HERMES_DATA_DIR_SUFFIX", ""))
+
+
+def _started_home() -> Path:
+    """The process home as Hermes reads it, for naming profiles; process_home() is where Horos keeps its files."""
+    given = os.environ.get("HERMES_HOME", "").strip()
+    return Path(os.path.expanduser(os.path.expandvars(given))) if given else _native_home()
+
+
 def hermes_root() -> Path:
-    """The default profile's home: ~/.hermes, or a custom root without its profiles/<name> suffix."""
-    home, native = _plain(Path(str(process_home()).strip()).expanduser()), Path.home() / ".hermes"
+    """The default profile's home: Hermes' default one, or a custom root without its profiles/<name> suffix."""
+    home, native = _plain(_started_home()), _native_home()
     if home.resolve().is_relative_to(native.resolve()):
         return native
     return home.parent.parent if home.parent.name == "profiles" else home
@@ -107,7 +117,7 @@ def profile() -> str:
     if _services is None:
         return ""
     home = profile_home()
-    if os.environ.get("HERMES_KANBAN_TASK") and home.resolve() == process_home().resolve():
+    if os.environ.get("HERMES_KANBAN_TASK") and home.resolve() == _started_home().resolve():
         for name in ("HERMES_PROFILE_NAME", "HERMES_PROFILE"):
             pinned = (os.environ.get(name) or "").strip()
             if pinned:
