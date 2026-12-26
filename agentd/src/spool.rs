@@ -67,25 +67,25 @@ pub fn find(daemon: &Daemon, handle: &str) -> Result<PathBuf, RpcError> {
         .ok_or_else(|| RpcError::new(ErrorCode::NotFound, format!("no such handle: {handle}")))
 }
 
-/// Exec spools older than [`RETENTION`] (by directory mtime). Proc spools go with their job (`proc::Table::sweep`).
+/// Exec spools older than [`RETENTION`] (by directory mtime). The spool of a job goes with it (`proc::Table::sweep`).
 pub fn sweep_exec(daemon: &Daemon, now: SystemTime) {
     for root in roots(daemon) {
-        sweep_root(&root, Kind::Exec, now);
+        sweep_root(&root, Kind::Exec, now, |name| daemon.procs.holds(name));
     }
 }
 
 /// At start: every proc spool belongs to a job of the previous daemon run, which ended with it.
 pub fn clear_procs(daemon: &Daemon) {
     for root in roots(daemon) {
-        sweep_root(&root, Kind::Proc, SystemTime::now() + RETENTION);
+        sweep_root(&root, Kind::Proc, SystemTime::now() + RETENTION, |_| false);
     }
 }
 
-fn sweep_root(root: &Path, kind: Kind, now: SystemTime) -> usize {
+fn sweep_root(root: &Path, kind: Kind, now: SystemTime, in_use: impl Fn(&str) -> bool) -> usize {
     let Ok(entries) = fs::read_dir(root) else { return 0 };
     let mut removed = 0;
     for entry in entries.flatten() {
-        let named = entry.file_name().to_str().is_some_and(|n| n.starts_with(kind.prefix()));
+        let named = entry.file_name().to_str().is_some_and(|n| n.starts_with(kind.prefix()) && !in_use(n));
         let changed = entry.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
         if named && changed + RETENTION < now {
             match fs::remove_dir_all(entry.path()) {
@@ -110,8 +110,9 @@ mod tests {
         }
         let mtime = fs::metadata(root.join("exec-ab")).unwrap().modified().unwrap();
         let second = Duration::from_secs(1);
-        assert_eq!(sweep_root(&root, Kind::Exec, mtime + RETENTION - second), 0, "still retained");
-        assert_eq!(sweep_root(&root, Kind::Exec, mtime + RETENTION + second), 1);
+        assert_eq!(sweep_root(&root, Kind::Exec, mtime + RETENTION - second, |_| false), 0, "still retained");
+        assert_eq!(sweep_root(&root, Kind::Exec, mtime + RETENTION + second, |n| n == "exec-ab"), 0, "a job's own");
+        assert_eq!(sweep_root(&root, Kind::Exec, mtime + RETENTION + second, |_| false), 1);
         assert!(!root.join("exec-ab").exists());
         assert!(root.join("proc-cd").exists() && root.join("other").exists(), "other kinds untouched");
         fs::remove_dir_all(&root).unwrap();

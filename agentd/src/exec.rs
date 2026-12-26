@@ -38,6 +38,7 @@ struct RunParams {
     #[serde(default = "yes")]
     login_env: bool,
     timeout_s: Option<f64>,
+    background_after_s: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +58,7 @@ struct ScriptParams {
     #[serde(default = "yes")]
     login_env: bool,
     timeout_s: Option<f64>,
+    background_after_s: Option<f64>,
 }
 
 struct Launch {
@@ -66,6 +68,7 @@ struct Launch {
     stdin_stream: Option<u32>,
     login_env: bool,
     timeout_s: Option<f64>,
+    background_after_s: Option<f64>,
 }
 
 pub fn check_sudo(call: &Call, program: &str) -> Result<(), RpcError> {
@@ -96,8 +99,9 @@ pub fn run(call: &mut Call, params: Value) -> RpcResult {
         stdin_stream: p.stdin_stream,
         login_env: p.login_env,
         timeout_s: p.timeout_s,
+        background_after_s: p.background_after_s,
     };
-    execute(call, &p.argv, launch)
+    execute(call, &p.argv, launch, None)
 }
 
 pub fn script(call: &mut Call, params: Value) -> RpcResult {
@@ -122,20 +126,32 @@ pub fn script(call: &mut Call, params: Value) -> RpcResult {
         stdin_stream: p.stdin_stream,
         login_env: p.login_env,
         timeout_s: p.timeout_s,
+        background_after_s: p.background_after_s,
     };
-    let result = execute(call, &argv, launch);
+    let result = execute(call, &argv, launch, Some(&file));
+    if result.as_ref().is_ok_and(|r| r["running"] == true) {
+        return result; // the job removes the file when it ends
+    }
     if let Err(e) = fs::remove_file(&file) {
         eprintln!("horos-agentd: cannot remove script file {}: {e}", file.display());
     }
     result
 }
 
-fn execute(call: &mut Call, argv: &[String], launch: Launch) -> RpcResult {
-    let limit = call.policy.limits.exec_timeout_s as f64;
-    let timeout = launch.timeout_s.unwrap_or(limit);
-    if !(timeout > 0.0 && timeout.is_finite()) {
-        return Err(RpcError::invalid("timeout_s must be a positive number"));
+/// A positive number of seconds, at most `limit`.
+fn seconds(value: f64, limit: Duration, what: &str) -> Result<Duration, RpcError> {
+    if !(value > 0.0 && value.is_finite()) {
+        return Err(RpcError::invalid(format!("{what} must be a positive number")));
     }
+    Ok(Duration::from_secs_f64(value.min(limit.as_secs_f64())))
+}
+
+fn execute(call: &mut Call, argv: &[String], launch: Launch, script: Option<&Path>) -> RpcResult {
+    let limit = Duration::from_secs(call.policy.limits.exec_timeout_s);
+    let timeout = launch.timeout_s.map_or(Ok(limit), |t| seconds(t, limit, "timeout_s"))?;
+    let patience = launch.background_after_s.map(|s| seconds(s, limit, "background_after_s")).transpose()?;
+    // A caller who may not use `proc.*` could do nothing with the handle, so its commands are waited for.
+    let patience = patience.filter(|_| call.policy.check_group(Group::Proc, &call.ctx.caller.profile).is_ok());
     let cwd = workdir(call, launch.cwd.as_deref())?;
     let vars = environment(call, &launch.env, launch.login_env);
     let stdin = bytes_param(call, launch.stdin, launch.stdin_stream, "stdin")?;
@@ -145,15 +161,51 @@ fn execute(call: &mut Call, argv: &[String], launch: Launch) -> RpcResult {
 
     let (handle, spool) = spool::create(&spool::root(call.daemon, call.policy)?, spool::Kind::Exec)?;
     let limits = runner::Limits {
-        timeout: Duration::from_secs_f64(timeout.min(limit)),
+        timeout: timeout.min(limit),
         max_output: call.policy.limits.max_output_bytes,
         spool: Some(spool.clone()),
     };
-    let outcome = runner::run(cmd, stdin, &limits).map_err(|e| spawn_error(e, &argv[0]));
-    let result = outcome.and_then(|o| report(call, o, &spool, &handle));
+    let result = match runner::start(cmd, stdin, &limits) {
+        Ok(mut running) => match running.wait(patience.map(|p| running.start + p)) {
+            Ok(false) => match running.spool() {
+                Ok(so_far) => return Ok(hand_over(call, so_far, &handle, &spool, script, running)),
+                Err(e) => {
+                    eprintln!("horos-agentd: {handle} cannot go on in the background: {e}");
+                    running.wait(None).map(|_| running)
+                }
+            },
+            ended => ended.map(|_| running),
+        },
+        Err(e) => Err(e),
+    };
+    let result = result.map_err(|e| spawn_error(e, &argv[0])).and_then(|r| report(call, r.finish(), &spool, &handle));
     // Only succeeds when nothing was spooled.
     let _ = fs::remove_dir(&spool);
     result
+}
+
+/// The reply for a command that still runs: its output so far and the handle `proc.*` takes from here on.
+fn hand_over(
+    call: &mut Call,
+    [out, err]: [Capture; 2],
+    handle: &str,
+    dir: &Path,
+    script: Option<&Path>,
+    running: runner::Running,
+) -> Value {
+    let reply = json!({
+        "running": true,
+        "handle": handle,
+        "pid": running.pid(),
+        "exit_code": null,
+        "stdout": String::from_utf8_lossy(&out.head),
+        "stderr": String::from_utf8_lossy(&err.head),
+        "is_text": text_ok(&out.head, true) && text_ok(&err.head, true),
+        "truncated": out.truncated() || err.truncated(),
+        "duration_ms": running.start.elapsed().as_millis() as u64,
+    });
+    crate::proc::adopt(call, handle, dir, script.map(Path::to_path_buf), running);
+    reply
 }
 
 /// The working directory (default: home), which must exist; logged.

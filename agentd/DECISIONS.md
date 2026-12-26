@@ -79,6 +79,12 @@ client (M2) must match.
   `is_text` bool for both streams and `truncated`. When a stream overflows, or is not text, its complete bytes are in
   `spool.{stdout,stderr}.path`, under `hosts/<h>/spool/exec-<token>/` (0600 files). Since M5 the reply's
   `spool.handle` (`exec-<token>`) is readable through `proc.read`, and the spool is swept after 24 h (M5, below).
+- **`background_after_s` (0.3.0, cap `exec.background`):** when the command still runs after that many seconds, the reply is
+  `{running: true, handle: exec-<token>, pid, exit_code: null, stdout, stderr, is_text, truncated, duration_ms}` with the output so far,
+  and the command goes on as a job of the `proc.*` table. The child is the same one, with its pipes, stdin, time limit and
+  drain: only the waiting moves to a thread, and from then on its output is also in the spool files, so `proc.read` follows
+  it live. `max_procs` does not refuse it, because the command already runs and has a time limit, but it counts there.
+  A caller whose policy has no `proc` group is answered at the end, as without the field. The script file goes when the job ends.
 - **`exec.script`:** the body (`body` string, or `body_stream` bytes for non-UTF-8) is written 0600 to
   `hosts/<h>/tmp/script-<random>`, run as `interpreter + [file] + args`, and removed afterwards, including on error or
   timeout. Leftovers from a crash are deleted at start.
@@ -244,7 +250,7 @@ running, and it stays when the connection ends.
   at most `max_output_bytes` per call, plus `{offset, length, next_offset, size, running, eof}`. `eof` = ended
   and nothing past `next_offset`. It also reads `exec-<token>` spools (spec 6: "the rest is spooled and readable
   via proc.read"). Handles must be `proc-<hex>` / `exec-<hex>` (`invalid_params` otherwise).
-- **proc.poll / list** report `{handle, name, pid, running, exit_code, signal, started_at, ended_at, duration_ms,
+- **proc.poll / list** report `{handle, name, argv, pid, running, exit_code, signal, timed_out, started_at, ended_at, duration_ms,
   stdout_bytes, stderr_bytes}`. **proc.kill** `{handle, signal=TERM}` signals the whole group (`TERM`, `SIGKILL`,
   ... any name). An ended job is not signalled (`sent: false`).
 - **Spool location (7.4):** `spool_local: true`, a new **top-level policy field** (default false), puts new

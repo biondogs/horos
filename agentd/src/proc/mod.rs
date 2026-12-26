@@ -27,7 +27,7 @@ use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,14 +121,15 @@ fn spawn(call: &mut Call, p: SpawnParams) -> RpcResult {
     };
     let program = argv.first().ok_or_else(|| RpcError::invalid("argv must not be empty"))?;
     exec::check_sudo(call, program)?;
-    call.entry.argv = Some(match &body {
+    let shown: Vec<String> = match &body {
         Some(b) => {
             call.entry.script_sha256 = Some(digest::sha256_hex(b.as_bytes()));
             call.entry.script_len = Some(b.len());
             argv.iter().cloned().chain(["<script>".into()]).collect()
         }
         None => argv.clone(),
-    });
+    };
+    call.entry.argv = Some(shown.clone());
     let cwd = exec::workdir(call, p.cwd.as_deref())?;
     let launch = Launch { vars: exec::environment(call, &p.env, p.login_env), argv, body, cwd };
 
@@ -141,7 +142,7 @@ fn spawn(call: &mut Call, p: SpawnParams) -> RpcResult {
     let (handle, dir) = spool::create(&spool::root(call.daemon, call.policy)?, Kind::Proc)?;
     call.entry.handle = Some(handle.clone());
     let script = launch.body.is_some().then(|| dir.join("script"));
-    let child = match start(&dir, launch) {
+    let mut child = match start(&dir, launch) {
         Ok(child) => child,
         Err(e) => {
             let _ = fs::remove_dir_all(&dir);
@@ -152,6 +153,7 @@ fn spawn(call: &mut Call, p: SpawnParams) -> RpcResult {
     let job = Arc::new(Job {
         handle: handle.clone(),
         name: p.name,
+        argv: shown,
         pid,
         dir,
         script,
@@ -162,8 +164,34 @@ fn spawn(call: &mut Call, p: SpawnParams) -> RpcResult {
     jobs.insert(handle.clone(), job.clone());
     drop(jobs);
     call.daemon.stats.procs.fetch_add(1, Ordering::Relaxed);
-    table::watch(job, child, call.daemon.stats.clone(), call.daemon.log.clone());
+    table::watch(job, move || (child.wait().ok(), false), call.daemon.stats.clone(), call.daemon.log.clone());
     Ok(json!({"handle": handle, "pid": pid}))
+}
+
+/// Takes over a command `exec.*` no longer waits for. It keeps its own time limit, so `max_procs` does not refuse it.
+pub fn adopt(call: &mut Call, handle: &str, dir: &Path, script: Option<PathBuf>, mut running: runner::Running) {
+    call.entry.handle = Some(handle.to_string());
+    let job = Arc::new(Job {
+        handle: handle.to_string(),
+        name: None,
+        argv: call.entry.argv.clone().unwrap_or_default(),
+        pid: running.pid(),
+        dir: dir.to_path_buf(),
+        script,
+        started_at: clock::rfc3339(SystemTime::now() - running.start.elapsed()),
+        started: running.start,
+        end: Mutex::new(None),
+    });
+    call.daemon.procs.lock().insert(handle.to_string(), job.clone());
+    call.daemon.stats.procs.fetch_add(1, Ordering::Relaxed);
+    let wait = move || {
+        if let Err(e) = running.wait(None) {
+            eprintln!("horos-agentd: cannot wait for {}: {e}", running.pid());
+        }
+        let outcome = running.finish();
+        (outcome.status, outcome.timed_out)
+    };
+    table::watch(job, wait, call.daemon.stats.clone(), call.daemon.log.clone());
 }
 
 /// Stdin is /dev/null; stdout and stderr go straight to the spool; the job leads its own process group.

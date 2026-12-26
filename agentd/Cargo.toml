@@ -1,6 +1,6 @@
 [package]
 name = "horos-agentd"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Horos remote agent daemon (R2-01): framed RPC over a Unix socket, stats, exec, fs, proc, pty"
 license = "MIT"

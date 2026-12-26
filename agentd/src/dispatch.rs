@@ -68,9 +68,9 @@ const METHODS: &[(&str, Option<Group>)] = &[
     ("cred.ak_restore", None),
 ];
 
-/// Method names plus the `cred` capability (R2-03 8.2).
+/// Method names plus the `cred` capability (R2-03 8.2) and `background_after_s` on `exec.*`.
 pub fn caps() -> Vec<&'static str> {
-    METHODS.iter().map(|(m, _)| *m).chain(["cred"]).collect()
+    METHODS.iter().map(|(m, _)| *m).chain(["cred", "exec.background"]).collect()
 }
 
 pub fn handle(daemon: &Daemon, conn: &mut Conn, bytes: &[u8]) -> Flow {

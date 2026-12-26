@@ -1,6 +1,6 @@
 mod common;
 
-use common::{open_policy, Daemon};
+use common::{open_policy, wait_for, Client, Daemon};
 use nix::errno::Errno;
 use nix::sys::signal::kill;
 use nix::unistd::Pid;
@@ -137,4 +137,113 @@ fn ra07_timeout_kills_the_whole_process_group() {
     }
     let r: Value = c.ok("exec.run", json!({"argv": ["/bin/echo", "still serving"]}));
     assert_eq!(r["stdout"], "still serving\n");
+}
+
+const DONE: Duration = Duration::from_secs(30);
+
+/// A command that prints `early`, waits for the test to write to a fifo, prints `late` and exits 5.
+fn held(d: &Daemon) -> (std::path::PathBuf, String) {
+    let gate = d.root.join("gate");
+    nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let script = format!("echo early; read x < '{}'; echo late $x; exit 5", gate.display());
+    (gate, script)
+}
+
+fn ended(c: &mut Client, handle: &Value) -> Value {
+    let mut last = Value::Null;
+    wait_for("the job to end", DONE, || {
+        last = c.ok("proc.poll", json!({"handle": handle}));
+        last["running"] == false
+    });
+    last
+}
+
+fn output(c: &mut Client, handle: &Value) -> Vec<u8> {
+    let r = c.call("proc.read", json!({"handle": handle}));
+    r.stream_bytes("data").to_vec()
+}
+
+#[test]
+fn a_command_that_outlasts_background_after_s_goes_on_as_a_job() {
+    let d = daemon();
+    let mut c = d.agent();
+    assert!(c.ok("sys.hello", json!({"protocol": 1}))["caps"].as_array().unwrap().contains(&json!("exec.background")));
+    let (gate, script) = held(&d);
+    let r = c.ok("exec.run", json!({"argv": ["/bin/sh", "-c", script], "background_after_s": 0.2}));
+    assert_eq!((&r["running"], &r["exit_code"]), (&json!(true), &Value::Null), "{r}");
+    assert!("early\n".starts_with(r["stdout"].as_str().unwrap()), "{r}");
+    let handle = &r["handle"];
+    assert!(handle.as_str().unwrap().starts_with("exec-"), "{r}");
+
+    wait_for("the output so far", DONE, || output(&mut c, handle) == b"early\n");
+    let jobs = c.ok("proc.list", json!({}));
+    let job = jobs["procs"].as_array().unwrap().iter().find(|j| j["handle"] == *handle).expect("listed");
+    assert_eq!((&job["running"], &job["argv"][0], &job["pid"]), (&json!(true), &json!("/bin/sh"), &r["pid"]));
+
+    fs::write(&gate, "go\n").unwrap();
+    let end = ended(&mut c, handle);
+    assert_eq!((&end["exit_code"], &end["timed_out"]), (&json!(5), &json!(false)));
+    assert_eq!(output(&mut c, handle), b"early\nlate go\n");
+    let lines = d.log_lines();
+    assert!(lines.iter().any(|l| l["method"] == "exec.run" && l["handle"] == *handle), "the request line names the handle");
+    assert!(lines.iter().any(|l| l["event"] == "proc_exit" && l["handle"] == *handle && l["exit_code"] == 5));
+}
+
+#[test]
+fn a_command_that_ends_in_time_is_answered_as_before_and_leaves_no_job() {
+    let d = daemon();
+    let mut c = d.agent();
+    let plain = c.ok("exec.run", json!({"argv": ["/bin/sh", "-c", "echo hi; exit 3"]}));
+    let mut timed = c.ok("exec.run", json!({"argv": ["/bin/sh", "-c", "echo hi; exit 3"], "background_after_s": 1e300}));
+    timed["duration_ms"] = plain["duration_ms"].clone();
+    assert_eq!(timed, plain);
+    assert_eq!(c.ok("proc.list", json!({}))["procs"], json!([]));
+    assert_eq!(fs::read_dir(d.state_dir().join("spool")).unwrap().count(), 0, "no spool is left");
+    for bad in [json!(0), json!(-1), json!("20")] {
+        let e = c.err("exec.run", json!({"argv": ["/bin/true"], "background_after_s": bad}));
+        assert_eq!(e["code"], "invalid_params");
+    }
+}
+
+#[test]
+fn a_script_that_goes_on_keeps_its_stdin_args_and_file_until_it_ends() {
+    let d = daemon();
+    let mut c = d.agent();
+    let (gate, _) = held(&d);
+    let body = format!("cat; echo \"arg $1\"; read x < '{}'; test -e \"$0\" && echo here", gate.display());
+    let r = c.ok("exec.script", json!({"body": body, "interpreter": ["/bin/sh"], "args": ["a b"], "stdin": "in\n",
+                                       "background_after_s": 0.2}));
+    let files = || fs::read_dir(d.state_dir().join("tmp")).unwrap().count();
+    assert_eq!((&r["running"], files()), (&json!(true), 1));
+    fs::write(&gate, "go\n").unwrap();
+    assert_eq!(ended(&mut c, &r["handle"])["exit_code"], 0);
+    assert_eq!(output(&mut c, &r["handle"]), b"in\narg a b\nhere\n");
+    assert_eq!(files(), 0, "the script file goes with the job");
+}
+
+#[test]
+fn a_job_from_exec_keeps_its_time_limit_and_can_be_killed() {
+    let d = daemon();
+    let mut c = d.agent();
+    let sleep = json!(["/bin/sh", "-c", "sleep 300 & echo $!; wait"]);
+    let r = c.ok("exec.run", json!({"argv": sleep, "background_after_s": 0.2, "timeout_s": 1}));
+    let end = ended(&mut c, &r["handle"]);
+    assert_eq!((&end["signal"], &end["timed_out"]), (&json!("SIGKILL"), &json!(true)));
+    let child: i32 = String::from_utf8(output(&mut c, &r["handle"])).unwrap().trim().parse().unwrap();
+    wait_for("the whole group to end", DONE, || gone(child));
+
+    let r = c.ok("exec.run", json!({"argv": sleep, "background_after_s": 0.2}));
+    assert_eq!(c.ok("proc.kill", json!({"handle": r["handle"]}))["sent"], true);
+    let end = ended(&mut c, &r["handle"]);
+    assert_eq!((&end["signal"], &end["timed_out"]), (&json!("SIGTERM"), &json!(false)));
+}
+
+#[test]
+fn without_the_proc_group_a_command_is_waited_for() {
+    let d = daemon();
+    let mut policy = open_policy();
+    policy["groups"]["proc"] = json!(false);
+    d.set_policy(policy);
+    let r = d.agent().ok("exec.run", json!({"argv": ["/bin/sh", "-c", "sleep 1; echo done"], "background_after_s": 0.1}));
+    assert_eq!((&r["stdout"], &r["running"]), (&json!("done\n"), &Value::Null), "a handle nobody may poll is no use");
 }

@@ -25,7 +25,7 @@ pub struct Limits {
     pub spool: Option<PathBuf>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Capture {
     pub head: Vec<u8>,
     pub total: u64,
@@ -76,17 +76,23 @@ struct Sink {
 }
 
 impl Sink {
+    /// From now on every byte also goes to the spool file, starting with what was captured before.
+    fn spool(&mut self) -> io::Result<()> {
+        if let (None, Some(path)) = (&self.file, &self.spool_path) {
+            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+            file.write_all(&self.capture.head)?;
+            self.file = Some(file);
+            self.capture.spool = Some(path.clone());
+        }
+        Ok(())
+    }
+
     fn push(&mut self, chunk: &[u8]) -> io::Result<()> {
         self.capture.total += chunk.len() as u64;
         let room = self.cap.saturating_sub(self.capture.head.len());
         let fits = room.min(chunk.len());
-        if self.file.is_none() && fits < chunk.len() {
-            if let Some(path) = &self.spool_path {
-                let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-                file.write_all(&self.capture.head)?;
-                self.file = Some(file);
-                self.capture.spool = Some(path.clone());
-            }
+        if fits < chunk.len() {
+            self.spool()?;
         }
         if let Some(file) = &mut self.file {
             file.write_all(chunk)?;
@@ -103,8 +109,7 @@ fn pump(mut src: impl Read + Send + 'static, sink: Arc<Mutex<Sink>>, tx: mpsc::S
             match src.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let mut s = sink.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Err(e) = s.push(&buf[..n]) {
+                    if let Err(e) = locked(&sink).push(&buf[..n]) {
                         eprintln!("horos-agentd: spool write failed: {e}");
                     }
                 }
@@ -133,7 +138,31 @@ pub fn unblock_signals(cmd: &mut Command) -> &mut Command {
     unsafe { cmd.pre_exec(|| sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None).map_err(io::Error::from)) }
 }
 
-pub fn run(mut cmd: Command, stdin: Option<Vec<u8>>, limits: &Limits) -> io::Result<Outcome> {
+/// A started child. `wait` until it ended, then `finish`.
+pub struct Running {
+    pgid: Pid,
+    pub start: Instant,
+    deadline: Instant,
+    events: mpsc::Receiver<Event>,
+    out: Arc<Mutex<Sink>>,
+    err: Arc<Mutex<Sink>>,
+    status: Option<ExitStatus>,
+    closed: u8,
+    timed_out: bool,
+    drain_until: Option<Instant>,
+}
+
+fn locked(sink: &Mutex<Sink>) -> std::sync::MutexGuard<'_, Sink> {
+    sink.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+pub fn run(cmd: Command, stdin: Option<Vec<u8>>, limits: &Limits) -> io::Result<Outcome> {
+    let mut running = start(cmd, stdin, limits)?;
+    running.wait(None)?;
+    Ok(running.finish())
+}
+
+pub fn start(mut cmd: Command, stdin: Option<Vec<u8>>, limits: &Limits) -> io::Result<Running> {
     unblock_signals(&mut cmd)
         .process_group(0)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -153,30 +182,60 @@ pub fn run(mut cmd: Command, stdin: Option<Vec<u8>>, limits: &Limits) -> io::Res
     thread::spawn(move || drop(tx.send(Event::Exit(child.wait()))));
 
     let deadline = start + limits.timeout;
-    let (mut status, mut closed, mut timed_out) = (None, 0, false);
-    let mut drain_until = None;
-    while status.is_none() || closed < 2 {
-        let until = drain_until.unwrap_or(deadline);
-        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(Event::Exit(s)) => {
-                status = Some(s?);
-                drain_until.get_or_insert(Instant::now() + DRAIN);
-            }
-            Ok(Event::Closed) => closed += 1,
-            Err(RecvTimeoutError::Timeout) if status.is_none() && drain_until.is_none() => {
-                timed_out = true;
-                kill_group(pgid);
-                drain_until = Some(Instant::now() + REAP_AFTER_KILL);
-            }
-            Err(_) => {
-                kill_group(pgid);
-                break;
+    Ok(Running { pgid, start, deadline, events: rx, out, err, status: None, closed: 0, timed_out: false, drain_until: None })
+}
+
+impl Running {
+    pub fn pid(&self) -> u32 {
+        self.pgid.as_raw() as u32
+    }
+
+    /// Waits for the end, enforcing the deadline and the drain. False when the child still runs at `until`.
+    pub fn wait(&mut self, until: Option<Instant>) -> io::Result<bool> {
+        while self.status.is_none() || self.closed < 2 {
+            let next = self.drain_until.unwrap_or(self.deadline);
+            let pause = until.filter(|u| self.drain_until.is_none() && *u < next);
+            match self.events.recv_timeout(pause.unwrap_or(next).saturating_duration_since(Instant::now())) {
+                Ok(Event::Exit(s)) => {
+                    self.status = Some(s?);
+                    self.drain_until.get_or_insert(Instant::now() + DRAIN);
+                }
+                Ok(Event::Closed) => self.closed += 1,
+                Err(RecvTimeoutError::Timeout) if pause.is_some() => return Ok(false),
+                Err(RecvTimeoutError::Timeout) if self.status.is_none() && self.drain_until.is_none() => {
+                    self.timed_out = true;
+                    kill_group(self.pgid);
+                    self.drain_until = Some(Instant::now() + REAP_AFTER_KILL);
+                }
+                Err(_) => {
+                    kill_group(self.pgid);
+                    break;
+                }
             }
         }
+        if self.status.is_some() && self.closed < 2 {
+            kill_group(self.pgid);
+        }
+        Ok(true)
     }
-    if status.is_some() && closed < 2 {
-        kill_group(pgid);
+
+    pub fn finish(self) -> Outcome {
+        let take = |s: &Mutex<Sink>| std::mem::take(&mut locked(s).capture);
+        Outcome {
+            status: self.status,
+            timed_out: self.timed_out,
+            stdout: take(&self.out),
+            stderr: take(&self.err),
+            duration: self.start.elapsed(),
+        }
     }
-    let take = |s: Arc<Mutex<Sink>>| std::mem::take(&mut s.lock().unwrap_or_else(|p| p.into_inner()).capture);
-    Ok(Outcome { status, timed_out, stdout: take(out), stderr: take(err), duration: start.elapsed() })
+
+    /// Output goes to the spool files from here on, readable while the child runs. Returns the captures so far.
+    pub fn spool(&self) -> io::Result<[Capture; 2]> {
+        let live = |s: &Mutex<Sink>| {
+            let mut s = locked(s);
+            s.spool().map(|()| s.capture.clone())
+        };
+        Ok([live(&self.out)?, live(&self.err)?])
+    }
 }

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Child;
+use std::process::ExitStatus;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -25,6 +25,7 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 pub(super) struct End {
     exit_code: Option<i32>,
     signal: Option<String>,
+    timed_out: bool,
     at: SystemTime,
     duration: Duration,
 }
@@ -32,6 +33,8 @@ pub(super) struct End {
 pub(super) struct Job {
     pub(super) handle: String,
     pub(super) name: Option<String>,
+    /// As logged: a script's body is only `<script>`.
+    pub(super) argv: Vec<String>,
     pub(super) pid: u32,
     pub(super) dir: PathBuf,
     pub(super) script: Option<PathBuf>,
@@ -60,10 +63,12 @@ impl Job {
         json!({
             "handle": self.handle,
             "name": self.name,
+            "argv": self.argv,
             "pid": self.pid,
             "running": end.is_none(),
             "exit_code": end.as_ref().and_then(|e| e.exit_code),
             "signal": end.as_ref().and_then(|e| e.signal.clone()),
+            "timed_out": end.as_ref().is_some_and(|e| e.timed_out),
             "started_at": self.started_at,
             "ended_at": end.as_ref().map(|e| clock::rfc3339(e.at)),
             "duration_ms": end.as_ref().map_or(self.started.elapsed(), |e| e.duration).as_millis() as u64,
@@ -85,6 +90,10 @@ impl Table {
 
     pub(super) fn get(&self, handle: &str) -> Result<Arc<Job>, RpcError> {
         self.lock().get(handle).cloned().ok_or_else(|| RpcError::new(ErrorCode::NotFound, format!("no such proc: {handle}")))
+    }
+
+    pub fn holds(&self, handle: &str) -> bool {
+        self.lock().contains_key(handle)
     }
 
     /// Drops jobs that ended more than `spool::RETENTION` before `now`, with their spools.
@@ -116,18 +125,24 @@ impl Table {
     }
 }
 
-pub(super) fn watch(job: Arc<Job>, mut child: Child, stats: Arc<Stats>, log: Arc<Log>) {
+/// Records the job's end once `wait` returns its status and whether its time limit ended it.
+pub(super) fn watch(
+    job: Arc<Job>,
+    wait: impl FnOnce() -> (Option<ExitStatus>, bool) + Send + 'static,
+    stats: Arc<Stats>,
+    log: Arc<Log>,
+) {
     thread::spawn(move || {
-        let status = child.wait();
+        let (status, timed_out) = wait();
         if let Some(script) = &job.script {
             if let Err(e) = fs::remove_file(script) {
                 eprintln!("horos-agentd: cannot remove script file {}: {e}", script.display());
             }
         }
-        let status = status.ok();
         let end = End {
             exit_code: status.and_then(|s| s.code()),
             signal: status.and_then(runner::signal_name),
+            timed_out,
             at: SystemTime::now(),
             duration: job.started.elapsed(),
         };
