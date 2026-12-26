@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import os
+import posixpath
 import socket
 import stat
 import struct
@@ -423,6 +425,13 @@ class Session:
             raise RpcFailure("policy_denied", str(exc), {"rule": exc.rule}) from exc
         return self.conn.call(method, params, caller=caller, streams=streams, request_id=request_id)
 
+    @property
+    def alive(self) -> bool:
+        return not self.conn.broken and self.conn.returncode() is None
+
+    def new_stream(self) -> int:
+        return self.conn.new_stream()
+
     def close(self):
         self.conn.close()
 
@@ -461,37 +470,129 @@ def open_session(entity: dict, env: BridgeEnv, purpose="tool") -> Session:
     return Session(conn, policy, hello)
 
 
+class PooledSession(Session):
+    """A machine's session for any number of callers. A bridge serves one call at a time, so each call has one to itself and
+    waits for no other, except to change the same file or run in the same open terminal."""
+
+    def __init__(self, pool, entity, env, purpose, key):
+        self._pool, self._lease = pool, (entity, env, purpose, key)
+        with pool._bridge(*self._lease) as held:
+            super().__init__(None, held.policy, held.hello)
+
+    def call(self, method, params=None, *, caller=AGENT, streams=None, request_id=None) -> Reply:
+        with self._pool._turn(self._shared(method, params or {})), self._pool._bridge(*self._lease) as held:
+            return held.call(method, params, caller=caller, streams=streams, request_id=request_id)
+
+    def _shared(self, method, params):
+        """What a call must have to itself: the daemon reads a file, then writes it back, and a terminal has one prompt."""
+        machine = self._lease[0]["id"]
+        if method == "pty.run":
+            return machine, "pty", params.get("sid")
+        if method in ("fs.write", "fs.patch") and isinstance(params.get("path"), str):
+            path = params["path"]
+            if path == "~" or path.startswith("~/"):
+                path = f"{self.hello.get('home') or '~'}{path[1:]}"
+            return machine, "file", posixpath.normpath(path)
+        return None
+
+    def new_stream(self) -> int:
+        return next(self._pool.streams)
+
+    def close(self):
+        """The bridges are the pool's."""
+
+
+IDLE_MAX = 4  # bridges kept open per machine between calls
+OPENING_MAX = 4  # per machine at once: sshd drops logins at random when many come in together (MaxStartups)
+
+
 class Pool:
-    """The gateway's long-lived bridges, one per connected machine (9.1). Access is re-checked on every use."""
+    """The gateway's long-lived bridges, per connected machine (9.1). Access is re-checked on every use."""
 
     def __init__(self, env):
-        self._env, self._open, self._lock = env, {}, threading.Lock()
+        self._env, self._lock = env, threading.Lock()  # never held while a machine is being talked to
+        self._idle, self._opening = {}, {}  # machine id -> (key, sessions nobody uses), -> how many may open at once
+        self._turns = {}  # what calls take turns for -> [its lock, how many hold or want it]
+        self.streams = itertools.count(1)  # never one id twice, whichever bridge the call gets
 
     @property
     def env(self) -> BridgeEnv:
         """A callable env is re-read on each use: a Host added to the ssh config needs no gateway restart."""
         return self._env() if callable(self._env) else self._env
 
-    def session(self, entity: dict, purpose="tool") -> Session:
-        """The machine's bridge, checked for ``purpose`` on every use (5.2: the health monitor asks for stats)."""
+    def session(self, entity: dict, purpose="tool") -> PooledSession:
+        """The machine's session, checked for ``purpose`` on every use."""
         env = self.env
         why = access_refusal(entity, env.aliases, purpose)
         if why:
             raise AgentRefused(why)
         agent = entity["agent"]
         key = (agent.get("bin"), agent.get("sha256"), policy_sha256(agent.get("policy") or {}))
+        return PooledSession(self, entity, env, purpose, key)
+
+    @contextlib.contextmanager
+    def _turn(self, what):
+        if what is None:
+            yield
+            return
         with self._lock:
-            held = self._open.get(entity["id"])
-            if held and held[0] == key and not held[1].conn.broken:
-                return held[1]
-            if held:
-                held[1].close()
-            session = open_session(entity, env, purpose)
-            self._open[entity["id"]] = (key, session)
-            return session
+            turn = self._turns.setdefault(what, [threading.Lock(), 0])
+            turn[1] += 1
+        try:
+            with turn[0]:
+                yield
+        finally:
+            with self._lock:
+                turn[1] -= 1
+                if not turn[1]:
+                    del self._turns[what]
+
+    @contextlib.contextmanager
+    def _bridge(self, entity, env, purpose, key):
+        machine = entity["id"]
+        held = self._take(machine, key)
+        if held is None:
+            with self._lock:
+                opening = self._opening.setdefault(machine, threading.BoundedSemaphore(OPENING_MAX))
+            with opening:
+                held = self._take(machine, key) or open_session(entity, env, purpose)
+        try:
+            yield held
+        except RpcFailure:
+            raise  # an answer: the bridge is fine
+        except BaseException:
+            held.conn.broken = True  # its answer may still come, and must not meet the next call
+            raise
+        finally:
+            self._give(machine, key, held)
+
+    def _take(self, machine, key):
+        with self._lock:
+            kept, idle = self._idle.get(machine, (None, []))
+            live = [s for s in idle if kept == key and s.alive]
+            done = [s for s in idle if s not in live]
+            held = live.pop() if live else None
+            self._idle[machine] = (key, live)
+        for session in done:
+            session.close()
+        return held
+
+    def _give(self, machine, key, held):
+        with self._lock:
+            kept, idle = self._idle.get(machine, (None, []))
+            if held.alive and kept == key and len(idle) < IDLE_MAX:
+                idle.append(held)
+                return
+            done = [held]
+            if not held.alive:  # the others share its ssh connection
+                done += idle
+                idle.clear()
+        for session in done:
+            session.close()
 
     def close(self):
         with self._lock:
-            for _key, session in self._open.values():
-                session.close()
-            self._open.clear()
+            done = [s for _key, idle in self._idle.values() for s in idle]
+            self._idle.clear()
+        for session in done:
+            session.close()

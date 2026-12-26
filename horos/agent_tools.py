@@ -14,6 +14,7 @@ import dataclasses
 import json
 import logging
 import re
+import threading
 
 from . import agent, job_watch
 from . import teams
@@ -24,6 +25,7 @@ from .store import HorosError, Inventory, data_dir
 log = logging.getLogger("horos.agent")
 
 _state = {"inventory": None, "env": None, "pool": None, "binding": None, "watch": None}
+_pool_lock = threading.Lock()
 HANDLE_RE = re.compile(r"exec-[0-9a-f]{1,64}")
 BACKGROUND_AFTER_S = 20  # hw_exec/hw_script stop waiting here; Hermes itself gives a tool call up after 420 s
 # R2-04 P1: what a profile whose terminal is bound to a machine may still call (monitoring, no action on a machine)
@@ -62,9 +64,10 @@ def _bridge_env() -> agent.BridgeEnv:
 
 
 def _pool() -> agent.Pool:
-    if _state["pool"] is None:
-        _state["pool"] = agent.Pool(_bridge_env)  # re-read per session (9.1 monitor outlives ssh config edits)
-    return _state["pool"]
+    with _pool_lock:
+        if _state["pool"] is None:
+            _state["pool"] = agent.Pool(_bridge_env)  # re-read per session (9.1 monitor outlives ssh config edits)
+        return _state["pool"]
 
 
 def _caller(kwargs, tool):
@@ -110,8 +113,8 @@ def _run(tool, args, kwargs, method, build):
 
 
 def _job(machine, handle):
-    """A job's state, asked for as the agent whose context this runs in. Over a bridge of its own: the pool's is shared by
-    every agent, and a machine that does not answer must keep none of them waiting."""
+    """A job's state, asked for as the agent whose context this runs in. Over a bridge of its own, which can be
+    ended when the machine does not answer."""
     if (_inventory().get(machine).get("agent") or {}).get("state") == "installing":
         raise AgentError("the daemon is being upgraded")  # the next answer tells whether the job outlived it
     rec, env, who = _checked("hw_proc_poll", {"machine": machine}), _bridge_env(), _caller({}, "hw_proc_poll")
@@ -223,7 +226,7 @@ def hw_script(args, kwargs):
         params = {}
         streams = None
         if args.get("body_b64"):
-            sid = session.conn.new_stream()
+            sid = session.new_stream()
             params["body_stream"] = sid
             streams = {sid: base64.b64decode(args["body_b64"])}
         else:
@@ -259,7 +262,7 @@ def hw_write(args, kwargs):
         raise HorosError("content is required (or content_b64 for non-UTF-8 bytes)")
 
     def build(session):
-        sid = session.conn.new_stream()
+        sid = session.new_stream()
         params = {"path": args["path"], "stream": sid}
         for key in ("mode", "create_dirs", "atomic", "if_sha256"):
             if args.get(key) is not None:

@@ -393,7 +393,8 @@ def connected_status(last_beat, now, interval_s):
 
 
 class ConnectedMonitor:
-    """9.1: one bridge per connected machine (``pool`` is an agent.Pool or anything with .session(entity)).
+    """9.1: one bridge per connected machine, opened with ``pool.env`` and used by nothing else: its replies and heartbeats
+    are read by a thread of its own.
 
     Heartbeat events drive the status; every sample lands in health.json as the machine's last sample.
     A bridge that dies reconnects with the 5 s -> 5 min backoff; on reconnect ``stats.since`` fills the
@@ -441,9 +442,11 @@ class ConnectedMonitor:
             return self._view(entity)
         if not st["backoff"].due(now):
             return self._view(entity)  # still in the backoff window: keep the last stored status
+        if st["session"] is not None:
+            st["session"].close()
         st["session"] = None
         try:
-            session = self.pool.session(entity, purpose="stats")
+            session = agent.open_session(entity, self.pool.env, purpose="stats")
         except agent.BridgeDown as exc:
             st["backoff"].fail()
             lines = [ln for ln in (exc.stderr or "").splitlines() if ln.strip()]
@@ -492,7 +495,7 @@ class ConnectedMonitor:
         st = self._state.get(m)
         session = st["session"] if st and st["session"] is not None and not st["session"].conn.broken else None
         if session is None:
-            session = self.pool.session(entity, purpose="stats")
+            session = agent.open_session(entity, self.pool.env, purpose="stats")
             st = self._state.setdefault(m, self._fresh(m))
             st["session"], st["events_idx"] = session, 0
         t0 = time.monotonic()

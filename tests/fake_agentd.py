@@ -1,5 +1,6 @@
 """In-process fake horos-agentd (R2-01 8): the same framing as agentd/src/proto.rs, written independently of agent.py."""
 
+import contextlib
 import hashlib
 import json
 import socket
@@ -25,7 +26,7 @@ class FakeDaemon(threading.Thread):
     heartbeat events like agentd/src/stats.rs does.
     """
 
-    def __init__(self, sha, policy_sha=None, protocol=1, home="/home/u", ring=None, stats_interval=15):
+    def __init__(self, sha, policy_sha=None, protocol=1, home="/home/u", ring=None, stats_interval=15, on_call=None):
         super().__init__(daemon=True)
         self.sha, self.policy_sha, self.protocol, self.home = sha, policy_sha, protocol, home
         self.policy, self.requests = None, []
@@ -34,6 +35,7 @@ class FakeDaemon(threading.Thread):
         self.stats_ring = ring if ring is not None else deque(maxlen=1000)
         self.stats_interval, self.subscribed, self._w = stats_interval, False, None
         self.client_sock, self.sock = socket.socketpair()
+        self.on_call, self.gone = on_call or (lambda method: None), threading.Event()  # gone: the client hung up
 
     def client_files(self):
         return self.client_sock.makefile("rb"), self.client_sock.makefile("wb"), self.client_sock.close
@@ -163,6 +165,15 @@ class FakeDaemon(threading.Thread):
                 "stdout_bytes": 0, "stderr_bytes": 0}
 
     def run(self):
+        try:
+            self.serve()
+        finally:  # also when on_call failed: the client must see a hang-up, not wait
+            with contextlib.suppress(OSError):
+                self.sock.shutdown(socket.SHUT_RDWR)
+            self.sock.close()
+            self.gone.set()
+
+    def serve(self):
         r, w = self.sock.makefile("rb"), self.sock.makefile("wb")
         self._w = w
         while len(head := r.read(4)) == 4:
@@ -171,6 +182,7 @@ class FakeDaemon(threading.Thread):
                 continue
             req = json.loads(body[5:])
             self.requests.append(req)
+            self.on_call(req["method"])
             reply, close = self.handle(req)
             for stream, data in self.frames:
                 w.write(pack(1, stream, data))
@@ -179,4 +191,3 @@ class FakeDaemon(threading.Thread):
             w.flush()
             if close:
                 break
-        self.sock.close()

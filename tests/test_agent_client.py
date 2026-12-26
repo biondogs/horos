@@ -13,8 +13,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -220,11 +222,111 @@ class ModelCase(unittest.TestCase):
         self.assertEqual(match.methods(), ["sys.hello", "sys.ping"])
         pool = agent.Pool(rig.env())
         pool.session(entity)
-        self.assertIs(pool.session(entity), pool.session(entity))
+        pool.session(entity).call("sys.ping")
+        self.assertEqual(rig.methods(-1), ["sys.hello", "sys.set_policy", "sys.ping"], "the open bridge serves the next call")
         edited = self.inv.set_agent("m1", {"policy": {**entity["agent"]["policy"], "tools": {"hw_exec": False}}})
         pool.session(edited)
         self.assertEqual(rig.daemons[-1].policy["tools"], {"hw_exec": False})
         pool.close()
+
+    def test_calls_to_one_machine_run_at_the_same_time(self):
+        together = threading.Barrier(6)
+        rig = Rig(on_call=lambda method: method == "exec.run" and together.wait(10))  # broken unless all six are in at once
+        pool = agent.Pool(rig.env())
+        self.addCleanup(pool.close)
+        session = pool.session(self.make())
+        with ThreadPoolExecutor(6) as six:
+            got = [f.result() for f in [six.submit(session.call, "exec.run", {"argv": ["x"]}) for _ in range(6)]]
+        self.assertEqual([r.result for r in got], [{"echo": "exec.run"}] * 6)
+        self.assertEqual(len(pool._idle["m1"][1]), agent.IDLE_MAX, "only a few stay open")
+        opened = len(rig.daemons)
+        for _ in range(3):
+            session.call("sys.ping")
+        self.assertEqual(len(rig.daemons), opened, "and they are used again")
+
+    def test_a_machine_that_does_not_answer_keeps_no_other_waiting(self):
+        rig, dialing, answer = Rig(), threading.Event(), threading.Event()
+        self.addCleanup(answer.set)
+
+        def spawn(argv):
+            if "stuck-ssh" in argv:
+                dialing.set()
+                answer.wait(20)
+                raise OSError("no route")
+            return rig.spawn(argv)
+        env = dataclasses.replace(rig.env(), spawn=spawn, aliases=frozenset({ALIAS, "stuck-ssh"}))
+        pool, fine = agent.Pool(env), self.make()
+        self.addCleanup(pool.close)
+        stuck = {**fine, "id": "m2", "machine": "m2", "console": {"kinds": ["ssh"], "ssh_alias": "stuck-ssh"}}
+        with ThreadPoolExecutor(2) as two:
+            other = two.submit(pool.session, stuck)
+            self.assertTrue(dialing.wait(5))
+            reply = two.submit(lambda: pool.session(fine).call("sys.ping")).result(5)
+            answer.set()
+            self.assertIsInstance(other.exception(5), OSError)
+        self.assertEqual(reply.result, {"echo": "sys.ping"})
+
+    def overlap(self, method, one, two):
+        """Whether the two calls were ever at the daemon together."""
+        inside, met = threading.Condition(), []
+
+        def on_call(name):
+            if name == method:
+                with inside:
+                    met.append(name)
+                    inside.notify_all()
+                    seen.append(inside.wait_for(lambda: len(met) > 1, 0.4))
+                    met.pop()
+        seen, pool = [], agent.Pool(Rig(on_call=on_call).env())
+        self.addCleanup(pool.close)
+        session = pool.session(self.inv.get("m1") if any(r["machine"] == "m1" for r in self.inv.list()) else self.make())
+        with ThreadPoolExecutor(2) as both:
+            for f in [both.submit(session.call, method, p) for p in (one, two)]:
+                f.exception(10)  # each fake daemon knows only its own terminals: being asked is what counts
+        self.assertEqual((len(seen), pool._turns), (2, {}))
+        return any(seen)
+
+    def test_only_one_file_or_one_terminal_is_taken_in_turns(self):
+        edit = {"edits": [{"old": "a", "new": "b"}]}
+        self.assertFalse(self.overlap("fs.patch", {"path": "~/x/../f", **edit}, {"path": "/home/u/f", **edit}))
+        self.assertTrue(self.overlap("fs.patch", {"path": "~/f", **edit}, {"path": "~/g", **edit}))
+        self.assertFalse(self.overlap("pty.run", {"sid": "pty-1", "command": "a"}, {"sid": "pty-1", "command": "b"}))
+        self.assertTrue(self.overlap("pty.run", {"sid": "pty-1", "command": "a"}, {"sid": "pty-2", "command": "b"}))
+
+    def test_a_dead_or_interrupted_bridge_serves_no_other_call(self):
+        rig = Rig()
+        pool = agent.Pool(rig.env())
+        self.addCleanup(pool.close)
+        session = pool.session(self.make())
+        held = pool._idle["m1"][1][0]
+        held.conn.returncode = lambda: 255  # ssh ended while nobody used it
+        session.call("sys.ping")
+        self.assertEqual((len(rig.daemons), rig.daemons[0].gone.wait(5)), (2, True))
+        with mock.patch.object(agent.Connection, "_call", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            session.call("sys.ping")  # its answer may still arrive on that bridge
+        self.assertEqual(session.call("stats.since").result, {"samples": []})
+        self.assertEqual((len(rig.daemons), rig.daemons[1].gone.wait(5)), (3, True))
+
+    def test_a_new_policy_does_not_cut_off_a_running_call(self):
+        started, go_on = threading.Event(), threading.Event()
+        self.addCleanup(go_on.set)
+        rig = Rig(on_call=lambda method: method == "exec.run" and (started.set(), go_on.wait(10)))
+        pool, entity = agent.Pool(rig.env()), self.make()
+        self.addCleanup(pool.close)
+        with ThreadPoolExecutor(1) as one:
+            running = one.submit(pool.session(entity).call, "exec.run", {"argv": ["x"]})
+            self.assertTrue(started.wait(5))
+            edited = self.inv.set_agent("m1", {"policy": {**entity["agent"]["policy"], "tools": {"hw_exec": False}}})
+            pool.session(edited).call("sys.ping")
+            go_on.set()
+            self.assertEqual(running.result(5).result, {"echo": "exec.run"})
+        self.assertTrue(rig.daemons[0].gone.wait(5), "the bridge with the old policy is not kept")
+
+    def test_a_stream_number_is_never_given_twice(self):
+        pool = agent.Pool(Rig().env())
+        self.addCleanup(pool.close)
+        one, two = pool.session(self.make()), pool.session(self.inv.get("m1"))
+        self.assertEqual(len({one.new_stream(), two.new_stream(), one.new_stream()}), 3)
 
     def test_ra20_client_precheck_follows_the_presets(self):
         calls = {"stats": ("sys.ping", {}), "fs_read": ("fs.read", {"path": "/etc/hostname"}),

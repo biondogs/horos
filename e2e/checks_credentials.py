@@ -40,7 +40,7 @@ VAULT_SHA = ("from horos.cred_vault import BwResolver\nr=BwResolver('vaultwarden
 REGISTRY = ("from hermes_cli.plugins import get_plugin_manager;from tools.registry import registry\n"
             "get_plugin_manager().discover_and_load()\n"
             "print('RESULT'+json.dumps(sorted(n for n in registry.get_all_tool_names() if n.startswith('hw_'))))")
-DIRECT = ("from horos import agent,agent_tools\ns=agent_tools._pool().session(agent_tools._entity({'machine':sys.argv[1]}))\n"
+DIRECT = ("from horos import agent,agent_tools\ns=agent.open_session(agent_tools._entity({'machine':sys.argv[1]}),agent_tools._bridge_env())\n"
           "out={}\nfor label,fn in (('client',s.call),('daemon',s.conn.call)):\n    try:\n"
           "        fn('cred.ak_add',{'pubkey':sys.argv[2],'marker':'horos:e2e-direct','if_sha256':'0'*64},caller=agent.AGENT)\n"
           "        out[label]='ACCEPTED'\n    except Exception as e:\n        out[label]=getattr(e,'code',type(e).__name__)\n"

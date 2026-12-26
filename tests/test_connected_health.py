@@ -81,6 +81,21 @@ class MonitorCase(unittest.TestCase):
 
 
 class TestRA53MappingAndBackoff(MonitorCase):
+    def test_the_monitor_shares_its_bridge_with_no_command(self):
+        mon = self.monitor()
+        self.addCleanup(mon.pool.close)
+        mon.update(entity())
+        reply = mon.pool.session(entity()).call("proc.list")
+        self.assertEqual(reply.result, {"procs": []})
+        self.assertNotIn("proc.list", [r["method"] for r in self.spawns[0].requests])
+
+    def test_a_lost_bridge_is_closed_before_the_next_one_opens(self):
+        mon = self.monitor()
+        mon.update(entity())
+        mon._state["m6"]["session"].conn.broken = True
+        mon.update(entity())
+        self.assertEqual((len(self.spawns), self.spawns[0].gone.wait(5)), (2, True))
+
     def test_up_with_heartbeat_and_stats(self):
         mon = self.monitor()
         v = mon.update(entity())
