@@ -44,7 +44,10 @@ def configure(inventory=None, env=None, binding=None):
         _state["watch"] = None
     elif _state["watch"] is None:
         _state["watch"] = job_watch.JobWatch(_job, job_watch.POLL_S)
-    _state["pool"] = None
+    with _pool_lock:
+        old, _state["pool"] = _state["pool"], None
+    if old:
+        old.close()
 
 
 def _inventory() -> Inventory:
@@ -66,7 +69,8 @@ def _bridge_env() -> agent.BridgeEnv:
 def _pool() -> agent.Pool:
     with _pool_lock:
         if _state["pool"] is None:
-            _state["pool"] = agent.Pool(_bridge_env)  # re-read per session (9.1 monitor outlives ssh config edits)
+            # both are read again on each use: the pool outlives edits of the ssh config and of the record
+            _state["pool"] = agent.Pool(_bridge_env, lambda machine: _inventory().get(machine))
         return _state["pool"]
 
 

@@ -142,6 +142,11 @@ On a connected machine, seventeen agent tools (`agent_tools.py`, spec 9.2) act t
 | `hw_pty_screen` | `machine`, `sid` | rendered screen without ANSI, cursor, title and last command (pty.snapshot); read-only |
 | `hw_pty_close` | `machine`, `sid` | close a PTY session (pty.close) |
 
+**At the same time.** Calls to one machine run side by side, whichever agents make them, and a machine that does not answer
+holds up no other. Two things take turns: `hw_write` and `hw_patch` on one machine, and `hw_pty_run` in one terminal. A
+command that changes a file (`sed -i` through `hw_exec`) does not wait for `hw_patch`, and nothing caps how many commands run
+at once: `limits.max_procs` counts `hw_proc_start` jobs only.
+
 **Long commands.** `hw_exec` and `hw_script` wait 20 s. A command that still runs then goes on in the background and the call
 returns `running: true`, its output so far and a `handle` for `hw_proc_poll`, `hw_proc_read` and `hw_proc_kill`. Its time limit
 (`timeout_s`, at most the policy's `exec_timeout_s`) still applies. When it ends, Horos posts one message to the session that

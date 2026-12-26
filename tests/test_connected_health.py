@@ -8,8 +8,10 @@ import os
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -81,6 +83,28 @@ class MonitorCase(unittest.TestCase):
 
 
 class TestRA53MappingAndBackoff(MonitorCase):
+    def test_check_now_as_the_first_contact_leaves_a_subscribed_bridge(self):
+        mon = self.monitor()
+        mon.check_now(entity())
+        self.assertIn("stats.subscribe", [r["method"] for r in self.spawns[0].requests])
+
+    def test_check_now_while_the_monitor_connects_waits_for_that_bridge(self):
+        dialing, answer = threading.Event(), threading.Event()
+        self.addCleanup(answer.set)
+
+        def spawn(argv):
+            dialing.set()
+            answer.wait(10)
+            return self.spawn(argv)
+        mon = self.monitor(spawn)
+        with ThreadPoolExecutor(2) as two:
+            pump = two.submit(mon.update, entity())
+            self.assertTrue(dialing.wait(5))
+            click = two.submit(mon.check_now, entity())
+            answer.set()
+            self.assertEqual((pump.result(5)["status"], click.result(5)["status"]), ("up", "up"))
+        self.assertEqual(len(self.spawns), 1)
+
     def test_the_monitor_shares_its_bridge_with_no_command(self):
         mon = self.monitor()
         self.addCleanup(mon.pool.close)

@@ -393,8 +393,8 @@ def connected_status(last_beat, now, interval_s):
 
 
 class ConnectedMonitor:
-    """9.1: one bridge per connected machine, opened with ``pool.env`` and used by nothing else: its replies and heartbeats
-    are read by a thread of its own.
+    """9.1: one bridge per connected machine, opened by ``pool`` and used by nothing else: its replies and heartbeats are
+    read by a thread of its own.
 
     Heartbeat events drive the status; every sample lands in health.json as the machine's last sample.
     A bridge that dies reconnects with the 5 s -> 5 min backoff; on reconnect ``stats.since`` fills the
@@ -412,7 +412,7 @@ class ConnectedMonitor:
 
     def _fresh(self, machine):
         return {"machine": machine, "session": None, "events_idx": 0, "last_beat": None, "sample": None,
-                "interval_s": None, "backoff": Backoff(self.clock)}
+                "interval_s": None, "backoff": Backoff(self.clock), "lock": threading.Lock()}
 
     def _drain(self, st, now):
         conn = st["session"].conn
@@ -428,63 +428,62 @@ class ConnectedMonitor:
     def _view(self, entity):
         return view(entity, self.store.get(entity["machine"]))
 
-    def update(self, entity, now=None):
-        """One pump for one connected record: drain heartbeats, or (re)connect under the backoff."""
+    def _connect(self, entity, st, now):
+        """A subscribed bridge for ``st``. Only under its lock: the pump and Check now may both want one."""
         from . import agent
 
-        now = now if now is not None else self.clock()
-        m = entity["machine"]
-        st = self._state.get(m) or self._state.setdefault(m, self._fresh(m))
-        if st["session"] is not None and not st["session"].conn.broken:
-            self._drain(st, now)
-            status, reason = connected_status(st["last_beat"], now, st["interval_s"] or DEFAULT_STATS_INTERVAL_S)
-            self._set(m, status, now, reason, st["sample"])
-            return self._view(entity)
-        if not st["backoff"].due(now):
-            return self._view(entity)  # still in the backoff window: keep the last stored status
         if st["session"] is not None:
             st["session"].close()
-        st["session"] = None
-        try:
-            session = agent.open_session(entity, self.pool.env, purpose="stats")
-        except agent.BridgeDown as exc:
-            st["backoff"].fail()
-            lines = [ln for ln in (exc.stderr or "").splitlines() if ln.strip()]
-            reason = (lines[-1] if lines else str(exc))[:ERR_MAX]
-            # 9.1: only an ssh-level failure is down; the daemon unit stopped -> bridge exits non-255 -> degraded
-            status = "down" if exc.returncode == 255 or (exc.stderr or "").startswith("ssh:") else "degraded"
-            self._set(m, status, now, reason)
-            return self._view(entity)
-        except OSError as exc:  # ssh itself could not run: down, with its error
-            st["backoff"].fail()
-            self._set(m, "down", now, (str(exc) or type(exc).__name__)[:ERR_MAX])
-            return self._view(entity)
-        except agent.AgentError as exc:
-            st["backoff"].fail()
-            self._set(m, "degraded", now, (str(exc) or type(exc).__name__)[:ERR_MAX])
-            return self._view(entity)
-        st["session"], st["events_idx"] = session, 0
+            st["session"] = None
+        session = self.pool.open(entity, "stats")
         try:
             res = session.call("stats.subscribe", caller=agent.GATEWAY).result
-            st["interval_s"] = res.get("interval_s") or DEFAULT_STATS_INTERVAL_S
             session.conn.start_reader()  # heartbeats now arrive without a call (9.1)
             prev = st["sample"]
             if isinstance(prev, dict) and prev.get("ts") is not None:  # RA56: fill the outage gap from the ring
                 gap = session.call("stats.since", {"ts": prev["ts"]}, caller=agent.GATEWAY).result.get("samples", [])
                 if gap:
                     st["sample"] = gap[-1]
-                    self.store.record_samples(m, gap, now)
-        except (agent.AgentError, OSError) as exc:
-            st["session"].close()
-            st["session"] = None
-            st["backoff"].fail()
-            self._set(m, "degraded", now, str(exc)[:ERR_MAX])
-            return self._view(entity)
+                    self.store.record_samples(st["machine"], gap, now)
+        except BaseException:
+            session.close()
+            raise
         st["backoff"].reset()
-        st["last_beat"] = now
-        status, reason = connected_status(st["last_beat"], now, st["interval_s"])
-        self._set(m, status, now, reason, st["sample"])
-        return self._view(entity)
+        st.update(session=session, events_idx=0, last_beat=now, interval_s=res.get("interval_s") or DEFAULT_STATS_INTERVAL_S)
+
+    @staticmethod
+    def _live(st):
+        return st["session"] is not None and not st["session"].conn.broken
+
+    def update(self, entity, now=None):
+        """One pump for one connected record: drain heartbeats, or (re)connect under the backoff."""
+        from . import agent
+
+        now = now if now is not None else self.clock()
+        m = entity["machine"]
+        st = self._state.setdefault(m, self._fresh(m))
+        with st["lock"]:
+            if self._live(st):
+                self._drain(st, now)
+            elif not st["backoff"].due(now):
+                return self._view(entity)  # still in the backoff window: keep the last stored status
+            else:
+                try:
+                    self._connect(entity, st, now)
+                except agent.BridgeDown as exc:
+                    st["backoff"].fail()
+                    lines = [ln for ln in (exc.stderr or "").splitlines() if ln.strip()]
+                    # 9.1: only ssh failing, or not running at all, is down; the daemon unit stopped -> bridge exits non-255
+                    ssh = exc.returncode == 255 or (exc.stderr or "").startswith("ssh:") or isinstance(exc.__cause__, OSError)
+                    self._set(m, "down" if ssh else "degraded", now, (lines[-1] if lines else str(exc))[:ERR_MAX])
+                    return self._view(entity)
+                except (agent.AgentError, OSError) as exc:
+                    st["backoff"].fail()
+                    self._set(m, "degraded", now, (str(exc) or type(exc).__name__)[:ERR_MAX])
+                    return self._view(entity)
+            status, reason = connected_status(st["last_beat"], now, st["interval_s"])
+            self._set(m, status, now, reason, st["sample"])
+            return self._view(entity)
 
     def check_now(self, entity):
         """9.1: Check now on a connected machine = sys.ping + stats.current, through the live bridge."""
@@ -492,12 +491,11 @@ class ConnectedMonitor:
 
         now = self.clock()
         m = entity["machine"]
-        st = self._state.get(m)
-        session = st["session"] if st and st["session"] is not None and not st["session"].conn.broken else None
-        if session is None:
-            session = agent.open_session(entity, self.pool.env, purpose="stats")
-            st = self._state.setdefault(m, self._fresh(m))
-            st["session"], st["events_idx"] = session, 0
+        st = self._state.setdefault(m, self._fresh(m))
+        with st["lock"]:
+            if not self._live(st):
+                self._connect(entity, st, now)
+            session = st["session"]
         t0 = time.monotonic()
         session.call("sys.ping", caller=agent.GATEWAY)
         latency = round((time.monotonic() - t0) * 1000)

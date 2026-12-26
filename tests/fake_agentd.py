@@ -26,9 +26,11 @@ class FakeDaemon(threading.Thread):
     heartbeat events like agentd/src/stats.rs does.
     """
 
-    def __init__(self, sha, policy_sha=None, protocol=1, home="/home/u", ring=None, stats_interval=15, on_call=None):
+    def __init__(self, sha, policy_sha=None, protocol=1, home="/home/u", ring=None, stats_interval=15, on_call=None,
+                 machine=None):
         super().__init__(daemon=True)
-        self.sha, self.policy_sha, self.protocol, self.home = sha, policy_sha, protocol, home
+        self.sha, self.protocol, self.home = sha, protocol, home
+        self.machine = {"policy_sha": policy_sha, "pushed": []} if machine is None else machine  # one policy, all its bridges
         self.policy, self.requests = None, []
         self.procs, self.ptys = {}, {}
         self.frames = []
@@ -54,10 +56,11 @@ class FakeDaemon(threading.Thread):
             return {"error": err}, True
         if method == "sys.hello":
             return {"result": {"protocol": 1, "build": "fake", "sha256": self.sha, "host": "h", "user": "u",
-                               "uid": 1000, "home": self.home, "caps": [], "policy_sha256": self.policy_sha}}, False
+                               "uid": 1000, "home": self.home, "caps": [], "policy_sha256": self.machine["policy_sha"]}}, False
         if method == "sys.set_policy":
-            self.policy, self.policy_sha = params["policy"], canonical_sha(params["policy"])
-            return {"result": {"sha256": self.policy_sha}}, False
+            self.policy, self.machine["policy_sha"] = params["policy"], canonical_sha(params["policy"])
+            self.machine["pushed"].append(params["policy"])
+            return {"result": {"sha256": self.machine["policy_sha"]}}, False
         if method.startswith(("proc.", "pty.")):
             return self.proc_pty(method, params)
         if method == "stats.current":
