@@ -477,6 +477,8 @@ class ConnectedMonitor:
                     ssh = exc.returncode == 255 or (exc.stderr or "").startswith("ssh:") or isinstance(exc.__cause__, OSError)
                     self._set(m, "down" if ssh else "degraded", now, (lines[-1] if lines else str(exc))[:ERR_MAX])
                     return self._view(entity)
+                except HorosError:
+                    return self._view(entity)  # removed from the inventory meanwhile
                 except (agent.AgentError, OSError) as exc:
                     st["backoff"].fail()
                     self._set(m, "degraded", now, (str(exc) or type(exc).__name__)[:ERR_MAX])

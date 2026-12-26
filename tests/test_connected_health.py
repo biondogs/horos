@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from horos import agent, health, report  # noqa: E402
 from horos.agent_policy import preset_policy  # noqa: E402
-from horos.store import Inventory  # noqa: E402
+from horos.store import HorosError, Inventory  # noqa: E402
 from fake_agentd import FakeDaemon  # noqa: E402
 
 SHA = "ab" * 32
@@ -92,6 +92,14 @@ class TestRA53MappingAndBackoff(MonitorCase):
         self.assertEqual(mon.update(entity())["status"], "up")
         self.assertEqual(self.spawns[-1].machine["pushed"], [new["agent"]["policy"]])
         self.assertTrue(self.spawns[0].gone.wait(5))
+
+    def test_a_machine_removed_while_the_monitor_connects_ends_no_pass(self):
+        def gone(machine):
+            raise HorosError(f"unknown machine: {machine!r}")
+        mon = self.monitor()
+        mon.pool = agent.Pool(mon.pool.env, gone)
+        mon.update(entity())
+        self.assertNotIn("m6", self.store.load())
 
     def test_a_daemon_that_stops_answering_does_not_hold_the_monitor(self):
         go_on = threading.Event()

@@ -23,7 +23,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import horos  # noqa: E402
 from horos import terminal_backend  # noqa: E402
-from horos.agent import AgentRefused, Reply, RpcFailure  # noqa: E402
+from horos.agent import AgentRefused, FrameError, Reply, RpcFailure  # noqa: E402
 from tests.activated import activate  # noqa: E402
 
 HERMES = Path(os.environ.get("HERMES_AGENT_SRC") or Path.home() / ".hermes" / "hermes-agent")
@@ -141,12 +141,16 @@ class TerminalBoundary(unittest.TestCase):
                 return self
 
         def call(method, params, **kwargs):
-            if method == "exec.script":
+            if method == "exec.script" and not isinstance(ended, FrameError):
                 return Reply({"running": True, "handle": "exec-abc"}, {})
             raise ended
 
-        for ended, code, words in ((AgentRefused("machine is frozen"), terminal_backend.UNKNOWN_EXIT, "may run on until its time limit"),
-                                   (RpcFailure("timeout", "killed"), terminal_backend.NOT_RUN_EXIT, "Horos refused this command")):
+        lost = terminal_backend.UNKNOWN_EXIT
+        for ended, code, words in ((AgentRefused("machine is frozen"), lost, "may run on until its time limit"),
+                                   (RpcFailure("not_found", "no such proc"), lost, "restart or upgrade of the helper"),
+                                   (KeyError("running"), lost, "It was started"),
+                                   (FrameError("connection closed before the reply"), lost, "It was started"),
+                                   (RpcFailure("timeout", "killed"), terminal_backend.TIMED_OUT_EXIT, "at its time limit")):
             sdk = SimpleNamespace(ScriptBackend=Backend, TerminalEnvironmentProvider=object)
             with self.subTest(ended=ended), mock.patch.dict(sys.modules, {"hermes_sdk.terminal": sdk}):
                 session = mock.Mock(hello={"caps": ["exec.background"]})
@@ -156,7 +160,9 @@ class TerminalBoundary(unittest.TestCase):
                     proc = env.start(SimpleNamespace(script="sleep 5", login=False, timeout=5, stdin=None))
                     with proc.stdout:
                         self.assertEqual(proc.wait(5), code)
-                        self.assertIn(words, proc.stdout.read())
+                        said = proc.stdout.read()
+                    self.assertIn(words, said)
+                    self.assertNotIn("refused", said)
 
     def test_kill_before_handle_arrives_and_legacy_no_op(self):
         class Backend:

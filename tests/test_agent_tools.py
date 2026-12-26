@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -143,6 +144,12 @@ class ToolsCase(unittest.TestCase):
         self.assertIn("samples", out)
 
     # RA34 ------------------------------------------------------------------
+    def test_a_command_whose_answer_is_lost_is_not_called_failed(self):
+        for lost in (agent.FrameError("connection closed before the reply"), BrokenPipeError("broken pipe")):
+            with unittest.mock.patch.object(agent_tools, "_run", side_effect=lost):
+                said = json.loads(agent_tools.hw_exec({"machine": "m1", "argv": ["true"]}))["error"]
+            self.assertIn("may have run", said)
+
     def test_ra34_hw_exec(self):
         self.make("m1")
         out = self.call("hw_exec", {"machine": "m1", "argv": ["ls", "-la", "a b"], "cwd": "/tmp",

@@ -445,7 +445,7 @@ class Session:
         except RpcFailure:
             raise
         except (AgentError, OSError, ValueError) as exc:
-            raise BridgeDown(f"no answer to {method}: {exc}") from exc
+            raise BridgeDown(f"no answer to {method}: {exc}") from None  # the daemon, not ssh
         finally:
             late.cancel()
 
@@ -562,7 +562,11 @@ class Pool:
         record's policy in force, so a record edited meanwhile is opened again: only a new bridge puts its policy back."""
         while True:
             env = self.env
-            held = within(ANSWER_S, env.spawn, lambda spawn: open_session(entity, replace(env, spawn=spawn), purpose))
+            try:
+                held = within(ANSWER_S, env.spawn, lambda spawn: open_session(entity, replace(env, spawn=spawn), purpose))
+            except BaseException:
+                self._use(entity["id"], None)  # it may have put its policy in force first: the next call must open again
+                raise
             held.entity, held.key = entity, _bridge_key(entity)
             try:
                 entity = self._now(entity)
@@ -594,13 +598,16 @@ class Pool:
                 turn = self._turns.setdefault(what, Turn())
                 turn.wanted += 1
             left = turn.since + ANSWER_S - time.monotonic()
-            if turn.lock.acquire(timeout=max(left, 0.01) if hangs else -1):
-                break
+            got = turn.lock.acquire(timeout=max(left, 0.01) if hangs else -1)
             with self._lock:
+                if got and self._turns.get(what) is turn:
+                    turn.since = time.monotonic()
+                    break
+                if got:  # taken from its holder before it came back: others are past it
+                    turn.lock.release()
                 self._leave(what, turn)
                 if time.monotonic() - turn.since >= ANSWER_S and self._turns.get(what) is turn:
                     del self._turns[what]
-        turn.since = time.monotonic()
         try:
             yield
         finally:

@@ -358,6 +358,59 @@ class ModelCase(unittest.TestCase):
         self.assertEqual(rig.machine["pushed"][-1], new["agent"]["policy"])
         self.assertEqual(session.policy, new["agent"]["policy"])
 
+    def test_a_policy_repair_that_fails_is_made_by_the_next_call(self):
+        rig, pool, entity = self.recorded(on_call=lambda method: method == "sys.hello" and changes and changes.pop()())
+        spawn, fails, changes = rig.spawn, [], []
+
+        def edited():
+            pool.session(self.narrowed(entity)).call("sys.ping")  # in force, with an open bridge
+            fails.append(1)
+
+        def flaky(argv):
+            if fails and fails.pop():
+                raise OSError("no route")
+            return spawn(argv)
+        pool._env = dataclasses.replace(rig.env(), spawn=flaky)
+        changes.append(edited)
+        with self.assertRaises(agent.BridgeDown):
+            pool.session(entity)
+        new = self.inv.get("m1")
+        self.assertEqual(rig.machine["pushed"][-1], entity["agent"]["policy"], "the old policy went out last")
+        pool.session(new).call("sys.ping")
+        self.assertEqual(rig.machine["pushed"][-1], new["agent"]["policy"])
+
+    def test_a_turn_taken_from_its_holder_is_not_handed_on(self):
+        pool, what = agent.Pool(Rig().env()), ("m1", "files")
+        first, second, third = (threading.Event() for _ in range(3))
+        held, came = threading.Event(), threading.Event()
+
+        def hold(mine, leave):
+            with pool._turn(what, hangs=True):
+                mine.set()
+                leave.wait(10)
+        for e in (first, second, third):
+            self.addCleanup(e.set)
+        with ThreadPoolExecutor(3) as three:
+            three.submit(hold, held, first)
+            self.assertTrue(held.wait(5))
+            three.submit(hold, came, third)
+            old = pool._turns[what]
+            while old.wanted < 2:
+                time.sleep(0.001)
+            with pool._lock:
+                del pool._turns[what]  # what a waiter does once the holder is taken for stuck
+            now = threading.Event()
+            three.submit(hold, now, second)
+            self.assertTrue(now.wait(5))
+            first.set()  # the first holder comes back, and its lock goes to the one still waiting there
+            while pool._turns[what].wanted < 2 and not came.is_set():
+                time.sleep(0.001)
+            self.assertFalse(came.is_set(), "two hold the turn")
+            second.set()
+            self.assertTrue(came.wait(5))
+            third.set()
+        self.assertEqual(pool._turns, {})
+
     def test_a_bridge_opened_for_a_machine_removed_meanwhile_is_closed(self):
         rig, entity = Rig(), self.make()
         for record, error in ((mock.Mock(side_effect=HorosError("unknown machine")), HorosError),

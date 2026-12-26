@@ -133,7 +133,10 @@ def _run_command(tool, args, kwargs, method, build):
             params["background_after_s"] = BACKGROUND_AFTER_S
         return params, streams
 
-    result, _ = _run(tool, args, kwargs, method, with_limit)
+    try:
+        result, _ = _run(tool, args, kwargs, method, with_limit)
+    except (agent.FrameError, OSError) as exc:
+        raise AgentError(f"{exc}. The command was sent and may have run: check before you run it again") from exc
     if not result.get("running"):
         return result
     if not HANDLE_RE.fullmatch(str(result.get("handle"))):

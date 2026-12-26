@@ -143,7 +143,8 @@ On a connected machine, seventeen agent tools (`agent_tools.py`, spec 9.2) act t
 | `hw_pty_close` | `machine`, `sid` | close a PTY session (pty.close) |
 
 **At the same time.** Calls to one machine run side by side, whichever agents make them, and a machine that does not answer
-holds up no other. Two things take turns: `hw_write` and `hw_patch` on one machine, and `hw_pty_run` in one terminal. A
+holds up no other. Two things take turns: `hw_write` and `hw_patch` on one machine, and `hw_pty_run` in one terminal. A file
+change that takes longer than 15 s is no longer waited for; `if_sha256` guards an edit that must not meet another. A
 command that changes a file (`sed -i` through `hw_exec`) does not wait for `hw_patch`, and nothing caps how many commands run
 at once: `limits.max_procs` counts `hw_proc_start` jobs only.
 

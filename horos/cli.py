@@ -53,15 +53,18 @@ def agent_policy_view(rec) -> dict:
             "differs": bool(policy) and policy != default}
 
 
-def push_policy(inv, machine, policy, env) -> tuple:
-    """6: the daemon re-checks policy.json; push sys.set_policy over a bridge when the machine is connected,
-    else store only (the next handshake pushes a stale policy anyway, 8.2)."""
+def _open(inv, rec, env, purpose):
+    return agent_mod.Pool(agent_mod.BridgeEnv(env.cfg, env.aliases, spawn=env.spawn), inv.get).open(rec, purpose)
+
+
+def push_policy(inv, machine, env) -> tuple:
+    """6: opening a bridge puts the stored policy in force. Store only when the machine is not connected (the next handshake
+    pushes a stale policy anyway, 8.2)."""
     rec = inv.get(machine)
     if rec["contact"] != CONNECTED:
         return False, None
     try:
-        with agent_mod.open_session(rec, agent_mod.BridgeEnv(env.cfg, env.aliases, spawn=env.spawn), "tool") as s:
-            s.call("sys.set_policy", {"policy": policy}, caller=agent_mod.GATEWAY)
+        _open(inv, rec, env, "tool").close()
         return True, None
     except agent_mod.AgentRefused:
         return False, None  # frozen or otherwise without access: stored; the next handshake pushes
@@ -75,7 +78,7 @@ def agent_policy_set(inv, machine, env, policy=None, preset=None) -> dict:
         raise agent_policy_mod.PolicyError("give exactly one of policy or preset")
     policy = agent_policy_mod.preset_named(preset) if preset else agent_policy_mod.validate_policy(policy)
     inv.set_agent(machine, {"policy": policy})
-    pushed, error = push_policy(inv, machine, policy, env)
+    pushed, error = push_policy(inv, machine, env)
     out = {"saved": True, "pushed": pushed, "preset": policy["preset"], "policy": policy,
            "differs": policy != agent_policy_mod.preset_for(inv.get(machine))}
     return out if error is None else {**out, "error": error}
@@ -85,33 +88,26 @@ def agent_log_tail(inv, machine, env, lines) -> list:
     """R2-04 P1: the daemon log tail (sys.log_tail, operator caller), shared by GET log and hw agent log."""
     if not 1 <= lines <= 500:
         raise ValueError("lines must be between 1 and 500")
-    rec = inv.get(machine)
-    with agent_mod.open_session(rec, agent_mod.BridgeEnv(env.cfg, env.aliases, spawn=env.spawn), "stats") as s:
-        reply = s.call("sys.log_tail", {"lines": lines},
-                       caller={"kind": "operator", "profile": "", "session": "", "tool": "agent_log"})
+    with _open(inv, inv.get(machine), env, "stats") as s:
+        reply = s.ask("sys.log_tail", {"lines": lines},
+                      caller={"kind": "operator", "profile": "", "session": "", "tool": "agent_log"})
     return reply.result.get("entries", [])
 
 
 def agent_jobs(inv, machine, env) -> dict:
     """What runs under the machine's daemon: background jobs and open terminals, shared by hw agent jobs, the upgrade and
     uninstall confirms and GET jobs. A policy that turns a group off also hides it: ``hidden`` names those."""
-    rec = inv.get(machine)
-    who = {"kind": "operator", "profile": "", "session": "", "tool": "agent_jobs"}
-
-    def ask(spawn):
-        out = {"jobs": [], "terminals": [], "hidden": []}
-        with agent_mod.open_session(rec, agent_mod.BridgeEnv(env.cfg, env.aliases, spawn=spawn), "stats") as s:
-            for key, method, field in (("jobs", "proc.list", "procs"), ("terminals", "pty.list", "sessions")):
-                try:
-                    out[key] = s.call(method, caller=who).result[field]
-                except agent_mod.RpcFailure as exc:
-                    if exc.code != "policy_denied":
-                        raise
-                    out["hidden"].append(key)
-        out["terminals"] = [t for t in out["terminals"] if t.get("alive")]
-        return out
-
-    return agent_mod.within(agent_mod.ANSWER_S, env.spawn, ask)
+    who, out = {"kind": "operator", "profile": "", "session": "", "tool": "agent_jobs"}, {"jobs": [], "terminals": [], "hidden": []}
+    with _open(inv, inv.get(machine), env, "stats") as s:
+        for key, method, field in (("jobs", "proc.list", "procs"), ("terminals", "pty.list", "sessions")):
+            try:
+                out[key] = s.ask(method, caller=who).result[field]
+            except agent_mod.RpcFailure as exc:
+                if exc.code != "policy_denied":
+                    raise
+                out["hidden"].append(key)
+    out["terminals"] = [t for t in out["terminals"] if t.get("alive")]
+    return out
 
 
 def job_label(job) -> str:

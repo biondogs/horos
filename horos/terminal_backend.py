@@ -28,6 +28,7 @@ from .store import HorosError
 
 NAME = "horos"
 NOT_RUN_EXIT = 126  # the command never ran: refused by Horos or the bridge failed
+TIMED_OUT_EXIT = 124
 UNKNOWN_EXIT = 125  # it was started, and Horos lost sight of it
 MAX_TIMEOUT_S = 86_400
 HAND_OVER_S = 2  # a job can be killed, but its output stays on the machine for a while: quick commands leave none
@@ -84,9 +85,10 @@ def refused_text(machine, exc):
 
 
 def lost_text(machine, exc):
-    return (f"[Horos can no longer follow this command on {machine}: {exc}. It was started and may run on until its time "
-            "limit; its output and exit code are unknown. Do not start it again or reach the machine another way; tell the "
-            "operator.]")
+    state = ("its helper no longer knows it, and a restart or upgrade of the helper ends what runs"
+             if getattr(exc, "code", None) == "not_found" else "it may run on until its time limit")
+    return (f"[Horos can no longer follow this command on {machine}: {exc}. It was started; {state}. Its output and exit code "
+            "are unknown. Do not start it again or reach the machine another way; tell the operator.]")
 
 
 def _session(machine):
@@ -188,13 +190,16 @@ def provider(machine_of):
                         params["stdin"] = request.stdin
                     if "exec.background" in session.hello.get("caps", ()):
                         params["background_after_s"] = HAND_OVER_S
-                    r = session.call("exec.script", params, caller=caller).result
+                    try:
+                        r = session.call("exec.script", params, caller=caller).result
+                    except (agent.FrameError, OSError) as exc:  # it was sent
+                        return lost_text(self.machine, exc), UNKNOWN_EXIT
                     if r.get("running"):
                         try:
                             r = _finish(session, r["handle"], caller, cancel)
-                        except (AgentError, HorosError, OSError) as exc:
+                        except Exception as exc:  # noqa: BLE001 - whatever it is, the command was started
                             if getattr(exc, "code", None) == "timeout":
-                                raise
+                                return f"[{self.machine} ended this command at its time limit: {exc}]", TIMED_OUT_EXIT
                             return lost_text(self.machine, exc), UNKNOWN_EXIT
                 except (AgentError, HorosError) as exc:
                     return refused_text(self.machine, exc), NOT_RUN_EXIT
