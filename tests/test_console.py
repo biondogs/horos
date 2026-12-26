@@ -242,6 +242,13 @@ class C2Auth(Env):
                 with self.subTest(principal=principal, path=path):
                     self._refused(c.post(path, json=body, headers={"X-Test-Principal": principal}))
 
+    def test_the_machine_list_shows_operator_details_to_a_signed_in_person_only(self):
+        def alias(user):
+            rows = self.client(user).get("/api/plugins/horos/entities").json()["entities"]
+            return next(e["ssh_alias"] for e in rows if e["id"] == "box-a")
+        self.assertTrue(alias("alice"))
+        self.assertIsNone(alias("deployment"))
+
     def test_a_bearer_with_another_gateways_cookie_is_refused(self):
         c = self.client(user=None)
         c.cookies.set("hermes_session_at_0a1b2c3d4e5f6071", "planted")

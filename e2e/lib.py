@@ -183,7 +183,7 @@ class HermesContainer:
     def _enable_plugin(self):
         """`hermes plugins enable horos`. A refusal is recorded (enable_error) and the smoke check fails on it; the
         plugin stays disabled unless HOROS_E2E_ENABLE_FALLBACK=1 lists it in plugins.enabled to run the other suites."""
-        rc, out, err = self.exec(["hermes", "plugins", "enable", "horos"])
+        rc, out, err = self.exec(["hermes", "plugins", "enable", "horos"], timeout=600)  # Hermes re-locks its packages over the network
         if rc == 0:
             self.enable_via = "cli"
         else:
