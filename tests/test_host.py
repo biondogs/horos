@@ -120,8 +120,8 @@ class Profile(Base):
         (self.root / "profiles").mkdir()
         self.home("link").symlink_to(far)
         (far.parent.parent / "config.yaml").touch()
-        self.serve("custom", home=self.home("link") / ".." / "other")  # ".." after a link leaves from its target
-        self.assertEqual(host.profile(), "other")
+        self.serve("custom", home=self.home("link") / ".." / "..")  # ".." after a link leaves from its target: far, not the root
+        self.assertEqual(host.profile(), "")
         native = far / ".hermes"  # below a folder that looks like another Hermes home's profile
         self.env(HOME=str(self.root.parent), HERMES_HOME=str(self.root))
         self.serve("custom", home=native / "elsewhere")
