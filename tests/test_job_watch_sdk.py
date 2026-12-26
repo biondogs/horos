@@ -71,6 +71,26 @@ class Watching(unittest.TestCase):
         with self.watch._lock:
             return [handle for _machine, handle in self.watch._jobs]
 
+    def test_a_message_that_meets_a_plugin_reload_waits_for_a_live_session(self):
+        old, new = Session("s1", "chat-1"), Session("any", "chat-9")
+        refused = queue.Queue()
+
+        def gone(text):
+            refused.put(text)
+            raise RuntimeError("plugin activation has been disposed")
+        old.inject = gone
+        self.states["h1"] = ENDED
+        with mock.patch.object(job_watch, "latest_session", None):
+            self.assertTrue(self.start(old, "h1", turn="turn-1"))
+            refused.get(timeout=WAIT)
+            refused.get(timeout=WAIT)  # asked again, not dropped
+            job_watch.latest_session = new
+            text, turn = new.injected.get(timeout=WAIT)
+        self.assertIn("ended with exit code 0", text)
+        self.assertEqual(turn, "turn-1")  # still the conversation that started it
+        self.watch._thread.join(WAIT)
+        self.assertEqual((self.watched(), new.injected.qsize(), self.asked.qsize()), ([], 0, 1))
+
     def test_each_session_gets_its_own_message_from_inside_its_call_context(self):
         one, two = Session("s1", "chat-1"), Session("s2", "chat-2")
         self.assertTrue(self.start(one, "exec-1", turn="turn-1"))
@@ -123,19 +143,31 @@ class Watching(unittest.TestCase):
         self.assertIn("allow_gateway_injection", logs.output[0])
 
     def test_an_inject_that_raises_leaves_the_other_watches_running(self):
+        tried = queue.Queue()
+
         class Gone(Session):
             def inject(self, text):
+                tried.put(text)
                 raise RuntimeError("plugin disposed")
 
         one, two = Gone("s1"), Session("s2")
-        with self.assertLogs("horos.agent", "ERROR"):
-            self.start(one, "exec-1")
-            self.start(two, "exec-2")
+        self.start(one, "exec-1")
+        self.start(two, "exec-2")
+        self.states["exec-1"] = ENDED
+        tried.get(timeout=WAIT)
+        self.states["exec-2"] = ENDED
+        self.assertIn("exec-2", two.injected.get(timeout=WAIT)[0])
+
+    def test_a_message_nobody_takes_for_a_day_is_given_up_and_logged(self):
+        session = Session("s1")
+        session.inject = mock.Mock(side_effect=RuntimeError("plugin disposed"))
+        with mock.patch.object(job_watch, "GIVE_UP_S", 0), self.assertLogs("horos.agent", "WARNING") as logs:
+            self.start(session, "exec-1")
+            thread = self.watch._thread
             self.states["exec-1"] = ENDED
-            while "exec-1" in self.watched():
-                self.asked.get(timeout=WAIT)
-            self.states["exec-2"] = ENDED
-            self.assertIn("exec-2", two.injected.get(timeout=WAIT)[0])
+            thread.join(WAIT)
+        self.assertIn("no session could be told", logs.output[0])
+        self.assertEqual(self.watched(), [])
 
 
 if __name__ == "__main__":

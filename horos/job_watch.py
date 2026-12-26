@@ -3,7 +3,7 @@
 The gateway polls the jobs it handed out, in the context of the call that started each one, so access, team and profile
 are checked as that agent's own and the message goes to that call's session. The message names the machine, the result and
 the handle, never text the machine chose (output, error messages): it becomes input to the agent. Watches live in memory:
-after a gateway restart the job and its handle remain, only the message is lost.
+after a gateway restart, or an update of Horos inside a running one, the job and its handle remain, only the message is lost.
 """
 
 from __future__ import annotations
@@ -33,6 +33,11 @@ current_session: contextvars.ContextVar[SessionService | None] = contextvars.Con
                                                                                         default=None)
 
 
+# The session of the last tool call Hermes proposed. inject() reaches the conversation of the calling context, so this one
+# delivers for a job whose own session ended with a plugin reload.
+latest_session: SessionService | None = None
+
+
 def _conversation(session) -> str:
     """What makes two calls the same conversation: the gateway's route key, else the session id."""
     return session.key or session.session_id
@@ -60,6 +65,7 @@ class Watch:
     context: contextvars.Context
     since: float = field(default_factory=time.monotonic)
     backoff: Backoff = field(default_factory=Backoff)
+    news: str | None = None  # set once the end is known, until a session has been told
 
 
 class JobWatch:
@@ -104,29 +110,47 @@ class JobWatch:
                 job.context.run(self._check, key, job)
 
     def _check(self, key, job):
-        try:
-            what = self._news(key, job)
-        except Exception as exc:  # noqa: BLE001 - whatever it was, the job goes on without it: ask again, less often
-            log.debug("horos: %s on %s could not be checked", key[1], key[0], exc_info=True)
-            job.backoff.fail()
-            if time.monotonic() - job.since < GIVE_UP_S:
-                return
-            what = f"could not be checked for a day ({type(exc).__name__}). Its handle is {key[1]!r}."
-        if what is None:
-            job.backoff.reset()
-            return
+        overdue = time.monotonic() - job.since >= GIVE_UP_S
+        if job.news is None:
+            try:
+                job.news = self._news(key, job)
+            except Exception as exc:  # noqa: BLE001 - whatever it was, the job goes on without it: ask again, less often
+                log.debug("horos: %s on %s could not be checked", key[1], key[0], exc_info=True)
+                job.backoff.fail()
+                if not overdue:
+                    return
+                job.news = f"could not be checked for a day ({type(exc).__name__}). Its handle is {key[1]!r}."
+            else:
+                job.backoff.reset()
+                if job.news is None:
+                    return
         with self._lock:
             if self._jobs.pop(key, None) is None:
                 return
-        try:
-            # inject() reaches the session of the calling context, so this must stay inside job.context
-            taken = job.session.inject(f"[system] The {job.tool} command on {key[0]} {what}")
-        except Exception:  # noqa: BLE001 - Hermes' side; the watch of the other jobs goes on
-            log.exception("horos: posting that %s on %s ended failed", key[1], key[0])
+        if self._tell(key, job):
             return
-        if not taken:
-            log.warning("horos: Hermes did not take the message that %s on %s ended (gateway sessions need "
-                        "plugins.entries.horos.allow_gateway_injection: true)", key[1], key[0])
+        if overdue:
+            log.warning("horos: no session could be told that %s on %s ended", key[1], key[0])
+            return
+        job.backoff.fail()
+        with self._lock:
+            self._jobs.setdefault(key, job)
+
+    def _tell(self, key, job) -> bool:
+        """Runs in job.context, which decides the conversation inject() reaches. False when no session took the question."""
+        for session in (job.session, latest_session):
+            if session is None:
+                continue
+            try:
+                taken = session.inject(f"[system] The {job.tool} command on {key[0]} {job.news}")
+            except Exception:  # noqa: BLE001 - this session went with a plugin reload; the next may be alive
+                log.debug("horos: a session refused the end of %s on %s", key[1], key[0], exc_info=True)
+                continue
+            if not taken:
+                log.warning("horos: Hermes did not take the message that %s on %s ended (gateway sessions need "
+                            "plugins.entries.horos.allow_gateway_injection: true)", key[1], key[0])
+            return True
+        return False
 
     def _news(self, key, job):
         """What to tell the session, None while the job runs. Raises when the machine could not be asked."""

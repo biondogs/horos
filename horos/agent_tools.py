@@ -32,13 +32,16 @@ BOUND_ALLOWED = frozenset({"hw_stats"})
 
 def configure(inventory=None, env=None, binding=None):
     """Wire the inventory, the bridge env and the calling profile's terminal binding (``binding()`` -> machine or "").
-    No arguments resets the binding (unbound) and forgets the watched jobs."""
+    No arguments resets the binding (unbound) and forgets the watched jobs; a plugin reload keeps them."""
     if inventory is not None:
         _state["inventory"] = inventory
     if env is not None:
         _state["env"] = env
     _state["binding"] = binding
-    _state["watch"] = job_watch.JobWatch(_job, job_watch.POLL_S)
+    if inventory is None and env is None and binding is None:
+        _state["watch"] = None
+    elif _state["watch"] is None:
+        _state["watch"] = job_watch.JobWatch(_job, job_watch.POLL_S)
     _state["pool"] = None
 
 

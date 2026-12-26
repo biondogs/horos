@@ -15,12 +15,12 @@ from horos.agent_policy import PolicyDenied, check_policy, preset_policy  # noqa
 
 
 @contextlib.contextmanager
-def hermes_with_profile(name, process=None, pinned=None):
+def hermes_with_profile(name, process=None, pinned=None, role="cli"):
     """Hermes serving profile ``name`` (None: a home that is no profile) from a process started for ``process``."""
     def home(profile):
         return "/h/profiles/" + profile if profile else str(Path.home() / ".hermes" / "elsewhere")
     env = {"HERMES_HOME": home(process or name), "HERMES_PROFILE_NAME": pinned or "", "HERMES_PROFILE": ""}
-    with FakeServices(profile=name or "custom", profile_home=home(name)) as services, mock.patch.dict(os.environ, env):
+    with FakeServices(profile=name or "custom", profile_home=home(name), process_role=role) as services, mock.patch.dict(os.environ, env):
         host.bind(services.to_services())
         try:
             yield
@@ -44,6 +44,8 @@ class CallerFromKwargs(unittest.TestCase):
     def test_a_launcher_pin_names_the_profile_unless_another_profile_is_served(self):
         with hermes_with_profile("home-owner", pinned="kanban-worker"):
             self.assertEqual(agent.hermes_profile(), "kanban-worker")
+        with hermes_with_profile("home-owner", pinned="kanban-worker", role="gateway"):
+            self.assertEqual(agent.hermes_profile(), "home-owner")   # a gateway serves it, whatever its environment says
         with hermes_with_profile("home-owner", process="launcher", pinned="kanban-worker"):
             self.assertEqual(agent.hermes_profile(), "home-owner")   # the served profile, not the launcher's pin
 

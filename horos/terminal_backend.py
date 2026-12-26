@@ -29,6 +29,7 @@ from .store import HorosError
 NAME = "horos"
 NOT_RUN_EXIT = 126  # the command never ran: refused by Horos or the bridge failed
 MAX_TIMEOUT_S = 86_400
+HAND_OVER_S = 2  # a job can be killed, but its output stays on the machine for a while: quick commands leave none
 _EVAL_PREFIX = 'eval "$(printf %s '
 _EVAL_SUFFIX = ' | base64 -d)"'
 
@@ -131,7 +132,10 @@ class _Environment:
 
     def execute(self, command: str, cwd: str = "", **kw):
         # Hermes decides whether to prepend its sudo password *before* ScriptBackend.prepare.
-        encoded = base64.b64encode(command.encode()).decode("ascii")
+        try:
+            encoded = base64.b64encode(command.encode()).decode("ascii")
+        except UnicodeEncodeError:
+            return {"output": refused_text(self.machine, "the command is not valid text"), "returncode": NOT_RUN_EXIT}
         return self._inner.execute(f"{_EVAL_PREFIX}{encoded}{_EVAL_SUFFIX}", cwd, **kw)
 
     def fetch_file(self, remote_path: str, local_dest: str | Path, *, max_bytes: int) -> None:
@@ -176,7 +180,7 @@ def provider(machine_of):
                     if request.stdin is not None:
                         params["stdin"] = request.stdin
                     if "exec.background" in session.hello.get("caps", ()):
-                        params["background_after_s"] = 0.1
+                        params["background_after_s"] = HAND_OVER_S
                     r = session.call("exec.script", params, caller=caller).result
                     if r.get("running"):
                         r = _finish(session, r["handle"], caller, cancel)

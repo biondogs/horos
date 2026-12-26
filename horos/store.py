@@ -50,7 +50,21 @@ NOTES_MAX = 4096  # R2-04 T1: machine notes, plain text for agents and the page
 NOTES_BAD = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # control chars other than newline and tab
 
 
-_load = yaml.safe_load
+class _Loader(yaml.SafeLoader):
+    """PyYAML keeps the last of two equal keys; in a team file that would silently drop the limits of the first."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key, _value in node.value:
+            if isinstance(key, yaml.ScalarNode):
+                if key.value in seen:
+                    raise HorosError(f"line {key.start_mark.line + 1}: {key.value!r} is given twice")
+                seen.add(key.value)
+        return super().construct_mapping(node, deep)
+
+
+def _load(text):
+    return yaml.load(text, _Loader)  # noqa: S506 - a SafeLoader
 
 
 def _dump(data) -> str:

@@ -114,6 +114,13 @@ class TerminalBoundary(unittest.TestCase):
         self.assertEqual(result.stdout, "caller\n1 0\n")
         self.assertEqual(result.returncode, 0)
 
+    def test_a_command_that_is_not_text_is_refused_like_any_other(self):
+        shell = mock.Mock()
+        out = terminal_backend._Environment(shell, "box-a", "t").execute("echo \ud800")
+        self.assertEqual(out["returncode"], terminal_backend.NOT_RUN_EXIT)
+        self.assertIn("Horos refused this command on box-a", out["output"])
+        shell.execute.assert_not_called()
+
     def test_denied_fetch_does_not_fall_back_to_a_shell_or_overwrite_destination(self):
         shell, session = mock.Mock(), mock.Mock()
         session.call.side_effect = AgentRefused("denied by policy")

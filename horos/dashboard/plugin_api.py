@@ -40,6 +40,12 @@ def _pkg():
         mod = importlib.util.module_from_spec(spec)
         sys.modules[_PKG] = mod
         spec.loader.exec_module(mod)
+        try:
+            from agent.secret_scope import get_secret  # public plugin API: the active profile's value, never another's
+        except ImportError:  # outside Hermes (tests): the process environment
+            pass
+        else:
+            mod.host.read_secrets_with(get_secret)
     return sys.modules[_PKG]
 
 

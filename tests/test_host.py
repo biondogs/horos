@@ -14,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hermes_sdk.testing import FakeServices  # noqa: E402
-from horos import host, report, settings, store  # noqa: E402
+from horos import host, report, settings, store, teams  # noqa: E402
 
 CONFIG = """
 terminal: {backend: horos}
@@ -88,6 +88,32 @@ class Profile(Base):
         self.serve("custom")
         self.assertEqual(host.profile(), "custom")
 
+    def test_a_linked_or_oddly_named_profile_keeps_its_name(self):
+        """Hermes calls these homes "custom"; an agent with that name would be in no team and so have no team limit."""
+        disk = self.root.parent / "disk" / "ops"
+        disk.mkdir(parents=True)
+        (self.root / "profiles").mkdir()
+        self.home("ops").symlink_to(disk)
+        for name in ("ops", "Ops2", "ops.team"):
+            for process in (self.root, self.home(name)):
+                with self.subTest(name=name, process=process.name), mock.patch.dict(os.environ, {"HERMES_HOME": str(process)}):
+                    self.serve("custom", home=self.home(name))
+                    self.assertEqual(host.profile(), name)
+
+    def test_a_pin_names_nobody_in_a_process_that_serves_profiles(self):
+        self.env(HERMES_PROFILE_NAME="wide", HERMES_PROFILE="wide")
+        for role in ("gateway", "serve"):
+            with self.subTest(role=role):
+                self.serve("default", process_role=role)
+                self.assertEqual(host.profile(), "default")
+
+    def test_the_profile_is_still_known_after_the_plugin_was_reloaded(self):
+        self.env(HERMES_HOME=str(self.home("coder")))
+        services = FakeServices(profile="coder", profile_home=self.home("coder"))
+        host.bind(services.to_services())
+        services.dispose()  # what Hermes does to the old activation; its open terminals go on
+        self.assertEqual(host.profile(), "coder")
+
     def test_without_services_there_is_no_profile_even_when_pinned(self):
         self.env(HERMES_PROFILE_NAME="worker", HERMES_PROFILE="worker")
         self.assertEqual(host.profile(), "")
@@ -147,6 +173,19 @@ class Values(Base):
         self.serve("coder")
         with self.assertRaises(settings.LegacyConfigError):
             settings.check_legacy_config()
+
+
+    def test_the_dashboards_copy_reads_secrets_through_hermes(self):
+        self.addCleanup(host.read_secrets_with, os.environ.get)
+        self.env(HOROS_TEST_SECRET="another profile's")
+        host.read_secrets_with({"HOROS_TEST_SECRET": "this profile's"}.get)
+        self.assertEqual(host.secret("HOROS_TEST_SECRET"), "this profile's")
+
+    def test_a_key_given_twice_is_refused_not_half_read(self):
+        path = self.root / "teams.yaml"
+        path.write_text("teams:\n- name: core\n  hardware_boards: [lab]\n  profiles: [ops]\n  profiles: [dev]\n")
+        with self.assertRaisesRegex(store.HorosError, "'profiles' is given twice"):
+            teams.Teams(path).load()
 
 
 class ReportPost(unittest.TestCase):

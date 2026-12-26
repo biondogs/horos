@@ -12,15 +12,26 @@ from pathlib import Path
 import yaml
 
 PLUGIN_ID = "horos"  # the one place the codename lives
-UNNAMED = "custom"  # Hermes' name for a home that is no profile
+SERVING_ROLES = ("gateway", "serve")  # processes that name the profile they serve on every call
 
 _services = None
+_home: Path | None = None  # the profile's home and the process role, kept past an unload: terminals opened before go on
+_role = ""
+_unbound_secret = os.environ.get
 
 
 def bind(services) -> None:
     """Keep the Services of this activation; None unbinds. Hermes loads the package once per profile."""
-    global _services
+    global _services, _home, _role
     _services = services
+    _home = None if services is None else Path(services.profile_home)
+    _role = "" if services is None else services.process_role
+
+
+def read_secrets_with(read) -> None:
+    """How ``secret`` reads while no Services are bound: the dashboard passes Hermes' per-profile lookup."""
+    global _unbound_secret
+    _unbound_secret = read
 
 
 def process_home() -> Path:
@@ -30,7 +41,7 @@ def process_home() -> Path:
 
 def profile_home() -> Path:
     """The serving profile's home."""
-    return process_home() if _services is None else Path(_services.profile_home)
+    return process_home() if _home is None else _home
 
 
 def hermes_root() -> Path:
@@ -41,29 +52,38 @@ def hermes_root() -> Path:
     return home.parent.parent if home.parent.name == "profiles" else home
 
 
-def _process_profile() -> str:
-    """The profile owning the process home, named the way Services.profile names it."""
-    home, root = process_home().resolve(), hermes_root().resolve()
-    if home == root:
-        return "default"
-    return home.name if home.parent == root / "profiles" else UNNAMED
+def _profile_of(home: Path) -> str:
+    """The profile owning a home: the folder's own name, as Services.profile calls a linked or oddly named one "custom"."""
+    root = hermes_root()
+    for spelled in (home, home.resolve()):
+        if spelled in (root, root.resolve()):
+            return "default"
+        if spelled.parent.name == "profiles" and not spelled.name.startswith("."):
+            return spelled.name
+    return ""
+
+
+def _process_role() -> str:
+    global _role
+    try:
+        _role = _services.process_role
+    except RuntimeError:  # unloaded: the last answer stands
+        pass
+    return _role
 
 
 def profile() -> str:
     """The calling profile, for teams and policy narrowing (access control). A launcher pin (the kanban dispatcher's
-    HERMES_PROFILE_NAME/HERMES_PROFILE) names it, but only while this process serves its own profile: a call served for
-    another profile is that profile's. "" when no profile is known: it matches no team and no narrowing entry."""
+    HERMES_PROFILE_NAME/HERMES_PROFILE) names it, but only in a process that works for its own profile alone. "" when no
+    profile is known: it matches no team and no narrowing entry."""
     if _services is None:
         return ""
-    serving = _services.profile
-    if serving == _process_profile():
+    if _home.resolve() == process_home().resolve() and _process_role() not in SERVING_ROLES:
         for name in ("HERMES_PROFILE_NAME", "HERMES_PROFILE"):
             pinned = (os.environ.get(name) or "").strip()
             if pinned:
                 return pinned
-    if serving == UNNAMED and profile_home().parent.name != "profiles":
-        return ""
-    return serving
+    return _profile_of(_home)
 
 
 def _dig(data, *keys):
@@ -90,8 +110,8 @@ def setting(key: str, default=None):
 
 
 def secret(name: str) -> str | None:
-    """A secret the manifest declares, from the serving profile; unbound, from the process environment."""
-    return os.environ.get(name) if _services is None else _services.secrets.get(name)
+    """A secret the manifest declares, from the serving profile."""
+    return _unbound_secret(name) if _services is None else _services.secrets.get(name)
 
 
 def terminal_backend_name() -> str:

@@ -144,6 +144,7 @@ class LongCalls(unittest.TestCase):
                 self.assertIn(part, self.sent.get(timeout=WAIT)[0])
 
     def test_a_session_that_saw_the_end_is_not_told_and_another_one_looking_changes_nothing(self):
+        agent_tools.configure()
         with mock.patch.object(job_watch, "POLL_S", 3600):  # the watch itself never gets to ask
             self.wire()
         self.call("hw_exec", argv=["make"])
