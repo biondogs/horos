@@ -431,6 +431,10 @@ handlers. `hw_list`, `hw_report`, `hw_cred_list` and `hw_cred_due` show only in-
 page and the MCP server (`mcp_server.py`, which runs outside Hermes). A caller in no team keeps today's access,
 unrestricted by teams. No agent tool can edit a team.
 
+The calling profile is the one that owns the serving Hermes home (`hermes -p <profile>`), by Hermes' own rule for paths.
+`HERMES_PROFILE` and `HERMES_PROFILE_NAME` count only in a kanban worker, where Hermes' dispatcher sets them; set by hand
+in another process, they neither add nor lift a limit.
+
 **Identity.** The caller is its Hermes profile plus `HERMES_KANBAN_BOARD` from its environment. A caller is in a team
 when the team lists its profile or its kanban board (an empty value matches nothing). Its scope is the union of the
 hardware boards of every team it's in. Each call re-reads `teams.yaml`, so edits apply at once. A malformed file makes

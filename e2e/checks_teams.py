@@ -31,8 +31,9 @@ def run(ctx):
         if not st.get("ready"):
             raise Skip("team setup did not establish the requested profile binding")
 
-    def env(profile="", board=""):
+    def env(profile="", board="", worker=False):
         return ["env", "HERMES_PROFILE=" + profile, "HERMES_KANBAN_BOARD=" + board,
+                "HERMES_KANBAN_TASK=" + ("e2e-task" if worker else ""),
                 "HERMES_HOME=" + PROFILE_HOME]
 
     def operator(*args):
@@ -40,8 +41,8 @@ def run(ctx):
         assert rc == 0, "hermes hw %s -> rc=%d %s" % (" ".join(args), rc, (err or out).strip()[-300:])
         return out.strip()
 
-    def caller(profile=None, board=None):
-        rc, out, err = c.exec(env(profile or "", board or "") + [PYTHON, "-c", DISPATCH])
+    def caller(profile=None, board=None, worker=False):
+        rc, out, err = c.exec(env(profile or "", board or "", worker) + [PYTHON, "-c", DISPATCH])
         line = next((ln for ln in reversed(out.splitlines()) if ln.startswith("RESULT")), None)
         assert line, "real registry dispatch printed no result (rc=%d): %s" % (rc, (err or out)[-1000:])
         return json.loads(line[len("RESULT"):])
@@ -130,9 +131,12 @@ def run(ctx):
 
     def unscoped():
         require_setup()
-        rows = listed(caller(profile="e2e-nobody"))
+        rows = listed(caller(profile="e2e-nobody", worker=True))
         assert set(rows) == {MACHINE_A, MACHINE_B}, "caller in no team did not retain unrestricted listing: %s" % rows
-        return ev("HERMES_PROFILE=e2e-nobody is in no team and lists both machines")
+        left = listed(caller(profile="e2e-nobody"))
+        assert set(left) == {MACHINE_A}, "a leftover HERMES_PROFILE outside a worker lifted the team limit: %s" % sorted(left)
+        return ev("a kanban worker pinned to e2e-nobody is in no team and lists both machines; the same name left over in "
+                  "another process lifts nothing")
 
     def cleanup():
         """R2-04 T1: teardown records failures instead of raising."""
