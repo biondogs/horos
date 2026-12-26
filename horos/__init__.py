@@ -32,7 +32,7 @@ from . import ssh_guard
 from . import teams as teams_mod
 from . import terminal_backend
 from .agent import AgentError
-from .store import PLUGIN_ID, CONNECTED, CONTACTS, Inventory, HorosError, data_dir, default_path
+from .store import AGENT_LIVE, PLUGIN_ID, CONNECTED, CONTACTS, Inventory, HorosError, data_dir, default_path
 
 logger = logging.getLogger(__name__)
 
@@ -312,7 +312,7 @@ def setup_cli(parser):
     p = sub.add_parser("ssh", help="show or set whether agents may ssh to a machine themselves (operator CLI)")
     p.add_argument("machine"); p.add_argument("value", nargs="?", choices=["allow", "block"], help="omit to print the current value")
     p = sub.add_parser("agent", help="install, upgrade, uninstall or show a machine's remote agent (operator path)")
-    p.add_argument("action", choices=["install", "upgrade", "uninstall", "status", "policy", "log"]); p.add_argument("machine")
+    p.add_argument("action", choices=["install", "upgrade", "uninstall", "status", "jobs", "policy", "log"]); p.add_argument("machine")
     p.add_argument("--preset", choices=["observe", "operate", "full"], help="policy: store this preset (no flag: print the policy)")
     p.add_argument("--file", help="policy: store the policy in this JSON/YAML file")
     p.add_argument("--lines", type=int, default=50, help="log: how many lines of the daemon log (1-500)")
@@ -384,8 +384,12 @@ def _lifecycle(inv) -> agent_lifecycle.Lifecycle:
     return agent_lifecycle.Lifecycle(inv, agent_lifecycle.make_env({"user_id": getpass.getuser(), "provider": "cli"}))
 
 
-def _confirmed(args, what) -> bool:
-    """9.3: ending a daemon ends its running jobs and PTY sessions; the operator confirms (or passes --yes)."""
+def _confirmed(args, what, inv, env) -> bool:
+    """9.3: ending a daemon ends its running jobs and PTY sessions; they are named, also with --yes, then the operator
+    confirms (or passed --yes)."""
+    if (inv.get(args.machine).get("agent") or {}).get("state") in AGENT_LIVE:
+        for line in _what_ends(inv, args.machine, env):
+            print(line, flush=True)
     if args.yes:
         return True
     try:
@@ -441,6 +445,50 @@ def agent_log_tail(inv, machine, env, lines) -> list:
     return reply.result.get("entries", [])
 
 
+def agent_jobs(inv, machine, env) -> dict:
+    """What runs under the machine's daemon: background jobs and open terminals, shared by hw agent jobs, the upgrade and
+    uninstall confirms and GET jobs. A policy that turns a group off also hides it: ``hidden`` names those."""
+    rec = inv.get(machine)
+    who = {"kind": "operator", "profile": "", "session": "", "tool": "agent_jobs"}
+
+    def ask(spawn):
+        out = {"jobs": [], "terminals": [], "hidden": []}
+        with agent_mod.open_session(rec, agent_mod.BridgeEnv(env.cfg, env.aliases, spawn=spawn), "stats") as s:
+            for key, method, field in (("jobs", "proc.list", "procs"), ("terminals", "pty.list", "sessions")):
+                try:
+                    out[key] = s.call(method, caller=who).result[field]
+                except agent_mod.RpcFailure as exc:
+                    if exc.code != "policy_denied":
+                        raise
+                    out["hidden"].append(key)
+        out["terminals"] = [t for t in out["terminals"] if t.get("alive")]
+        return out
+
+    return agent_mod.within(agent_mod.ANSWER_S, env.spawn, ask)
+
+
+def job_label(job) -> str:
+    """How a job or terminal is named to the operator; a daemon before 0.3.0 does not report the command."""
+    command = " ".join((job.get("argv") or []))
+    name = job.get("name") or command or f"pid {job.get('pid')}"
+    return " ".join(name.split())[:80]
+
+
+def _what_ends(inv, machine, env) -> list:
+    """The lines the operator sees before an upgrade or uninstall ends what runs under the daemon."""
+    try:
+        now = agent_jobs(inv, machine, env)
+    except AgentError as exc:
+        return [f"could not list what runs on {machine}: {exc}"]
+    lines = [f"  job {j['handle']}: {job_label(j)}, running {round(j['duration_ms'] / 1000)} s"
+             for j in now["jobs"] if j.get("running")]
+    lines += [f"  terminal {t['sid']}: {job_label(t)}" for t in now["terminals"]]
+    lines = [f"ends on {machine}:", *lines] if lines else []
+    if now["hidden"]:
+        lines.append(f"not shown, because the policy of {machine} turns them off: {', '.join(now['hidden'])}")
+    return lines
+
+
 def agent_ssh_audit(machine, audit, who):
     """The ``changed`` callback of set_agent_ssh / set_type: one agent_ssh_set line, or the change does not happen."""
     def changed(old, new):
@@ -478,7 +526,17 @@ def _agent_cli(args, inv) -> int:
         for entry in agent_log_tail(inv, args.machine, life.env, args.lines):
             print(entry if isinstance(entry, str) else json.dumps(entry, sort_keys=True))
         return 0
-    if not _confirmed(args, f"{args.action} the agent on"):
+    if args.action == "jobs":
+        now = agent_jobs(inv, args.machine, life.env)
+        for j in now["jobs"]:
+            state = "running" if j["running"] else j.get("signal") or f"exit {j['exit_code']}"
+            print(f"{j['handle']}\tjob\t{state}\t{round(j['duration_ms'] / 1000)} s\t{job_label(j)}")
+        for t in now["terminals"]:
+            print(f"{t['sid']}\tterminal\topen\tidle {t['idle_s']} s\t{job_label(t)}")
+        for key in now["hidden"]:
+            print(f"hw: the policy of {args.machine} turns {key} off, so they are not listed", file=sys.stderr)
+        return 0
+    if not _confirmed(args, f"{args.action} the agent on", inv, life.env):
         print("hw: not confirmed; nothing changed", file=sys.stderr)
         return 1
     if args.action == "uninstall":
@@ -506,16 +564,19 @@ def cli(args) -> int:
             w = {"yes": True, "no": False, None: None}[args.watched]
             for r in inv.list(args.board, args.type, w, args.contact):
                 print(f"{r['machine']}\t{r['board']}\t{r['type']}\t{r['lock']}\t{r['contact']}\t"
-                      f"console={r['console_mode']}\tagent={r['agent_actions']}\tssh={r['agent_ssh']}")
+                      f"console={r['console_mode']}\tagent={r['agent_actions']}\tssh={r['agent_ssh']}"
+                      f"\tpolicy={agent_policy_mod.policy_name((r.get('agent') or {}).get('policy'))}")
         elif cmd == "add":
             inv.add(args.machine, args.board, args.access, args.type, args.vault, args.contact or "never", id=args.id,
                     operator=True)
             print(f"added {args.machine}")
         elif cmd == "retire":
-            if (inv.get(args.machine).get("agent") or {}).get("state", "none") != "none" and not _confirmed(args, "uninstall the agent and retire"):
+            life = _lifecycle(inv)
+            if (inv.get(args.machine).get("agent") or {}).get("state", "none") != "none" and not _confirmed(
+                    args, "uninstall the agent and retire", inv, life.env):
                 print("hw: not confirmed; nothing changed", file=sys.stderr)
                 return 1
-            _lifecycle(inv).retire(args.machine, args.force_forget); _health().forget(args.machine)
+            life.retire(args.machine, args.force_forget); _health().forget(args.machine)
             print(f"retired {args.machine}")
         elif cmd == "type":
             inv.set_type(args.machine, args.type, operator=True, changed=agent_ssh_audit(args.machine, *_operator())); print("ok")
@@ -531,8 +592,8 @@ def cli(args) -> int:
             if args.value is None:
                 print(inv.get(args.machine)["agent_ssh"])
             else:
-                agent_ssh_set(inv, args.machine, {"allow": "allowed", "block": "blocked"}[args.value], *_operator())
-                print("ok")
+                rec = agent_ssh_set(inv, args.machine, {"allow": "allowed", "block": "blocked"}[args.value], *_operator())
+                print(f"{rec['machine']}: agent ssh {rec['agent_ssh']}")
         elif cmd == "report":
             text = report_mod.render(inv, args.format, _health()); print(text)
             if args.notify:
@@ -926,7 +987,9 @@ def register(ctx, entries=None):
         raise
     _state["cfg"] = configure(getattr(ctx, "get_config", None))
     _state["limits"] = console_limits(getattr(ctx, "get_config", None))
-    agent_tools.configure(inventory=_inv, binding=lambda: _terminal_binding(getattr(ctx, "get_config", None)))
+    inject = getattr(ctx, "inject_message", None)
+    agent_tools.configure(inventory=_inv, binding=lambda: _terminal_binding(getattr(ctx, "get_config", None)),
+                          send=inject and (lambda text, key: inject(text, role="system", session_key=key or None)))
     for name, handler in HANDLERS.items():
         # Hermes reads a tool's arguments from schema["parameters"]; SCHEMAS stays bare because MCP serves it as inputSchema
         schema = {"name": name, "description": SCHEMAS[name]["description"], "parameters": SCHEMAS[name]}

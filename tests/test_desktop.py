@@ -337,6 +337,7 @@ class DesktopAgentPanel(unittest.TestCase):
     def test_upgrade_and_uninstall_confirm_then_call_the_m3_routes(self):
         out = probe("panel", "panel")["panel"]
         self.assertTrue(out["upDialog"] and out["decomDialog"])
+        self.assertEqual(out["upJobs"], "This ends: make all; terminal build.")
         posts = [c for c in out["calls"] if c.startswith("POST ")]
         self.assertEqual(posts, ["POST /api/plugins/horos/machines/box-a/agent/upgrade",
                                  "POST /api/plugins/horos/machines/box-a/agent/uninstall"])

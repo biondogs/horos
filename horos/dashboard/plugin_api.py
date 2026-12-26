@@ -992,6 +992,17 @@ async def agent_log(entity_id: str, request: Request, lines: int = 50):
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
 
+@router.get("/machines/{entity_id}/agent/jobs")
+async def agent_jobs(entity_id: str, request: Request):
+    """What an upgrade or uninstall would end, named (the code hw agent jobs prints). Opens a bridge, as the log does."""
+    def go():
+        pkg = _pkg()
+        now = pkg.agent_jobs(RT.inventory(), _machine_of(entity_id), _lifecycle(request).env)
+        return {"running": [pkg.job_label(j) for j in now["jobs"] if j.get("running")],
+                "terminals": [pkg.job_label(t) for t in now["terminals"]], "hidden": now["hidden"]}
+    return await asyncio.to_thread(_guarded, request, go)
+
+
 @router.post("/health/{entity_id}/check")
 async def check_now(entity_id: str, request: Request):
     """Check now: a user click. contact never is refused and never contacted; on-request and watched may be."""

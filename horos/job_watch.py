@@ -1,0 +1,132 @@
+"""One message to the session when a command that hw_exec/hw_script handed over ends.
+
+The gateway polls the jobs it handed out, in the context of the call that started each one, so access, team and profile
+are checked as that agent's own. The message names the machine, the result and the handle, never text the machine chose
+(output, error messages): it becomes input to the agent. Watches live in memory: after a gateway restart the job and its
+handle remain, only the message is lost.
+"""
+
+from __future__ import annotations
+
+import contextvars
+import logging
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+
+from .agent import AgentRefused, RpcFailure
+from .health import Backoff
+from .store import HorosError
+
+log = logging.getLogger("horos.agent")
+POLL_S = 10.0
+GIVE_UP_S = 24 * 3600  # the daemon keeps a finished job this long
+
+
+def session_key() -> str:
+    """The calling Hermes session's routing key; "" outside Hermes (the MCP server) or when none is bound."""
+    try:
+        from gateway.session_context import get_session_env
+    except ImportError:
+        return ""
+    return get_session_env("HERMES_SESSION_KEY", "") or ""
+
+
+def _outcome(job) -> str:
+    code, signal = job.get("exit_code"), job.get("signal")
+    if job.get("timed_out") is True:
+        how = "was stopped at its time limit"
+    elif isinstance(signal, str) and re.fullmatch(r"SIG[A-Z0-9]{1,12}", signal):
+        how = f"was ended by {signal}"
+    elif type(code) is int:
+        how = f"ended with exit code {code}"
+    else:
+        how = "ended"
+    took = job.get("duration_ms")
+    return f"{how} after {took // 1000} s" if type(took) is int else how
+
+
+@dataclass
+class Watch:
+    tool: str
+    session: str
+    context: contextvars.Context
+    since: float = field(default_factory=time.monotonic)
+    backoff: Backoff = field(default_factory=Backoff)
+
+
+class JobWatch:
+    """``poll(machine, handle)`` returns the job's state; ``send(text, session_key)`` posts and returns whether it could."""
+
+    def __init__(self, poll, send, interval):
+        self._poll, self._send, self._interval = poll, send, interval
+        self._jobs, self._lock, self._thread = {}, threading.Lock(), None
+
+    def watch(self, tool, machine, handle):
+        with self._lock:
+            self._jobs[machine, handle] = Watch(tool, session_key(), contextvars.copy_context())
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._loop, name="horos-job-watch", daemon=True)
+                self._thread.start()
+
+    def forget(self, machine, handle):
+        """The session that started the job has seen its end: there is nothing left to tell it."""
+        with self._lock:
+            held = self._jobs.get((machine, handle))
+            if held and held.session == session_key():
+                del self._jobs[machine, handle]
+
+    def _loop(self):
+        while True:
+            time.sleep(self._interval)
+            with self._lock:
+                if not self._jobs:
+                    self._thread = None
+                    return
+                due = [(key, job) for key, job in self._jobs.items() if job.backoff.due()]
+            for key, job in due:
+                job.context.run(self._check, key, job)
+
+    def _check(self, key, job):
+        try:
+            what = self._news(key, job)
+        except Exception as exc:  # noqa: BLE001 - whatever it was, the job goes on without it: ask again, less often
+            log.debug("horos: %s on %s could not be checked", key[1], key[0], exc_info=True)
+            job.backoff.fail()
+            if time.monotonic() - job.since < GIVE_UP_S:
+                return
+            what = f"could not be checked for a day ({type(exc).__name__}). Its handle is {key[1]!r}."
+        if what is None:
+            job.backoff.reset()
+            return
+        with self._lock:
+            if self._jobs.pop(key, None) is None:
+                return
+        try:
+            taken = self._send(f"The {job.tool} command on {key[0]} {what}", job.session)
+        except Exception:  # noqa: BLE001 - Hermes' side; the watch of the other jobs goes on
+            log.exception("horos: posting that %s on %s ended failed", key[1], key[0])
+            return
+        if not taken:
+            log.warning("horos: Hermes did not take the message that %s on %s ended (gateway sessions need "
+                        "plugins.entries.horos.allow_gateway_injection: true)", key[1], key[0])
+
+    def _news(self, key, job):
+        """What to tell the session, None while the job runs. Raises when the machine could not be asked."""
+        machine, handle = key
+        try:
+            state = self._poll(machine, handle)
+        except AgentRefused as exc:
+            return f"can no longer be watched ({exc}). Its handle is {handle!r}."
+        except RpcFailure as exc:
+            if exc.code == "policy_denied":
+                return f"can no longer be watched: the machine's policy now refuses it. Its handle is {handle!r}."
+            if exc.code != "not_found":
+                raise
+            return "is no longer known to the machine's agent daemon. A restart or upgrade of the daemon ends its jobs."
+        except HorosError as exc:
+            return f"can no longer be watched ({exc})."
+        if state.get("running"):
+            return None
+        return f"{_outcome(state)}. Read its output with hw_proc_read (machine {machine!r}, handle {handle!r})."

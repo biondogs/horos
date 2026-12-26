@@ -83,8 +83,10 @@ Release 2 (v2.0.0):
 
   `console: disabled` means no Console or URL buttons and a refused nonce (`console_disabled`); `confirm` is
   the normal nonce-confirmed, audited session. `agent_actions` (`none`; `observe` = read; `propose` = may write)
-  is reported on each record, in `hw list` (`console=... agent=... ssh=...`), `hw report` and the dashboard `/entities`
-  JSON; the MCP server gates writes on it. An unknown `type` is treated as `restricted`.
+  is reported on each record, in `hw list` (`console=... agent=... ssh=... policy=...`), `hw report` and the dashboard `/entities`
+  JSON; the MCP server gates writes on it. `agent=` is what the level allows by default; `policy=` is what is installed on the
+  machine (its preset, `+edited` when it was changed), and that one decides what the machine's agent does. An unknown
+  `type` is treated as `restricted`.
 
   Restricted is sticky: retyping a restricted machine is operator-only (`hw type`, dashboard; the `hw_type`
   agent tool is refused), and entering restricted resets contact to `never` (watched off). A `restricted`
@@ -123,8 +125,8 @@ On a connected machine, seventeen agent tools (`agent_tools.py`, spec 9.2) act t
 | tool | arguments | does |
 |---|---|---|
 | `hw_stats` | `machine`; optional `since` | latest stats sample, or samples since a timestamp (read-only) |
-| `hw_exec` | `machine`, `argv`; optional `cwd`, `env`, `stdin`, `timeout_s` | run one command as an argv array, nothing shell-parsed |
-| `hw_script` | `machine`, `body` (or `body_b64`); optional `interpreter`, `args`, `cwd`, `env`, `stdin`, `timeout_s` | run a script passed as data (default `bash -l`) |
+| `hw_exec` | `machine`, `argv`; optional `cwd`, `env`, `stdin`, `timeout_s` | run one command as an argv array, nothing shell-parsed; after 20 s a handle, see *Long commands* |
+| `hw_script` | `machine`, `body` (or `body_b64`); optional `interpreter`, `args`, `cwd`, `env`, `stdin`, `timeout_s` | run a script passed as data (default `bash -l`); after 20 s a handle, see *Long commands* |
 | `hw_read` | `machine`, `path`; optional `offset`, `length` | read a file (sha256 + bytes or base64) |
 | `hw_write` | `machine`, `path`, `content` (or `content_b64`); optional `mode`, `create_dirs`, `atomic`, `if_sha256` | write a file, atomic by default |
 | `hw_patch` | `machine`, `path`, `edits`; optional `if_sha256` | exact-match edits to a file (the edit tool) |
@@ -132,7 +134,7 @@ On a connected machine, seventeen agent tools (`agent_tools.py`, spec 9.2) act t
 | `hw_search` | `machine`, `path`, `regex`; optional `glob`, `max_results` | ripgrep-style search on the node |
 | `hw_proc_start` | `machine`, `argv` or `script` (`{body, interpreter}`); optional `cwd`, `env`, `name` | start a background job (proc.spawn); daemon-owned, survives disconnects, output spooled for `hw_proc_read` |
 | `hw_proc_poll` | `machine`, `handle` | running state and exit code of a background job (proc.poll) |
-| `hw_proc_read` | `machine`, `handle`; optional `stream`, `offset` | spooled job output since a byte offset on stdout/stderr; pass the returned offset for the next chunk (proc.read) |
+| `hw_proc_read` | `machine`, `handle`; optional `stream`, `offset` | spooled job output since a byte offset on stdout/stderr; pass the returned `next_offset` as `offset` for the next chunk (proc.read) |
 | `hw_proc_kill` | `machine`, `handle` | kill a background job's whole process group (proc.kill) |
 | `hw_pty_open` | `machine`; optional `argv`, `cols`, `rows`, `env`, `name`, `shell_integration` | open a PTY session (pty.open); default is the login shell with shell integration |
 | `hw_pty_run` | `machine`, `sid`, `command`; optional `timeout_s` | run one command in a PTY session and wait for it (pty.run); needs shell integration |
@@ -140,10 +142,26 @@ On a connected machine, seventeen agent tools (`agent_tools.py`, spec 9.2) act t
 | `hw_pty_screen` | `machine`, `sid` | rendered screen without ANSI, cursor, title and last command (pty.snapshot); read-only |
 | `hw_pty_close` | `machine`, `sid` | close a PTY session (pty.close) |
 
+**Long commands.** `hw_exec` and `hw_script` wait 20 s. A command that still runs then goes on in the background and the call
+returns `running: true`, its output so far and a `handle` for `hw_proc_poll`, `hw_proc_read` and `hw_proc_kill`. Its time limit
+(`timeout_s`, at most the policy's `exec_timeout_s`) still applies. When it ends, Horos posts one message to the session that
+started it: machine, exit code, duration and handle, never output. Hermes lets a plugin post to gateway sessions (chats, TUI,
+desktop) only when the operator allows it, once per profile, in that profile's `config.yaml`:
+```yaml
+plugins:
+  entries:
+    horos:
+      allow_gateway_injection: true
+```
+Without it the handle works all the same and the agent has to poll. No message comes when the agent itself saw the end with
+`hw_proc_poll`, when the machine's policy has no `proc` group (the call then waits, as nobody could use the
+handle), or after a gateway restart (the job and its handle remain). Machines need `horos-agentd` 0.3.0; on an older daemon
+the call waits until the command ends.
+
 CLI (`hw <command>`): `list` (`--board --type --watched yes|no --contact`), `add <machine> <board> <access>`
 (`--id --type --vault --contact`), `retire`, `type`, `lock`, `watch <machine> on|off`, `contact`, `report`
 (`--format md|json`, `--notify`), `ssh <machine> [allow|block]` (no value prints the current one; no tool), `import <file>`, `migrate-contact` (`--write`), `console <machine>`
-(`--kind ssh|url --ssh-alias --url`; no tool), `agent <install|upgrade|uninstall|status|policy|log> <machine>`
+(`--kind ssh|url --ssh-alias --url`; no tool), `agent <install|upgrade|uninstall|status|jobs|policy|log> <machine>`
 (`--yes`, `--unit auto|user|system|background`, `--force-forget` on uninstall; `--preset observe|operate|full` or `--file PATH`
 on policy; `--lines N` on log; CLI and dashboard routes only, no tool), `bindings`, `bind <profile> <machine>`,
 `unbind <profile>` (see *Bound agents*), `discover`, `probe <machine>`. The CLI is the operator
@@ -469,6 +487,7 @@ use a signed-in browser session for operator actions. The CLI examples omit the 
 | credential retire | `hw cred retire <machine> <id>` | Retire (`DELETE /machines/<id>/credentials/<cid>`) |
 | agent install, upgrade, uninstall | `hw agent install`/`upgrade`/`uninstall <machine>` | Install, Upgrade, Uninstall (`POST .../agent/<action>`) |
 | agent status | `hw agent status <machine>` | Agent panel |
+| agent jobs | `hw agent jobs <machine>` | named in the Upgrade confirm (`GET .../agent/jobs`) |
 | agent policy | `hw agent policy <machine>`; add `--preset <name>` or `--file <path>` to save | Agent policy (`GET`/`PUT .../agent/policy`) |
 | agent log | `hw agent log <machine> [--lines N]` | Log tail (`GET .../agent/log`) |
 | health | `hw report` reads saved health; `--notify` is CLI-only | Health indicators; Check now triggers a fresh check (`POST /health/<id>/check`) |
@@ -501,7 +520,7 @@ Status: M1 (daemon core), M2 (client, `connected` contact, record `agent` block,
 (lifecycle) and M4 (agent tools + policy editor) are done. M3 ships the install/upgrade/uninstall lifecycle in
 `agent_lifecycle.py` (pinned artifacts from `<plugin data dir>/agentd/PINNED.json` + binaries, upload over ssh,
 `self-test --expect-sha256`, then the daemon's own `install`/`uninstall`), the operator CLI
-`hw agent <install|upgrade|uninstall|status> <machine>` and the dashboard routes
+`hw agent <install|upgrade|uninstall|status|jobs> <machine>` and the dashboard routes
 `POST /api/plugins/horos/machines/<id>/agent/install|upgrade|uninstall` (body `{"confirm": true}`, optional
 `unit`, `force_forget`) plus `GET .../agent/status` (signed-in session only), and the page's install and
 decommission confirms. M4 ships the eight `hw_*` agent tools of spec 9.2 (`agent_tools.py`, see *Tools and CLI*;

@@ -6,8 +6,10 @@ routes' rule: a signed-in browser cookie session only. hw agent policy / hw agen
 routes run. Synthetic machines, fake vaults (names only) and the fake daemon; no real hermes is run.
 """
 
+import dataclasses
 import json
 import shutil
+import socket
 import sys
 import tempfile
 import unittest
@@ -290,6 +292,54 @@ class AgentCli(unittest.TestCase):
     def requests(self, method):
         return [x for d in self.daemons for x in d.requests if x["method"] == method]
 
+    def test_cli_lists_jobs_and_names_what_an_upgrade_ends_before_it_does(self):
+        self.inv.set_agent("box-a", {"policy": ap.preset_policy("dev")})
+        real, job = FakeDaemon._job, {"handle": "exec-1", "name": None, "argv": ["make", "all"], "pid": 7, "running": True,
+                                      "exit_code": None, "signal": None, "duration_ms": 61_000}
+        done = {**job, "handle": "proc-2", "argv": None, "running": False, "exit_code": 3}
+        jobs = {"exec-1": job, "proc-2": done}
+
+        def handle(daemon, req, inner=FakeDaemon.handle):
+            daemon.procs, daemon.ptys = dict.fromkeys(jobs), {"pty-1": {"params": {"name": "shell"}, "closed": False,
+                                                                        "seq": 0, "pid": 9}}
+            return inner(daemon, req)
+
+        upgraded = []
+
+        def upgrade(life, machine, unit="auto"):
+            upgraded.append(machine)
+            return {"version": "0.3.0", "unit": "user", "run_as": "u"}
+
+        with mock.patch.object(FakeDaemon, "handle", handle), mock.patch.object(lc.Lifecycle, "upgrade", upgrade), \
+                mock.patch.object(FakeDaemon, "_job", lambda _s, _p, h: jobs[h]):
+            rc, out = self.cli("agent", "jobs", "box-a")
+            self.assertEqual((rc, out.splitlines()), (0, ["exec-1\tjob\trunning\t61 s\tmake all", "proc-2\tjob\texit 3\t61 s\tpid 7",
+                                                          "pty-1\tterminal\topen\tidle 0 s\tshell"]))
+            rc, out = self.cli("agent", "upgrade", "box-a", "--yes")
+            self.assertEqual((rc, out.splitlines()), (0, ["ends on box-a:", "  job exec-1: make all, running 61 s",
+                                                          "  terminal pty-1: shell", "upgraded box-a: 0.3.0 (user unit, run as u)"]))
+            with mock.patch("builtins.input", return_value="n"):
+                rc, out = self.cli("agent", "upgrade", "box-a")
+            self.assertEqual((rc, "job exec-1" in out, upgraded), (1, True, ["box-a"]))
+        self.assertIs(FakeDaemon._job, real)
+        with mock.patch.object(lc.Lifecycle, "upgrade", upgrade), \
+                mock.patch.object(agent, "open_session", side_effect=agent.BridgeDown("ssh is down")):
+            rc, out = self.cli("agent", "upgrade", "box-a", "--yes")  # a job list that cannot be had stops nothing
+        self.assertEqual((rc, out.splitlines()[0]), (0, "could not list what runs on box-a: ssh is down"))
+
+    def test_a_daemon_that_never_answers_or_an_ssh_that_fails_does_not_stop_an_upgrade(self):
+        a, b = socket.socketpair()
+        self.addCleanup(b.close)
+        silent = agent.Connection(a.makefile("rb"), a.makefile("wb"), lambda: a.shutdown(socket.SHUT_RDWR))
+        for spawn, why in ((lambda argv: silent, "no answer within 0.2 s"), (mock.Mock(side_effect=OSError("no ssh")), "no ssh")):
+            env = dataclasses.replace(self.env, spawn=spawn)
+            with self.subTest(why), mock.patch.object(lc, "make_env", return_value=env), mock.patch.object(agent, "ANSWER_S", 0.2), \
+                    mock.patch.object(lc.Lifecycle, "upgrade", return_value={"version": "0.3.0", "unit": "user", "run_as": "u"}):
+                rc, out = self.cli("agent", "upgrade", "box-a", "--yes")
+                self.assertEqual((rc, out.splitlines()), (0, [f"could not list what runs on box-a: {why}",
+                                                              "upgraded box-a: 0.3.0 (user unit, run as u)"]))
+        self.assertTrue(silent.broken)
+
     def test_cli_and_route_install_with_the_unit_asked_for_and_refuse_an_unknown_one(self):
         asked = []
 
@@ -297,6 +347,7 @@ class AgentCli(unittest.TestCase):
             asked.append(unit)
             return {"version": "0.2.0", "unit": unit, "run_as": "u", "linger_enabled": unit == "user"}
 
+        self.inv.set_agent("box-a", {"state": "failed"})
         self.web.get(self.base + "/policy")  # the routes load their own copy of the package on first use
         route = sys.modules["horos_dash_pkg.agent_lifecycle"].Lifecycle
         with mock.patch.object(lc.Lifecycle, "install", install), mock.patch.object(route, "install", install):

@@ -1205,6 +1205,14 @@ async function start(list, dock, g, ctx) {
     return new Promise(resolve => {
       const box = st('div', S.notice + ';display:flex;align-items:center;gap:12px;flex-wrap:wrap', null, { class: 'horos-dialog', role: 'dialog', 'data-testid': 'horos-agent-upgrade-confirm' })
       box.appendChild(el('p', {}, 'Upgrade the agent on ' + ent.machine + '? Running jobs and PTY sessions on the machine end; everything else recovers.'))
+      const ends = st('p', S.why + ';flex-basis:100%', 'Checking what runs on it\u2026', { 'data-testid': 'horos-agent-upgrade-jobs' })
+      box.appendChild(ends)
+      call('GET', '/machines/' + encodeURIComponent(ent.id) + '/agent/jobs').then(r => {
+        const b = r.body || {}, named = (b.running || []).concat((b.terminals || []).map(t => 'terminal ' + t))
+        const hidden = (b.hidden || []).length ? ' Its policy hides: ' + b.hidden.join(', ') + '.' : ''
+        ends.textContent = !r.ok ? 'Could not list what runs on it: ' + agentReason(r)
+          : (named.length ? 'This ends: ' + named.join('; ') + '.' : 'No job or terminal is running.') + hidden
+      }, () => { ends.textContent = 'Could not list what runs on it (network error)' })
       const ok = st('button', S.btn, 'Upgrade', { type: 'button', 'data-testid': 'horos-agent-upgrade-ok' })
       const no = st('button', S.btnGhost, 'Cancel', { type: 'button', 'data-testid': 'horos-agent-upgrade-cancel' })
       ok.addEventListener('click', () => prompts.answer(box, resolve, true))

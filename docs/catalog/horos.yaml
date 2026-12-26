@@ -14,7 +14,8 @@ description: >-
   inventory machines only, and only as each machine's contact policy allows (never is the default); optional bw CLI calls to the operator's
   Bitwarden/Vaultwarden server; hw report --notify POSTs to notify_target only when set and passed;
   reads the gateway's ssh config and the keys ssh uses; binding a profile edits that profile's
-  config.yaml through hermes config set; stores vault reference names only, never values; the vault
+  config.yaml through hermes config set; one message to the session that started a long command when it ends, only
+  if the operator allows gateway injection; stores vault reference names only, never values; the vault
   session is the bw_session secret setting read through Hermes' secret route; the optional agent daemon
   (installed on a machine only on request, run by systemd or in the background) is Rust source in this
   repo that the operator builds and pins by sha256; the plugin ships and downloads no binary.
@@ -23,7 +24,7 @@ tier: community
 category: tools
 requires_hermes: ">=1.0.0"
 docs_url: https://github.com/biondogs/horos/blob/0000000000000000000000000000000000000000/horos/README.md
-version: "2.2.1"
+version: "2.3.0"
 image: https://raw.githubusercontent.com/biondogs/horos/0000000000000000000000000000000000000000/docs/media/banner.jpg
 screenshots:
   - https://raw.githubusercontent.com/biondogs/horos/0000000000000000000000000000000000000000/docs/media/inventory.png

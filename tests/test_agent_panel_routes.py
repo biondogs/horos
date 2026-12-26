@@ -162,6 +162,18 @@ class PanelRoutes(unittest.TestCase):
                 self.assertEqual(self.client().get(f"{self.base}/box-a/agent/log" + q).status_code, 422)
         self.assertEqual(self.spawned, [])
 
+    def test_jobs_names_what_runs_and_says_what_the_policy_hides(self):
+        self.add()
+        self.daemon.procs = {"proc-1": {"params": {"name": "build"}, "exit_code": None, "killed": False, "pid": 1},
+                             "proc-2": {"params": {}, "exit_code": 0, "killed": False, "pid": 2}}
+        self.daemon.ptys = {"pty-1": {"params": {}, "closed": False, "seq": 0, "pid": 9}}
+        self.assertEqual(self.client(None).get(f"{self.base}/box-a/agent/jobs").status_code, 401)
+        r = self.client().get(f"{self.base}/box-a/agent/jobs")
+        self.assertEqual(r.status_code, 200)
+        policy = self.inv.get("box-a")["agent"]["policy"]["groups"]
+        self.assertTrue(policy["proc"] and not policy["pty"])
+        self.assertEqual(r.json(), {"running": ["build"], "terminals": [], "hidden": ["terminals"]})
+
 
 if __name__ == "__main__":
     unittest.main()

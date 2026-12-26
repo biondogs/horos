@@ -10,10 +10,12 @@ handlers follow the plugin rule: (args, **kwargs) -> JSON string, never raise. p
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import logging
+import re
 
-from . import agent
+from . import agent, job_watch
 from . import teams
 from .agent import AgentError, AgentRefused, RpcFailure
 from .console import Audit
@@ -41,7 +43,8 @@ SCHEMAS["hw_exec"] = _obj(
     "Run one command on the machine through its agent daemon as an argv array (exec.run). Nothing is shell-parsed: "
     "pass the program and each argument as its own list item, quotes and $VARS included. On a connected machine "
     "use the hw_* tools for every command; never run ssh/scp/rsync to it from your own terminal or compose ssh "
-    "strings; for multi-line work use hw_script.",
+    "strings; for multi-line work use hw_script. A command still running after 20 s goes on in the background: the "
+    "result then has running=true and a handle for hw_proc_poll, hw_proc_read and hw_proc_kill.",
     {"machine": _M, "argv": ("array", "Program and arguments, each a separate item"),
      "cwd": ("string", "Working directory"), "env": ("object", "Extra environment variables"),
      "stdin": ("string", "Text sent to the process on stdin"),
@@ -52,7 +55,7 @@ SCHEMAS["hw_script"] = _obj(
     "0600 file and runs interpreter + file + args. On a connected machine use the hw_* tools for every command; "
     "never run ssh/scp/rsync to it from your own terminal, compose ssh strings or nest quotes; single quotes, double "
     "quotes, $VARS, backslashes and heredocs pass through byte-identical. Default interpreter is bash -l. "
-    "Non-UTF-8 bodies go as body_b64.",
+    "Non-UTF-8 bodies go as body_b64. A script still running after 20 s goes on in the background, as with hw_exec.",
     {"machine": _M, "body": ("string", "The script text"), "body_b64": ("string", "Script bytes, base64 (non-UTF-8)"),
      "interpreter": ("array", 'Interpreter argv, default ["bash", "-l"]'), "args": ("array", "Arguments for the script"),
      "cwd": ("string", "Working directory"), "env": ("object", "Extra environment variables"),
@@ -86,7 +89,7 @@ SCHEMAS["hw_search"] = _obj(
      "glob": ("string", "File glob filter"), "max_results": ("number", "Cap on matches, default 200")},
     ["machine", "path", "regex"])
 
-_H = ("string", "Handle from hw_proc_start")
+_H = ("string", "Handle from hw_proc_start, or from hw_exec/hw_script when running=true")
 _SID = ("string", "Session id from hw_pty_open")
 SCHEMAS["hw_proc_start"] = _obj(
     "Start a background process on the machine (proc.spawn): pass argv, or script {body, interpreter}. The job "
@@ -97,15 +100,16 @@ SCHEMAS["hw_proc_start"] = _obj(
      "cwd": ("string", "Working directory"), "env": ("object", "Extra environment variables"),
      "name": ("string", "Label for the job in proc.list")}, ["machine"])
 SCHEMAS["hw_proc_poll"] = _obj(
-    "Poll a background job started with hw_proc_start (proc.poll): running state and exit code.",
+    "Poll a background job (proc.poll), started with hw_proc_start or handed over by hw_exec/hw_script: running state "
+    "and exit code.",
     {"machine": _M, "handle": _H}, ["machine", "handle"])
 SCHEMAS["hw_proc_read"] = _obj(
     "Read spooled output of a background job (proc.read): text or bytes since offset on stdout or stderr. "
-    "Output survives disconnects; pass the returned offset to read the next chunk.",
+    "Output survives disconnects; pass the returned next_offset as offset to read the next chunk.",
     {"machine": _M, "handle": _H, "stream": ("string", "'stdout' or 'stderr', default stdout"),
      "offset": ("number", "Byte offset, default 0")}, ["machine", "handle"])
 SCHEMAS["hw_proc_kill"] = _obj(
-    "Kill a background job started with hw_proc_start (proc.kill).",
+    "Kill a background job (proc.kill), started with hw_proc_start or handed over by hw_exec/hw_script.",
     {"machine": _M, "handle": _H}, ["machine", "handle"])
 SCHEMAS["hw_pty_open"] = _obj(
     "Open a PTY session on the machine (pty.open), owned by the daemon and surviving disconnects. Use a PTY only "
@@ -131,19 +135,23 @@ SCHEMAS["hw_pty_close"] = _obj(
     "Close a PTY session started with hw_pty_open (pty.close).",
     {"machine": _M, "sid": _SID}, ["machine", "sid"])
 
-_state = {"inventory": None, "env": None, "pool": None, "binding": None}
+_state = {"inventory": None, "env": None, "pool": None, "binding": None, "watch": None}
+HANDLE_RE = re.compile(r"exec-[0-9a-f]{1,64}")
+BACKGROUND_AFTER_S = 20  # hw_exec/hw_script stop waiting here; Hermes itself gives a tool call up after 420 s
 # R2-04 P1: what a profile whose terminal is bound to a machine may still call (monitoring, no action on a machine)
 BOUND_ALLOWED = frozenset({"hw_stats"})
 
 
-def configure(inventory=None, env=None, binding=None):
-    """Wire the inventory, the bridge env and the calling profile's terminal binding (``binding()`` -> machine or "";
-    tests inject; register() installs the real ones). No arguments resets the binding (unbound)."""
+def configure(inventory=None, env=None, binding=None, send=None):
+    """Wire the inventory, the bridge env, the calling profile's terminal binding (``binding()`` -> machine or "") and
+    ``send(text, session_key)``, which posts to a Hermes session (tests inject; register() installs the real ones).
+    No arguments resets the binding (unbound) and the messages (none)."""
     if inventory is not None:
         _state["inventory"] = inventory
     if env is not None:
         _state["env"] = env
     _state["binding"] = binding
+    _state["watch"] = job_watch.JobWatch(_job, send, job_watch.POLL_S) if send else None
     _state["pool"] = None
 
 
@@ -194,16 +202,61 @@ def _entity(args):
     return rec
 
 
-def _run(tool, args, kwargs, method, build):
-    """One agent call: access check, pool session, method with params/streams built from the session."""
+def _checked(tool, args):
+    """The record of the machine a call names, once the caller may use ``tool`` on it."""
     bound = _state["binding"]() if _state["binding"] and tool not in BOUND_ALLOWED else ""
     if bound:  # R2-04 P1: a bound profile works on its machine through its terminal; hw_* is the unbound profiles' path
         raise AgentRefused(f"this profile's terminal is bound to {bound}: run commands there with your terminal tool "
                            f"(and the file tools), not {tool}")
-    session = _pool().session(_entity(args))
+    return _entity(args)
+
+
+def _run(tool, args, kwargs, method, build):
+    """One agent call: access check, pool session, method with params/streams built from the session."""
+    session = _pool().session(_checked(tool, args))
     params, streams = build(session)
     reply = session.call(method, params, caller=_caller(kwargs, tool), streams=streams)
     return reply.result, reply.streams
+
+
+def _job(machine, handle):
+    """A job's state, asked for as the agent whose context this runs in. Over a bridge of its own: the pool's is shared by
+    every agent, and a machine that does not answer must keep none of them waiting."""
+    if (_inventory().get(machine).get("agent") or {}).get("state") == "installing":
+        raise AgentError("the daemon is being upgraded")  # the next answer tells whether the job outlived it
+    rec, env, who = _checked("hw_proc_poll", {"machine": machine}), _bridge_env(), _caller({}, "hw_proc_poll")
+
+    def ask(spawn):
+        with agent.open_session(rec, dataclasses.replace(env, spawn=spawn)) as session:
+            return session.call("proc.poll", {"handle": handle}, caller=who).result
+
+    return agent.within(agent.ANSWER_S, env.spawn, ask)
+
+
+def _run_command(tool, args, kwargs, method, build):
+    """exec.*: the result, or a handle when the command outlasts BACKGROUND_AFTER_S (daemons from 0.3.0 on)."""
+    def with_limit(session):
+        params, streams = build(session)
+        if "exec.background" in session.hello.get("caps", ()):
+            params["background_after_s"] = BACKGROUND_AFTER_S
+        return params, streams
+
+    result, _ = _run(tool, args, kwargs, method, with_limit)
+    if not result.get("running"):
+        return result
+    if not HANDLE_RE.fullmatch(str(result.get("handle"))):
+        raise AgentError("the daemon answered with a handle of an unknown form")
+    note = (f"Still running after {BACKGROUND_AFTER_S} s, so it goes on in the background, up to its time limit. Do not "
+            "start it again. hw_proc_poll and hw_proc_read take this handle at any time, hw_proc_kill ends it.")
+    if _state["watch"]:
+        _state["watch"].watch(tool, args["machine"], result["handle"])
+        note += " One message comes to this session when it ends, if the operator lets Horos post here."
+    return {**result, "note": note}
+
+
+def _seen_ended(args):
+    if _state["watch"]:
+        _state["watch"].forget(args["machine"], args["handle"])
 
 
 def _text_or_b64(data: bytes):
@@ -269,8 +322,7 @@ def hw_exec(args, kwargs):
                 params[key] = args[key]
         return params, None
 
-    result, _ = _run("hw_exec", args, kwargs, "exec.run", build)
-    return result
+    return _run_command("hw_exec", args, kwargs, "exec.run", build)
 
 
 @_tool
@@ -292,8 +344,7 @@ def hw_script(args, kwargs):
                 params[key] = args[key]
         return params, streams
 
-    result, _ = _run("hw_script", args, kwargs, "exec.script", build)
-    return result
+    return _run_command("hw_script", args, kwargs, "exec.script", build)
 
 
 @_tool
@@ -392,6 +443,8 @@ def hw_proc_start(args, kwargs):
 @_tool
 def hw_proc_poll(args, kwargs):
     result, _ = _run("hw_proc_poll", args, kwargs, "proc.poll", lambda _s: ({"handle": args["handle"]}, None))
+    if not result.get("running"):
+        _seen_ended(args)
     return result
 
 
@@ -412,6 +465,8 @@ def hw_proc_read(args, kwargs):
 @_tool
 def hw_proc_kill(args, kwargs):
     result, _ = _run("hw_proc_kill", args, kwargs, "proc.kill", lambda _s: ({"handle": args["handle"]}, None))
+    if not result.get("running"):
+        _seen_ended(args)
     return result
 
 

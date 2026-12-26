@@ -103,11 +103,13 @@ no TCP port, and agent tool calls reach it as argv arrays and raw bytes, never a
 - Nothing else: neither sudo nor linger nor systemd is required. Where the login has them the daemon runs always-on
   under systemd; otherwise it runs in the background (see *How it runs* below).
 
-**Pinned artifacts.** The plugin ships no binary: you build the daemon from its source. In a checkout of the repository
+**Pinned artifacts.** The plugin ships no binary: whoever runs the gateway builds the daemon from its source. In a checkout of the repository
 (Docker needed), `e2e/build_agentd_linux.sh --test <outdir>` tests it and writes both Linux builds with their `PINNED.json`;
 setting `HOROS_AGENTD_BUILD_TAG=<tag>` appends `+<tag>` to the version. Place the three files in the gateway's plugin data dir:
 - `<HH>/plugin-data/horos/agentd/PINNED.json`:
   `{"version": "<version>", "targets": {"x86_64-unknown-linux-musl": {"sha256": "<sha256>", "file": "<binary name>"}}}`
+- each release on GitHub (tag `v<plugin version>`) names the daemon version and the sha256 values its own build gave; the same
+  source, script and pinned compiler image give the same bytes, so compare them with your `PINNED.json`.
 - the binaries beside it, named exactly as in `file`. A file whose bytes do not hash to its pin is refused before
   anything is uploaded; the pin is re-checked in every handshake.
 
@@ -117,7 +119,10 @@ hermes hw agent install <machine> [--unit auto|user|system|background] [--yes]
 hermes hw agent upgrade <machine> [--unit auto|user|system|background] [--yes]
 hermes hw agent uninstall <machine> [--force-forget] [--yes]
 hermes hw agent status <machine>
+hermes hw agent jobs <machine>
 ```
+An upgrade, an uninstall and a retire end the background jobs and terminals on the machine. They name them first, also with
+`--yes`; `jobs` lists them without changing anything.
 The same three actions are dashboard routes (`POST /api/plugins/horos/machines/<id>/agent/install|upgrade|
 uninstall` with `{"confirm": true}`, optional `unit` and `force_forget`, plus `GET .../agent/status`), and the
 Horos page installs the agent when you set a machine's contact to `connected` and uninstalls it when you
@@ -144,7 +149,7 @@ If an upgrade fails, the old daemon stays or is put back in its old way, and the
 (ssh was lost, say), the machine's agent state is `failed`: `hermes hw agent install <machine>` repairs it. To go back to an
 older daemon later, pin that build again in `PINNED.json` and upgrade. For 0.1.0, name the way the machine runs now
 (`--unit user` or `--unit system`), because its `auto` chooses anew. It has no `background`: from there, uninstall first and
-then install. An upgrade ends the jobs and PTY sessions that run under the daemon.
+then install.
 
 In `background` mode:
 - After a reboot or a crash the daemon starts at the next Horos connection, not at boot. Horos keeps a connection to every
@@ -264,7 +269,7 @@ methods for agent callers. Rotation, issue and mark-rotated exist only on the da
 single-use nonce) and the CLI above.
 
 ## 7. Check it worked
-- `hermes hw list` prints your machines with `console=`, `agent=` and `ssh=` columns.
+- `hermes hw list` prints your machines with `console=`, `agent=`, `ssh=` and `policy=` columns.
 - The Horos page loads; a `never` machine reads *not monitored* and its Check now answers 403.
 - A `watched` or `on-request` machine reads up/down after a check (`HH/plugin-data/horos/health.json` holds the result).
 - Process evidence the shipped runner was used: `ps -eo args | grep "[s]sh -F"` while a check runs.

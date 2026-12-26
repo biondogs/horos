@@ -79,6 +79,15 @@ def preset_for(rec: dict) -> dict:
     return preset_policy(level_of(rec))
 
 
+def policy_name(policy) -> str:
+    """The installed policy in one word: its preset, "+edited" when the operator changed it, "-" without one."""
+    if not policy:
+        return "-"
+    preset = policy.get("preset")
+    known = [_policy_for(preset), _policy_for(preset, True)] if preset in PRESET_GROUPS else []
+    return preset if policy in known else f"{preset}+edited"
+
+
 def validate_policy(policy) -> dict:
     """The page's save path (9.3): every field present and of the right shape, or PolicyError. Returns it."""
     if not isinstance(policy, dict):

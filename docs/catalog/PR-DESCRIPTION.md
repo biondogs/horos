@@ -1,6 +1,6 @@
 # plugin-catalog: add horos (community, tools)
 
-Adds `plugin-catalog/horos.yaml`: Horos 2.2.1, pinned to the commit in the entry, `subdir: horos` (38 files, MIT; the
+Adds `plugin-catalog/horos.yaml`: Horos 2.3.0, pinned to the commit in the entry, `subdir: horos` (39 files, MIT; the
 repo root holds tests, the e2e harness and the Rust daemon sources, none installed).
 
 ## What it does
@@ -27,6 +27,9 @@ the operator allows it for that machine (off by default; no agent tool can chang
 - **Reads outside its data dir:** the gateway's ssh config (Host aliases) and the keys ssh uses.
 - **Writes outside its data dir:** binding a profile to a machine edits that profile's `config.yaml` through
   `hermes config set` (terminal backend and machine).
+- **Messages to a session:** when a command an agent started on a machine outlasts the call, one message (`ctx.inject_message`:
+  machine, exit code, duration, handle; never output) goes to the session that started it. Only with the operator's
+  `allow_gateway_injection`.
 - **Credentials:** stores vault reference names only, never values; no route, tool or flag reveals a secret. The vault
   session is the `bw_session` secret setting (`BW_SESSION`), read with `agent.secret_scope.get_secret`.
 
@@ -46,8 +49,8 @@ the operator allows it for that machine (off by default; no agent tool can chang
   - `terminal_backend.py`: `tools.environments.base.FileFetchError` (raised from the provider's `fetch_file`).
   - `dashboard/plugin_api.py`: `hermes_cli.webapp_sign_in.cookie_gateway` (operator routes require the signed-in cookie
     leg; without it only the standalone dashboard's cookie names are read).
-- Tests: 867 unit tests run, 10 skipped, none fails. 93 daemon tests pass on Linux. Real-Hermes e2e (smoke, parity):
-  24 pass, 0 fail, 1 skipped.
+- Tests: 883 unit tests run, 11 skipped, none fails. 98 daemon tests pass on Linux. Real-Hermes e2e (smoke, parity),
+  run on 2.2.0: 24 pass, 0 fail, 1 skipped.
 
 ## Screenshots
 

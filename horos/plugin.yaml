@@ -1,6 +1,6 @@
 name: horos
 label: Horos
-version: "2.2.1"
+version: "2.3.0"
 manifest_version: 2
 tags: [hardware, inventory, ssh, health]
 description: "Hardware inventory. One YAML file of machines (board, access, type, lock, contact, watched, vault refs), hw_* tools and an hw CLI, a report in md/json. Mutations touch the inventory file only; a machine is contacted only as its per-entity contact policy allows (default never)."

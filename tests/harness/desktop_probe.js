@@ -273,6 +273,7 @@ const press = (k) => {
         if (url.endsWith("/agent/policy")) return opts.method === "PUT" ? json(200, { saved: true, pushed: true }) : json(200, policyGet);
         if (url.endsWith("/agent/stats")) return json(200, statsFor(mode));
         if (url.indexOf("/agent/log") >= 0) return json(200, { lines: [{ ts: 1, method: "exec.run" }, { ts: 2, method: "fs.read" }] });
+        if (url.endsWith("/agent/jobs")) return json(200, { running: ["make all"], terminals: ["build"], hidden: [] });
         if (url.endsWith("/agent/upgrade")) return json(200, { ok: true, version: "0.1.1" });
         if (url.endsWith("/agent/install")) return mode === "agent-fail" ? json(500, { detail: "needs_a_login_shell" }) : json(200, { ok: true, unit_kind: "user" });
         if (url.endsWith("/agent/uninstall")) return json(200, { ok: true, removed: [], binary_removed: true, refs_left: 0 });
@@ -464,11 +465,12 @@ const press = (k) => {
     if (step === "panel") {
       click(find(mount, "horos-agent-upgrade")); await settle();
       const upDialog = !!find(mount, "horos-agent-upgrade-confirm"), upPlaced = nextTo(find(mount, "horos-agent-upgrade-confirm"), "horos-agent-upgrade");
+      const upJobs = txt("horos-agent-upgrade-jobs");
       click(find(mount, "horos-agent-upgrade-ok")); await settle();
       click(find(mount, "horos-agent-uninstall")); await settle();
       const decomDialog = !!find(mount, "horos-decom"), decomPlaced = nextTo(find(mount, "horos-decom"), "horos-agent-uninstall");
       click(find(mount, "horos-decom-ok")); await settle();
-      panel = Object.assign({ section, disks, log: logText, upDialog, upPlaced, decomDialog, decomPlaced, text: box ? box.textContent : null,
+      panel = Object.assign({ section, disks, log: logText, upDialog, upJobs, upPlaced, decomDialog, decomPlaced, text: box ? box.textContent : null,
                 calls: calls.slice(seen).map((c) => c.method + " " + c.url),
                 bodies: calls.slice(seen).map((c) => c.body) }, stats);
     } else {

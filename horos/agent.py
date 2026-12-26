@@ -240,6 +240,11 @@ class Connection:
             raise RpcFailure(e["code"], e["message"], e.get("data"))
         return Reply(reply["result"], {s: bytes(b) for s, b in inbound.items()})
 
+    def abort(self):
+        """Ends the bridge under a call another thread is still waiting in; close() would wait for that call."""
+        self.broken = True
+        self._closer()
+
     def close(self):
         self.broken = True
         with self._cv:
@@ -251,6 +256,38 @@ class Connection:
             with contextlib.suppress(OSError):
                 part.close()
         self._closer()
+
+
+ANSWER_S = 15  # a short question to a machine: ssh's own connect timeout, the handshake and the answer
+
+
+def within(seconds, spawn, work):
+    """``work(spawn)`` for a question that must not hang on a daemon or network that stopped answering: after ``seconds``
+    its bridges are ended and the machine counts as not reached."""
+    opened, box = [], {}
+
+    def dial(argv):
+        opened.append(spawn(argv))
+        return opened[-1]
+
+    def go():
+        try:
+            box["result"] = work(dial)
+        except Exception as exc:  # noqa: BLE001 - raised again in the caller below
+            box["error"] = exc
+
+    worker = threading.Thread(target=go, name="horos-question", daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        for conn in opened:
+            conn.abort()
+        raise BridgeDown(f"no answer within {seconds:g} s")
+    if isinstance(box.get("error"), OSError):
+        raise BridgeDown(str(box["error"]) or "the bridge ended") from box["error"]
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
 
 
 MUX_PERSIST_S = 60  # an idle master lives this long: a revoked key stops opening channels soon after its last use
