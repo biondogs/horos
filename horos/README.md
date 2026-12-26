@@ -155,7 +155,8 @@ plugins:
 ```
 Without it the handle works all the same and the agent has to poll. No message comes when the agent itself saw the end with
 `hw_proc_poll`, when the machine's policy has no `proc` group (the call then waits, as nobody could use the
-handle), or after a gateway restart or an update of Horos in a running gateway (the job and its handle remain). Machines
+handle), or after a gateway restart or an update of Horos in a running gateway (the job and its handle remain).
+When Hermes reloads its plugins while the command runs, the message comes with the next tool call of any chat in that profile. Machines
 need `horos-agentd` 0.3.0; on an older daemon the call waits until the command ends.
 
 CLI (`hw <command>`): `list` (`--board --type --watched yes|no --contact`), `add <machine> <board> <access>`

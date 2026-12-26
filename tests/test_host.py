@@ -1,6 +1,7 @@
 """host.py: the profile rule (access control), homes, settings and secrets, bound to Services and not; and the report POST."""
 
 import http.server
+import importlib.util
 import os
 import sys
 import tempfile
@@ -28,7 +29,7 @@ class Base(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve() / "hermes"
         self.root.mkdir()
-        self.env(HERMES_HOME=str(self.root), HERMES_PROFILE_NAME="", HERMES_PROFILE="")
+        self.env(HERMES_HOME=str(self.root), HERMES_PROFILE_NAME="", HERMES_PROFILE="", HERMES_KANBAN_TASK="")
         self.addCleanup(host.bind, None)
 
     def env(self, **values):
@@ -56,6 +57,7 @@ class Profile(Base):
         self.assertEqual(host.profile(), "coder")
 
     def test_a_pinned_worker_is_the_pin(self):
+        self.env(HERMES_KANBAN_TASK="t1")
         for process in ("default", "coder"):
             for pins, want in (({"HERMES_PROFILE_NAME": "worker"}, "worker"), ({"HERMES_PROFILE": " worker "}, "worker"),
                                ({"HERMES_PROFILE_NAME": "first", "HERMES_PROFILE": "second"}, "first")):
@@ -65,7 +67,7 @@ class Profile(Base):
                     self.assertEqual(host.profile(), want)
 
     def test_a_pin_does_not_rename_a_call_served_for_another_profile(self):
-        self.env(HERMES_PROFILE_NAME="worker", HERMES_PROFILE="worker")
+        self.env(HERMES_PROFILE_NAME="worker", HERMES_PROFILE="worker", HERMES_KANBAN_TASK="t1")
         self.serve("coder")
         self.assertEqual(host.profile(), "coder")
         self.env(HERMES_HOME=str(self.home("coder")))
@@ -76,7 +78,7 @@ class Profile(Base):
         self.home("coder").mkdir(parents=True)
         link = self.root.parent / "link"
         link.symlink_to(self.root)
-        self.env(HERMES_HOME=str(link / "profiles" / "coder"), HERMES_PROFILE="worker")
+        self.env(HERMES_HOME=str(link / "profiles" / "coder"), HERMES_PROFILE="worker", HERMES_KANBAN_TASK="t1")
         self.serve("coder")
         self.assertEqual(host.profile(), "worker")
 
@@ -100,19 +102,47 @@ class Profile(Base):
                     self.serve("custom", home=self.home(name))
                     self.assertEqual(host.profile(), name)
 
-    def test_a_pin_names_nobody_in_a_process_that_serves_profiles(self):
+    def test_a_home_below_a_profile_belongs_to_it(self):
+        for name in ("ops", "dev"):
+            (self.home(name) / "sub" / "deep").mkdir(parents=True)
+        (self.home("ops") / "profiles" / "inner").mkdir(parents=True)
+        for home, want in (("ops/sub", "ops"), ("ops/sub/deep", "ops"), ("ops/profiles/inner", "ops"), ("ops/../dev", "dev"),
+                           ("dev/sub/..", "dev")):
+            with self.subTest(home=home):
+                self.serve("custom", home=self.home(home))
+                self.assertEqual(host.profile(), want)
+
+    def test_a_leftover_pin_names_nobody_outside_a_worker(self):
         self.env(HERMES_PROFILE_NAME="wide", HERMES_PROFILE="wide")
-        for role in ("gateway", "serve"):
+        for role in ("cli", "tui", "gateway", "serve"):
             with self.subTest(role=role):
                 self.serve("default", process_role=role)
                 self.assertEqual(host.profile(), "default")
+
+    def test_a_renamed_profile_is_known_by_its_new_name_and_one_that_moved_away_is_refused(self):
+        class Services:
+            process_role, home = "gateway", self.home("ops")
+
+            @property
+            def profile_home(self):
+                if self.home is None:
+                    raise RuntimeError("no profile name leads here any more")
+                return self.home
+        services = Services()
+        host.bind(services)
+        self.assertEqual(host.profile(), "ops")
+        services.home = self.home("newops")
+        self.assertEqual(host.profile(), "newops")
+        services.home = None
+        with self.assertRaises(RuntimeError):
+            host.profile()
 
     def test_the_profile_is_still_known_after_the_plugin_was_reloaded(self):
         self.env(HERMES_HOME=str(self.home("coder")))
         services = FakeServices(profile="coder", profile_home=self.home("coder"))
         host.bind(services.to_services())
         services.dispose()  # what Hermes does to the old activation; its open terminals go on
-        self.assertEqual(host.profile(), "coder")
+        self.assertEqual((host.profile(), host.profile_home()), ("coder", self.home("coder")))
 
     def test_without_services_there_is_no_profile_even_when_pinned(self):
         self.env(HERMES_PROFILE_NAME="worker", HERMES_PROFILE="worker")
@@ -180,6 +210,23 @@ class Values(Base):
         self.env(HOROS_TEST_SECRET="another profile's")
         host.read_secrets_with({"HOROS_TEST_SECRET": "this profile's"}.get)
         self.assertEqual(host.secret("HOROS_TEST_SECRET"), "this profile's")
+
+    def test_the_dashboard_page_hands_its_copy_hermes_lookup(self):
+        scope = SimpleNamespace(get_secret={"HOROS_TEST_SECRET": "this profile's"}.get)
+        with mock.patch.dict(sys.modules, {"agent": SimpleNamespace(secret_scope=scope), "agent.secret_scope": scope}):
+            for name in [n for n in sys.modules if n.split(".")[0] == "horos_dash_pkg"]:
+                del sys.modules[name]
+            path = Path(host.__file__).with_name("dashboard") / "plugin_api.py"
+            spec = importlib.util.spec_from_file_location("page_under_test", path)
+            page = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(page)
+            self.assertEqual(page._pkg().host.secret("HOROS_TEST_SECRET"), "this profile's")
+
+    def test_keys_are_compared_by_value(self):
+        self.assertEqual(store._load("{1: a, '1': b}"), {1: "a", "1": "b"})
+        for text in ("{true: a, True: b}", "{~: a, null: b}", "a: &a {x: 1}\nb: {<<: *a, <<: *a}"):
+            with self.subTest(text), self.assertRaises(store.HorosError):
+                store._load(text)
 
     def test_a_key_given_twice_is_refused_not_half_read(self):
         path = self.root / "teams.yaml"

@@ -22,7 +22,7 @@ import horos  # noqa: E402
 from hermes_sdk.hooks import tool as tool_hooks  # noqa: E402
 from hermes_sdk.testing import TestHost  # noqa: E402
 
-from horos import sdk_guard, ssh_guard  # noqa: E402
+from horos import agent_tools, job_watch, sdk_guard, ssh_guard  # noqa: E402
 from horos.console import Audit  # noqa: E402
 from horos.store import Inventory  # noqa: E402
 from horos.teams import Teams  # noqa: E402
@@ -435,6 +435,16 @@ class Registration(unittest.TestCase):
     def test_the_group_subscribes_the_guard_to_before_call_only(self):
         self.assertEqual([(s.hook, s.callback) for s in sdk_guard.group.subscriptions],
                          [(tool_hooks.before_call, sdk_guard.guard_ssh)])
+
+    def test_a_plugin_reload_keeps_the_watched_jobs_and_a_tool_call_brings_a_live_session(self):
+        self.addCleanup(agent_tools.configure)
+        activate(self)
+        watch = agent_tools._state["watch"]
+        activate(self)
+        self.assertIs(agent_tools._state["watch"], watch)
+        with mock.patch.object(job_watch, "latest_session", None):
+            before_call("terminal", {"command": "ls"})
+            self.assertIsNotNone(job_watch.latest_session)
 
     def test_setup_turns_the_guard_on_unless_the_setting_is_off(self):
         self.assertIn("pre_tool_call", horos.plugin.declarations()["provides_hooks"])

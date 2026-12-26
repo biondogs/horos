@@ -55,11 +55,12 @@ class _Loader(yaml.SafeLoader):
 
     def construct_mapping(self, node, deep=False):
         seen = set()
-        for key, _value in node.value:
+        for key, _value in node.value if isinstance(node, yaml.MappingNode) else ():
             if isinstance(key, yaml.ScalarNode):
-                if key.value in seen:
+                value = "<<" if key.tag == "tag:yaml.org,2002:merge" else self.construct_object(key)
+                if value in seen:
                     raise HorosError(f"line {key.start_mark.line + 1}: {key.value!r} is given twice")
-                seen.add(key.value)
+                seen.add(value)
         return super().construct_mapping(node, deep)
 
 
