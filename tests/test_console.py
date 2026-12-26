@@ -939,30 +939,27 @@ class C15Defaults(unittest.TestCase):
         self.assertEqual(got["idle_timeout_s"], 60)
         self.assertEqual(got["max_sessions_global"], 4)
 
-    def _ctx(self):
-        ctx = mock.MagicMock()
-        ctx.get_config = lambda k, d=None: d
-        return ctx
+    def activate(self, entries):
+        from tests.activated import activate
+        with mock.patch.object(horos.settings, "_read_plugin_entries", return_value=entries):
+            return activate(self)
 
     def test_legacy_key_without_new_key_refuses_to_load(self):
-        ctx = self._ctx()
-        with self.assertRaises(horos.LegacyConfigError) as cm:
-            horos.register(ctx, entries={self.LEGACY: {"settings": {}}})
+        with self.assertRaises(horos.LegacyConfigError) as cm, \
+                mock.patch.object(horos.agent_tools, "configure") as tools, \
+                mock.patch.object(horos.ssh_guard, "configure") as guard:
+            self.activate({self.LEGACY: {"settings": {}}})
         self.assertIn(f"plugins.entries.{self.LEGACY}", str(cm.exception))
         self.assertIn("plugins.entries.horos", str(cm.exception))
-        ctx.register_tool.assert_not_called()
-        ctx.register_cli_command.assert_not_called()
+        tools.assert_not_called()
+        guard.assert_not_called()
 
     def test_both_keys_or_neither_loads(self):
         for entries in ({self.LEGACY: {}, "horos": {}}, {"horos": {}}, {}):
-            ctx = self._ctx()
-            horos.register(ctx, entries=entries)
-            self.assertEqual(ctx.register_tool.call_count, 29)
+            self.assertEqual(len(self.activate(entries).plugin.tools), 29)
 
     def test_plugin_registers_no_session_tool(self):
-        ctx = self._ctx()
-        horos.register(ctx, entries={})
-        names = [c.kwargs["name"] for c in ctx.register_tool.call_args_list]
+        names = [t.name for t in horos.plugin.tools]
         self.assertEqual(sorted(names), sorted(["hw_list", "hw_add", "hw_retire", "hw_type", "hw_board", "hw_lock", "hw_watch",
                                                 "hw_contact", "hw_report", "hw_cred_list", "hw_cred_due", "hw_cred_plan",
                                                 "hw_stats", "hw_exec", "hw_script",
@@ -971,11 +968,11 @@ class C15Defaults(unittest.TestCase):
                                                 "hw_pty_open", "hw_pty_run", "hw_pty_send", "hw_pty_screen",
                                                 "hw_pty_close"]))
         agent_tools = {"hw_exec", "hw_script", "hw_proc_start", "hw_pty_open"}  # M4/M5: argv/env as data (spec 9.2), never a shell string
-        for c in ctx.register_tool.call_args_list:
-            props = set(c.kwargs["schema"]["parameters"]["properties"])
+        for tool in horos.plugin.tools:
+            props = set(tool.schema["parameters"]["properties"])
             banned = {"command", "argv", "cmd", "env", "alias", "ssh_alias", "console", "nonce", "url"}
-            allowed = ({"argv", "env"} if c.kwargs["name"] in agent_tools else set()) | ({"command"} if c.kwargs["name"] == "hw_pty_run" else set())
-            self.assertFalse(props & (banned - allowed), c.kwargs["name"])
+            allowed = ({"argv", "env"} if tool.name in agent_tools else set()) | ({"command"} if tool.name == "hw_pty_run" else set())
+            self.assertFalse(props & (banned - allowed), tool.name)
         # the dashboard module registers no tool and nothing in it is reachable as one
         src = (PLUGIN_DIR / "dashboard" / "plugin_api.py").read_text()
         self.assertNotIn("register_tool", src)
@@ -1019,17 +1016,13 @@ class C16Seed(unittest.TestCase):
             self.assertFalse(self.inv.path.exists() and self.inv.load(), body)
 
     def test_cli_import_exit_code_nonzero_on_bad_record(self):
-        import argparse
-        ctx = mock.MagicMock()
-        ctx.get_config = lambda k, d=None: self.inv.path.as_posix() if k == "inventory_path" else d
-        horos.register(ctx, entries={})
-        parser = argparse.ArgumentParser()
-        cli = {c.args[0]: c.kwargs for c in ctx.register_cli_command.call_args_list}["hw"]
-        cli["setup_fn"](parser)
+        from tests.activated import activate
+        from tests.test_sdk_cli import hw
+        activate(self, {"inventory_path": self.inv.path.as_posix()})
         bad = self.seed("records:\n  - {id: 'BAD', machine: x, board: b}\n")
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            rc = cli["handler_fn"](parser.parse_args(["import", str(bad)]))
+            rc = hw("import", str(bad))
         self.assertNotEqual(rc, 0)
 
     def test_example_seed_only_documentation_addresses_and_fake_names(self):

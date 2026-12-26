@@ -1,4 +1,4 @@
-"""R2-04 G1 tests: the ssh guard (a Hermes pre_tool_call hook) refuses terminal/code calls that ssh to an inventory machine.
+"""R2-04 G1 tests: the ssh guard (an SDK tool.before_call handler) refuses terminal/code calls that ssh to an inventory machine.
 
 Run: TMPDIR=$(mktemp -d /tmp/horos.XXXXXX) python3 -m unittest discover -s tests -t . -p 'test_ssh_guard.py'
 """
@@ -19,10 +19,14 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import horos  # noqa: E402
-from horos import ssh_guard  # noqa: E402
+from hermes_sdk.hooks import tool as tool_hooks  # noqa: E402
+from hermes_sdk.testing import TestHost  # noqa: E402
+
+from horos import sdk_guard, ssh_guard  # noqa: E402
 from horos.console import Audit  # noqa: E402
 from horos.store import Inventory  # noqa: E402
 from horos.teams import Teams  # noqa: E402
+from tests.activated import activate  # noqa: E402
 
 BLOCK = ["ssh box-a uptime", "ssh -p 22 -i ~/.ssh/k root@box-a-ssh 'ls -la'", "sudo -u root ssh box-b", "env A=1 ssh box-a",
          "scp ./f box-a:/tmp/", "rsync -av ./d user@box-b:/srv", "bash -c 'ssh box-a id'", 'sh -lc "cd /; ssh box-b ls"',
@@ -36,6 +40,13 @@ BLOCK = ["ssh box-a uptime", "ssh -p 22 -i ~/.ssh/k root@box-a-ssh 'ls -la'", "s
 ALLOW = ["ls -la", "echo ssh box-a", "ssh other-host", "grep box-a /etc/hosts", "cat notes-box-a.txt", "scp a b",
          "git clone https://github.com/x/box-a", "python3 -c 'print(1)'", "ssh-keygen -t ed25519", "curl http://box-a:8080/",
          "cd /x\nls box-a\necho ssh box-b", "if grep box-a /etc/hosts; then echo ssh; fi", "autossh -M 0 other-host"]
+
+
+def before_call(tool_name, args, **ids):
+    """One proposed tool call through the plugin group: None, or the block Hermes receives."""
+    with TestHost(sdk_guard.group) as host:
+        [answer] = host.fire_hook(tool_hooks.before_call, {"tool_name": tool_name, "args": args, **ids})
+    return answer
 
 
 class Base(unittest.TestCase):
@@ -58,8 +69,7 @@ class Base(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def hook(self, command, tool="terminal"):
-        return ssh_guard.pre_tool_call(tool_name=tool, args={ssh_guard.TOOLS[tool]: command}, session_id="s1",
-                                       task_id="t1", tool_call_id="c1")
+        return before_call(tool, {ssh_guard.TOOLS[tool]: command}, session_id="s1", task_id="t1", tool_call_id="c1")
 
     def refused(self, command, tool="terminal"):
         """The refusal text; fails when the call was let through."""
@@ -103,9 +113,10 @@ class Matching(Base):
         self.assertIsNone(self.hook("print('box-a')\nimport subprocess\nsubprocess.run(['ls'])", "execute_code"))
 
     def test_other_tools_and_malformed_args_are_never_touched(self):
-        self.assertIsNone(ssh_guard.pre_tool_call(tool_name="read_file", args={"path": "ssh box-a"}))
-        self.assertIsNone(ssh_guard.pre_tool_call(tool_name="terminal", args={"command": ["ssh", "box-a"]}))
-        self.assertIsNone(ssh_guard.pre_tool_call(tool_name="terminal", args=None))
+        self.assertIsNone(before_call("read_file", {"path": "ssh box-a"}))
+        self.assertIsNone(before_call("terminal", {"command": ["ssh", "box-a"]}))
+        self.assertIsNone(before_call("terminal", {}))
+        self.assertIsNone(ssh_guard.pre_tool_call(tool_name="terminal", args=None))  # the SDK always passes a mapping
 
     def test_unbalanced_quotes_fall_back_to_the_word_match(self):
         self.assertEqual(self.hook("ssh box-a 'echo hi")["action"], "block")
@@ -149,6 +160,16 @@ class Behaviour(Base):
         ssh_guard.configure(inventory=lambda: (_ for _ in ()).throw(OSError("unreadable")))
         with self.assertLogs("horos.ssh_guard", "WARNING"):
             self.assertIsNone(self.hook("ssh box-a id"))
+
+    def test_an_error_past_the_inventory_check_reaches_hermes(self):
+        """Hermes blocks a call whose before_call handler raised; the group must not turn that into a pass."""
+        class Broken:
+            def write(self, *a, **kw):
+                raise RuntimeError("audit")
+
+        ssh_guard.configure(audit=lambda: Broken())
+        with self.assertRaisesRegex(RuntimeError, "audit"):
+            self.hook("ssh box-a id")
 
     def test_the_audit_failing_still_refuses(self):
         ssh_guard.configure(audit=lambda: Audit(self.tmp / "no-dir" / "x" / "audit.jsonl"))
@@ -411,31 +432,15 @@ class Hops(Base):
 
 
 class Registration(unittest.TestCase):
-    def test_register_installs_the_hook_and_the_setting_defaults_on(self):
-        hooks, cfg = [], {}
+    def test_the_group_subscribes_the_guard_to_before_call_only(self):
+        self.assertEqual([(s.hook, s.callback) for s in sdk_guard.group.subscriptions],
+                         [(tool_hooks.before_call, sdk_guard.guard_ssh)])
 
-        class Ctx:
-            def get_config(self, k, d=None):
-                return cfg.get(k, d)
-
-            def register_tool(self, **kw):
-                pass
-
-            def register_cli_command(self, *a, **kw):
-                pass
-
-            def register_skill(self, *a, **kw):
-                pass
-
-            def register_hook(self, name, fn, **kw):
-                hooks.append((name, fn))
-
-        horos.register(Ctx(), entries={})
-        self.assertEqual(hooks, [("pre_tool_call", ssh_guard.pre_tool_call)])
-        self.assertIs(horos._state["cfg"]["ssh_guard"], True)
-        cfg["ssh_guard"] = False
-        horos.register(Ctx(), entries={})
-        self.assertIs(horos._state["cfg"]["ssh_guard"], False)
+    def test_setup_turns_the_guard_on_unless_the_setting_is_off(self):
+        self.assertIn("pre_tool_call", horos.plugin.declarations()["provides_hooks"])
+        activate(self)
+        self.assertTrue(ssh_guard._state["enabled"]())
+        activate(self, {"ssh_guard": False})
         self.assertFalse(ssh_guard._state["enabled"]())
 
 

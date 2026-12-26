@@ -20,10 +20,10 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import horos  # noqa: E402
 from horos import agent, store  # noqa: E402
 from horos.agent_policy import PolicyDenied, check_policy, policy_sha256, preset_for, preset_policy  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
+from tests.activated import activate  # noqa: E402
 from tests.fake_agentd import FakeDaemon  # noqa: E402
 
 SHA = "ab" * 32
@@ -75,23 +75,8 @@ class ModelCase(unittest.TestCase):
         return self.inv.set_lock(name, lock) if lock else out
 
     def tools(self):
-        tools = {}
-
-        class Ctx:
-            def get_config(s, k, d=None):
-                return {"inventory_path": str(self.inv.path)}.get(k, d)
-
-            def register_tool(s, **kw):
-                tools[kw["name"]] = kw
-
-            def register_cli_command(s, name, **kw):
-                pass
-
-            def register_skill(s, name, path, *a, **kw):
-                pass
-
-        horos.register(Ctx())
-        return lambda n, a: json.loads(tools[n]["handler"](a))
+        host = activate(self, {"inventory_path": str(self.inv.path)})
+        return lambda n, a: json.loads(host.call_tool(n, a))
 
     def test_ra13_connected_only_via_operator_path(self):
         inv, call = self.inv, self.tools()

@@ -1,0 +1,543 @@
+"""The operator's ``hw`` CLI, and the operator actions the dashboard page shares with it."""
+
+from __future__ import annotations
+
+import getpass
+import json
+import sys
+from pathlib import Path
+
+from . import agent as agent_mod
+from . import agent_lifecycle
+from . import agent_policy as agent_policy_mod
+from . import agent_tools
+from . import bindings as bindings_mod
+from . import console as console_mod
+from . import cred_ca as cred_ca_mod
+from . import cred_vault as cred_vault_mod
+from . import credentials as credentials_mod
+from . import host
+from . import probe as probe_mod
+from . import report as report_mod
+from . import teams as teams_mod
+from .agent import AgentError
+from .settings import _health, _inv, _read_plugin_entries, _state
+from .store import AGENT_LIVE, CONNECTED, PLUGIN_ID, HorosError, data_dir
+from .tools import _cred_rows
+
+
+def _lifecycle(inv) -> agent_lifecycle.Lifecycle:
+    return agent_lifecycle.Lifecycle(inv, agent_lifecycle.make_env({"user_id": getpass.getuser(), "provider": "cli"}))
+
+
+def _says_y(ui, question) -> bool:
+    """Only y goes ahead. CliUI.confirm would also take yes."""
+    return ui is not None and (ui.ask(f"{question} [y/N]") or "").strip().lower() == "y"
+
+
+def _confirmed(args, what, inv, env) -> bool:
+    """9.3: ending a daemon ends its running jobs and PTY sessions; they are named, also with --yes, then the operator
+    confirms (or passed --yes)."""
+    if (inv.get(args.machine).get("agent") or {}).get("state") in AGENT_LIVE:
+        for line in _what_ends(inv, args.machine, env):
+            print(line, flush=True)
+    return args.yes or _says_y(
+        args.ui, f"{what} {args.machine}? Running background jobs and PTY sessions on it end.")
+
+
+def agent_policy_view(rec) -> dict:
+    """R2-04 P1: the record's policy, the level's default and whether they differ (GET policy route and hw agent policy)."""
+    policy = (rec.get("agent") or {}).get("policy")
+    default = agent_policy_mod.preset_for(rec)
+    return {"preset": (policy or {}).get("preset"), "policy": policy, "default_policy": default,
+            "differs": bool(policy) and policy != default}
+
+
+def push_policy(inv, machine, policy, env) -> tuple:
+    """6: the daemon re-checks policy.json; push sys.set_policy over a bridge when the machine is connected,
+    else store only (the next handshake pushes a stale policy anyway, 8.2)."""
+    rec = inv.get(machine)
+    if rec["contact"] != CONNECTED:
+        return False, None
+    try:
+        with agent_mod.open_session(rec, agent_mod.BridgeEnv(env.cfg, env.aliases, spawn=env.spawn), "tool") as s:
+            s.call("sys.set_policy", {"policy": policy}, caller=agent_mod.GATEWAY)
+        return True, None
+    except agent_mod.AgentRefused:
+        return False, None  # frozen or otherwise without access: stored; the next handshake pushes
+    except AgentError as exc:
+        return False, str(exc)
+
+
+def agent_policy_set(inv, machine, env, policy=None, preset=None) -> dict:
+    """R2-04 P1: 9.3's save, shared by PUT policy and hw agent policy. Raises PolicyError for a bad or ambiguous input."""
+    if (policy is None) == (preset is None):
+        raise agent_policy_mod.PolicyError("give exactly one of policy or preset")
+    policy = agent_policy_mod.preset_named(preset) if preset else agent_policy_mod.validate_policy(policy)
+    inv.set_agent(machine, {"policy": policy})
+    pushed, error = push_policy(inv, machine, policy, env)
+    out = {"saved": True, "pushed": pushed, "preset": policy["preset"], "policy": policy,
+           "differs": policy != agent_policy_mod.preset_for(inv.get(machine))}
+    return out if error is None else {**out, "error": error}
+
+
+def agent_log_tail(inv, machine, env, lines) -> list:
+    """R2-04 P1: the daemon log tail (sys.log_tail, operator caller), shared by GET log and hw agent log."""
+    if not 1 <= lines <= 500:
+        raise ValueError("lines must be between 1 and 500")
+    rec = inv.get(machine)
+    with agent_mod.open_session(rec, agent_mod.BridgeEnv(env.cfg, env.aliases, spawn=env.spawn), "stats") as s:
+        reply = s.call("sys.log_tail", {"lines": lines},
+                       caller={"kind": "operator", "profile": "", "session": "", "tool": "agent_log"})
+    return reply.result.get("entries", [])
+
+
+def agent_jobs(inv, machine, env) -> dict:
+    """What runs under the machine's daemon: background jobs and open terminals, shared by hw agent jobs, the upgrade and
+    uninstall confirms and GET jobs. A policy that turns a group off also hides it: ``hidden`` names those."""
+    rec = inv.get(machine)
+    who = {"kind": "operator", "profile": "", "session": "", "tool": "agent_jobs"}
+
+    def ask(spawn):
+        out = {"jobs": [], "terminals": [], "hidden": []}
+        with agent_mod.open_session(rec, agent_mod.BridgeEnv(env.cfg, env.aliases, spawn=spawn), "stats") as s:
+            for key, method, field in (("jobs", "proc.list", "procs"), ("terminals", "pty.list", "sessions")):
+                try:
+                    out[key] = s.call(method, caller=who).result[field]
+                except agent_mod.RpcFailure as exc:
+                    if exc.code != "policy_denied":
+                        raise
+                    out["hidden"].append(key)
+        out["terminals"] = [t for t in out["terminals"] if t.get("alive")]
+        return out
+
+    return agent_mod.within(agent_mod.ANSWER_S, env.spawn, ask)
+
+
+def job_label(job) -> str:
+    """How a job or terminal is named to the operator; a daemon before 0.3.0 does not report the command."""
+    command = " ".join((job.get("argv") or []))
+    name = job.get("name") or command or f"pid {job.get('pid')}"
+    return " ".join(name.split())[:80]
+
+
+def _what_ends(inv, machine, env) -> list:
+    """The lines the operator sees before an upgrade or uninstall ends what runs under the daemon."""
+    try:
+        now = agent_jobs(inv, machine, env)
+    except AgentError as exc:
+        return [f"could not list what runs on {machine}: {exc}"]
+    lines = [f"  job {j['handle']}: {job_label(j)}, running {round(j['duration_ms'] / 1000)} s"
+             for j in now["jobs"] if j.get("running")]
+    lines += [f"  terminal {t['sid']}: {job_label(t)}" for t in now["terminals"]]
+    lines = [f"ends on {machine}:", *lines] if lines else []
+    if now["hidden"]:
+        lines.append(f"not shown, because the policy of {machine} turns them off: {', '.join(now['hidden'])}")
+    return lines
+
+
+def agent_ssh_audit(machine, audit, who):
+    """The ``changed`` callback of set_agent_ssh / set_type: one agent_ssh_set line, or the change does not happen."""
+    def changed(old, new):
+        try:
+            audit.write("agent_ssh_set", machine=machine, old=old, new=new, who=who)
+        except console_mod.AuditError as exc:
+            raise HorosError(f"{machine!r} is unchanged: the agent ssh audit line could not be written: {exc}") from exc
+    return changed
+
+
+def agent_ssh_set(inv, machine, value, audit, who) -> dict:
+    """The operator's agent ssh change, shared by hw ssh and PATCH /machines."""
+    return inv.set_agent_ssh(machine, value, changed=agent_ssh_audit(machine, audit, who))
+
+
+def _agent_cli(args, inv) -> int:
+    if args.action is None:
+        print("hw agent: install|upgrade|uninstall|status|jobs|policy|log", file=sys.stderr)
+        return 2
+    life = _lifecycle(inv)
+    if args.action == "status":
+        print(json.dumps(life.status(args.machine), sort_keys=True))
+        return 0
+    if args.action == "policy":
+        if args.preset is None and args.file is None:
+            print(json.dumps(agent_policy_view(inv.get(args.machine)), sort_keys=True))
+            return 0
+        policy = None
+        if args.file is not None:
+            import yaml
+            try:
+                policy = yaml.safe_load(Path(args.file).read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError) as exc:
+                raise agent_policy_mod.PolicyError(f"cannot read the policy file: {exc}") from exc
+        print(json.dumps(agent_policy_set(inv, args.machine, life.env, policy, args.preset), sort_keys=True))
+        return 0
+    if args.action == "log":
+        for entry in agent_log_tail(inv, args.machine, life.env, args.lines):
+            print(entry if isinstance(entry, str) else json.dumps(entry, sort_keys=True))
+        return 0
+    if args.action == "jobs":
+        now = agent_jobs(inv, args.machine, life.env)
+        for j in now["jobs"]:
+            state = "running" if j["running"] else j.get("signal") or f"exit {j['exit_code']}"
+            print(f"{j['handle']}\tjob\t{state}\t{round(j['duration_ms'] / 1000)} s\t{job_label(j)}")
+        for t in now["terminals"]:
+            print(f"{t['sid']}\tterminal\topen\tidle {t['idle_s']} s\t{job_label(t)}")
+        for key in now["hidden"]:
+            print(f"hw: the policy of {args.machine} turns {key} off, so they are not listed", file=sys.stderr)
+        return 0
+    if not _confirmed(args, f"{args.action} the agent on", inv, life.env):
+        print("hw: not confirmed; nothing changed", file=sys.stderr)
+        return 1
+    if args.action == "uninstall":
+        res = life.uninstall(args.machine, args.force_forget)
+        print(res.get("warning") or f"uninstalled the agent on {args.machine}")
+    else:
+        done = (life.install if args.action == "install" else life.upgrade)(args.machine, args.unit)
+        way = "background" if done["unit"] == "background" else f"{done['unit']} unit"
+        print(f"{'installed' if args.action == 'install' else 'upgraded'} {args.machine}: {done['version']} ({way}, run as {done['run_as']})")
+        if done.get("linger_enabled"):
+            print(f"note: the install turned linger on for {done['run_as']} on {args.machine} (undo: loginctl disable-linger {done['run_as']})")
+    return 0
+
+
+def _operator():
+    """(the audit log, who) of an operator's CLI change."""
+    return console_mod.Audit(data_dir() / "console-audit.jsonl"), {"user_id": getpass.getuser(), "provider": "cli"}
+
+
+def cli(args) -> int:
+    cmd = args.hw_command
+    inv, cfg = _inv(), _state["cfg"]
+    try:
+        if cmd == "list":
+            w = {"yes": True, "no": False, None: None}[args.watched]
+            for r in inv.list(args.board, args.type, w, args.contact):
+                print(f"{r['machine']}\t{r['board']}\t{r['type']}\t{r['lock']}\t{r['contact']}\t"
+                      f"console={r['console_mode']}\tagent={r['agent_actions']}\tssh={r['agent_ssh']}"
+                      f"\tpolicy={agent_policy_mod.policy_name((r.get('agent') or {}).get('policy'))}")
+        elif cmd == "add":
+            inv.add(args.machine, args.board, args.access, args.type, args.vault, args.contact or "never", id=args.id,
+                    operator=True)
+            print(f"added {args.machine}")
+        elif cmd == "retire":
+            life = _lifecycle(inv)
+            if (inv.get(args.machine).get("agent") or {}).get("state", "none") != "none" and not _confirmed(
+                    args, "uninstall the agent and retire", inv, life.env):
+                print("hw: not confirmed; nothing changed", file=sys.stderr)
+                return 1
+            life.retire(args.machine, args.force_forget); _health().forget(args.machine)
+            print(f"retired {args.machine}")
+        elif cmd == "type":
+            inv.set_type(args.machine, args.type, operator=True, changed=agent_ssh_audit(args.machine, *_operator())); print("ok")
+        elif cmd == "board":
+            inv.set_board(args.machine, args.board, operator=True); print("ok")
+        elif cmd == "lock":
+            inv.set_lock(args.machine, args.lock); print("ok")
+        elif cmd == "watch":
+            inv.set_watch(args.machine, args.state == "on", operator=True); print("ok")
+        elif cmd == "contact":
+            inv.set_contact(args.machine, args.contact, operator=True); print("ok")
+        elif cmd == "ssh":
+            if args.value is None:
+                print(inv.get(args.machine)["agent_ssh"])
+            else:
+                rec = agent_ssh_set(inv, args.machine, {"allow": "allowed", "block": "blocked"}[args.value], *_operator())
+                print(f"{rec['machine']}: agent ssh {rec['agent_ssh']}")
+        elif cmd == "report":
+            text = report_mod.render(inv, args.format, _health()); print(text)
+            if args.notify:
+                sent = report_mod.notify(text, cfg["notify_target"])
+                print("notified" if sent else "notify_target not set; nothing sent")
+        elif cmd == "migrate-contact":
+            res = inv.migrate_contact(write=args.write)
+            for c in res["changes"]:
+                print(f"{'migrated' if res['written'] else 'would set'} {c['machine']}: contact {c['contact']}")
+            for m in res["skipped_frozen"]:
+                print(f"skipped {m}: frozen (unlock, then migrate)")
+            if res["written"]:
+                print(f"backup: {res['backup']}")
+            elif res["changes"] or res["skipped_frozen"]:
+                print("dry run; nothing written (use --write)")
+            else:
+                print("nothing to migrate")
+        elif cmd == "import":
+            res = inv.import_seed(args.file)
+            print(f"imported: {', '.join(res['added']) or 'nothing'}; skipped: {', '.join(res['skipped']) or 'none'}")
+        elif cmd == "console":
+            inv.set_console(args.machine, args.kind, args.ssh_alias, args.url); print("ok")
+        elif cmd == "notes":
+            if args.clear or args.text is not None:
+                inv.set_notes(args.machine, "" if args.clear else args.text); print("ok")
+            else:
+                print(inv.get(args.machine)["notes"])
+        elif cmd == "team":
+            return _team_cli(args)
+        elif cmd == "cred":
+            return _cred_cli(args, inv)
+        elif cmd == "agent":
+            return _agent_cli(args, inv)
+        elif cmd == "bindings":
+            print(json.dumps({"bindings": bindings_mod.list_bindings(_state.get("hermes_root"))}, sort_keys=True))
+        elif cmd in ("bind", "unbind"):
+            audit, who = _operator()
+            kw = {"audit": audit, "who": who, "runner": _state.get("hermes_runner"), "root": _state.get("hermes_root")}
+            if cmd == "bind":
+                bindings_mod.bind(inv, args.profile, args.machine, **kw)
+                print(f"bound {args.profile} to {args.machine}")
+            else:
+                bindings_mod.unbind(args.profile, **kw)
+                print(f"unbound {args.profile}")
+        elif cmd == "discover":
+            if not cfg["discovery"]:
+                print(f"discovery is off (plugins.entries.{PLUGIN_ID}.settings.discovery=false)")
+            else:
+                res = probe_mod.run(inv)
+                print(json.dumps(res, default=str))
+        elif cmd == "probe":
+            res = probe_mod.run(inv, only=args.machine)
+            print(json.dumps(res, default=str))
+        else:
+            print("hw: list|add|retire|type|lock|watch|contact|ssh|agent|report|import|migrate-contact|console|notes|team|discover|probe")
+        return 0
+    except (HorosError, AgentError, agent_policy_mod.PolicyError, ValueError) as exc:  # R2-04 P1: policy/log inputs
+        print(f"hw: {exc}", file=sys.stderr)
+        return 1
+
+
+def _team_cli(args) -> int:
+    """R2-04 T1: the operator edits teams here (and on the page); no agent tool can."""
+    store, cmd = teams_mod.Teams(), args.action
+    if cmd == "list":
+        print(json.dumps(store.load(), sort_keys=True))
+    elif cmd == "add":
+        store.add(args.name, args.board or [], args.kanban or [], args.agent or []); print(f"added team {args.name}")
+    elif cmd == "set":
+        store.update(args.name, hardware_boards=args.board, kanban_boards=args.kanban, profiles=args.agent)
+        print(f"updated team {args.name}")
+    elif cmd == "rm":
+        store.remove(args.name); print(f"removed team {args.name}")
+    else:
+        print("hw team: list|add|set|rm", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _cred_of(inv, machine, cid):
+    rec = inv.get(machine)
+    cred = next((c for c in rec["credentials"] if c.get("id") == cid), None)
+    if cred is None:
+        raise HorosError(f"unknown credential {cid!r} on {machine!r}")
+    return rec, cred
+
+
+def _cli_actor():
+    return {"kind": "operator", "user_id": getpass.getuser(), "provider": "cli"}
+
+
+def _cred_issue(args, inv) -> int:
+    """Spec 7.3/12: show what would be signed, confirm (or --yes), issue. Gate refusals exit 3 and are audited."""
+    rec, cred = _cred_of(inv, args.machine, args.id)
+    actor, data = _cli_actor(), data_dir()
+    audit = console_mod.Audit(data / "console-audit.jsonl")
+    d = cred_ca_mod.describe(rec, cred, args.host)
+    print(f"issue {d['type']} certificate {args.machine}/{args.id}: principals {', '.join(d['principals'])}, "
+          f"validity {d['validity']}, signer {d['signer']}")
+    if not args.yes and not _says_y(args.ui, "Issue it?"):
+        return 3
+    try:
+        res = cred_ca_mod.issue(rec, cred, actor, resolver=_state.get("cred_vault") or cred_vault_mod.BackendNotConfigured(),
+                                inv=inv, audit=audit, certs_dir=data / "certs", host=args.host)
+    except cred_ca_mod.Refused as exc:
+        credentials_mod.audit_denied(audit, rec, cred, exc.reason, actor)
+        print(f"hw cred: refused: {exc.reason}", file=sys.stderr)
+        return 3
+    print(f"issued {args.machine}/{args.id} serial={res['serial']} principals={','.join(res['principals'])} "
+          f"not_after={res['not_after']}")
+    return 0
+
+
+def _cred_ca_check(args, inv) -> int:
+    """Spec 7.5: print the checklist for the machine's ssh-cert credentials; changes nothing."""
+    rec = inv.get(args.machine)
+    creds = [c for c in rec.get("credentials") or [] if c.get("kind") == "ssh-cert" and c.get("state") != "retired"
+             and (args.id is None or c.get("id") == args.id)]
+    if not creds:
+        raise HorosError(f"no ssh-cert credential on {args.machine!r}")
+    for cred in creds:
+        print(f"== {args.machine}/{cred['id']}")
+        print("\n".join(cred_ca_mod.ca_check(rec, cred, resolver=_state.get("cred_vault") or cred_vault_mod.BackendNotConfigured(),
+                                              certs_dir=data_dir() / "certs", probe=_state.get("cred_ca_probe"))))
+    return 0
+
+
+def _cred_plan(args, inv) -> int:
+    """Spec 6.1/12: print the plan (always allowed); ``rotate --dry-run`` prints the same and exits 3 when
+    the 6.3 gates would refuse. The online form runs the agent's read-only preflight against the configured vault."""
+    rec, cred = _cred_of(inv, args.machine, args.id)
+    actor = _cli_actor()
+    also = cred.get("also_on") or []
+    data = data_dir()
+    audit = console_mod.Audit(data / "console-audit.jsonl")
+    online = {} if getattr(args, "offline", False) else {
+        "vault": _cred_vault(),
+        "preflight": _state.get("cred_preflight") or credentials_mod.agent_preflight(_cred_remote_for())}
+    p = credentials_mod.issue_plan(rec, cred, actor, audit=audit, plans_dir=data / "cred-plans",
+                                   others=[r for r in inv.list() if r["machine"] in also or r["id"] in also], **online)
+    print(credentials_mod.render_plan(p))
+    if args.action == "rotate" and not p["gates"]["allowed"]:
+        credentials_mod.audit_denied(audit, rec, cred, p["gates"]["reason"], actor)
+        return 3
+    return 0
+
+
+APPLY_EXIT = {"rotated": 0, "rolled_back": 4, "failed": 5}  # spec 12
+
+
+def _cred_vault():
+    """Spec 4: the vault the operator configured under plugins.entries.horos.settings.vault, as the page route
+    reads it; tests inject ``cred_vault`` through ``_state``. No Hermes config -> not configured (fails closed)."""
+    if _state.get("cred_vault") is not None:
+        return _state["cred_vault"]
+    try:
+        settings = (_read_plugin_entries().get(PLUGIN_ID) or {}).get("settings") or {}  # holds flat vault.<key> settings
+        settings = {**settings, "vault": host.setting("vault")}
+    except Exception:  # noqa: BLE001 - unreadable settings: not configured
+        settings = {}
+    return cred_vault_mod.from_settings(settings)
+
+
+def _cred_remote_for():
+    """The agent pool's ``cred.*`` transport; tests inject ``cred_remote_for`` through ``_state``."""
+    from . import cred_remote
+    return _state.get("cred_remote_for") or (
+        lambda m, user, plan_id: cred_remote.for_machine(m, agent_tools._pool, user=user, plan_id=plan_id))
+
+
+def _cred_env(inv):
+    """The apply wiring: the agent transport, the ssh verifier on the operator's config, the configured vault.
+    Tests inject ``cred_verifier`` / ``cred_hook`` through ``_state``."""
+    from . import cred_remote
+    data = data_dir()
+    remote_for = _cred_remote_for()
+    return credentials_mod.ApplyEnv(
+        inventory=inv, audit=console_mod.Audit(data / "console-audit.jsonl"),
+        vault=_cred_vault(), remote_for=remote_for,
+        verifier=_state.get("cred_verifier") or cred_remote.SshVerifier(lambda: agent_tools._bridge_env().cfg),
+        locks_dir=data / "cred-locks", hook=_state.get("cred_hook"))
+
+
+def _cred_confirm(args, typed_id, machine, what) -> int | None:
+    """Spec 6.2: production/restricted need --yes plus --confirm-id <machine>; elsewhere --yes or a typed yes.
+    -> an exit code when not confirmed, else None."""
+    if typed_id and not (args.yes and args.confirm_id == machine):
+        print(f"hw cred: {machine} is production/restricted: pass --yes and --confirm-id {machine}", file=sys.stderr)
+        return 3
+    if not args.yes and (args.ui.ask(f"type yes to {what} {machine}/{args.id}") or "").strip() != "yes":
+        print("hw cred: not confirmed; nothing changed", file=sys.stderr)
+        return 3
+    return None
+
+
+def _cred_apply(args, inv) -> int:
+    """Spec 6.2/6.4/8.6/12: rotate prints the plan and applies it; resume/rollback act on the audit trail."""
+    if not args.yes and not (args.ui is not None and args.ui.interactive):  # no one could answer a prompt
+        print(f"hw cred: {args.action} needs --yes (or a terminal to type yes)", file=sys.stderr)
+        return 2
+    rec = inv.get(args.machine)
+    cred = next((c for c in rec["credentials"] if c.get("id") == args.id), None)
+    if cred is None:
+        raise HorosError(f"unknown credential {args.id!r} on {args.machine!r}")
+    actor = {"kind": "operator", "user_id": getpass.getuser(), "provider": "cli"}
+    also = cred.get("also_on") or []
+    others = [r for r in inv.list() if r["machine"] in also or r["id"] in also]
+    env = _cred_env(inv)
+    if args.action == "rotate":
+        p = credentials_mod.issue_plan(rec, cred, actor, audit=env.audit, plans_dir=data_dir() / "cred-plans",
+                                       others=others)
+        print(credentials_mod.render_plan(p))
+        if not p["gates"]["allowed"]:
+            credentials_mod.audit_denied(env.audit, rec, cred, p["gates"]["reason"], actor)
+            return 3
+        typed = p["gates"]["confirm"] == "typed_id"
+    else:
+        gate = credentials_mod.gates(rec, {**cred, "state": "active"}, actor, others=others)
+        typed = gate["confirm"] == "typed_id"
+    code = _cred_confirm(args, typed, rec["machine"], args.action)
+    if code is not None:
+        return code
+    try:
+        if args.action == "rotate":
+            res = credentials_mod.apply(rec, cred, actor, p, env, others=others, confirm_id=args.confirm_id,
+                                        confirm="cli")
+        else:
+            res = credentials_mod.recover(rec, cred, actor, env, args.action, others=others,
+                                          confirm_id=args.confirm_id, confirm="cli")
+    except credentials_mod.ApplyRefused as exc:
+        print(f"hw cred: refused {exc.reason}", file=sys.stderr)
+        return 3
+    print(f"{res['outcome']} {res['machine']}/{res['cred']} state={res['state']} old={res['old_fp'] or '-'} "
+          f"new={res['new_fp'] or '-'}" + (f" failed_step={res['failed_step']} error={res['error']}"
+                                           if res["failed_step"] else ""))
+    return APPLY_EXIT[res["outcome"]]
+
+
+def _cred_cli(args, inv) -> int:
+    cmd = args.action
+    needs = {"add": ("kind", "ref"), "adopt": ("kind",)}.get(cmd, ())  # the SDK has no required options
+    if missing := [f"--{name}" for name in needs if getattr(args, name) is None]:
+        print(f"hw cred {cmd}: the following arguments are required: {', '.join(missing)}", file=sys.stderr)
+        return 2
+    try:
+        if cmd == "list":
+            for machine, c, st, _today in _cred_rows(inv, args.machine, args.status, args.kind):
+                print(f"{machine}\t{c['id']}\t{c['kind']}\t{st}\t{c.get('expires') or '-'}\t"
+                      f"{c.get('last_rotated') or '-'}\t{c['vault_ref']}")
+        elif cmd == "due":
+            for machine, c, st, today in _cred_rows(inv):
+                if st not in ("due", "overdue", "expiring", "expired"):
+                    continue
+                left = credentials_mod.days_remaining(c, today)
+                if args.within is not None and left is not None and left > args.within:
+                    continue
+                print(f"{machine}\t{c['id']}\t{c['kind']}\t{st}\t{c.get('expires') or '-'}\t"
+                      f"{c.get('last_rotated') or '-'}\t{c['vault_ref']}")
+        elif cmd == "add":
+            fields = {"id": args.id, "kind": args.kind, "vault_ref": args.ref, "purpose": args.purpose,
+                      "expires": args.expires, "login_user": args.login_user, "also_on": args.also_on}
+            if args.interval_days is not None:
+                fields["rotation"] = {"interval_days": args.interval_days}
+            res = inv.cred_add(args.machine, fields)
+            for w in res["warnings"]:
+                print(f"hw cred: {w}", file=sys.stderr)
+            print(f"added {args.machine}/{args.id}")
+        elif cmd == "adopt":
+            res = inv.cred_adopt(args.machine, args.name, args.kind, id=args.id)
+            print(f"adopted {args.name} as {args.machine}/{res['credential']['id']}")
+        elif cmd == "edit":
+            fields = {k: v for k, v in (("purpose", args.purpose), ("vault_ref", args.ref), ("expires", args.expires),
+                                        ("interval_days", args.interval_days), ("warn_days", args.warn_days))
+                      if v is not None}
+            if "interval_days" in fields or "warn_days" in fields:
+                fields["rotation"] = {k: v for k, v in (("interval_days", fields.pop("interval_days", None)),
+                                                        ("warn_days", fields.pop("warn_days", None))) if v is not None}
+            inv.cred_edit(args.machine, args.id, fields); print("ok")
+        elif cmd == "retire":
+            inv.cred_retire(args.machine, args.id); print("ok")
+        elif cmd == "mark-rotated":
+            inv.cred_mark_rotated(args.machine, args.id, date=args.date); print("ok")
+        elif cmd == "plan" or (cmd == "rotate" and args.dry_run):
+            return _cred_plan(args, inv)
+        elif cmd in ("rotate", "resume", "rollback"):
+            return _cred_apply(args, inv)
+        elif cmd == "issue":
+            return _cred_issue(args, inv)
+        elif cmd == "ca-check":
+            return _cred_ca_check(args, inv)
+        else:
+            print("hw cred: list|due|add|adopt|edit|retire|mark-rotated|plan|rotate|resume|rollback|issue|ca-check", file=sys.stderr)
+            return 2
+        return 0
+    except (HorosError, OSError) as exc:  # OSError: the cred_plan audit line could not be written
+        print(f"hw cred: {exc}", file=sys.stderr)
+        return 3 if "frozen" in str(exc) else 1  # spec 12: gate refusals exit 3

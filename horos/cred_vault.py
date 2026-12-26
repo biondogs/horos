@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 
+from . import host
 from .credentials import check_ref
 from .store import HorosError
 
@@ -211,11 +212,7 @@ def select_meta(stdout) -> dict:
 def _bw_session():
     """The vault session through Hermes' secret route (catalog rule 11: the active profile's value, never another's);
     outside Hermes (the MCP server, tests) the process environment."""
-    try:
-        from agent.secret_scope import get_secret  # public plugin API; lazy: plain modules never import Hermes
-    except ImportError:
-        return os.environ.get("BW_SESSION")
-    return get_secret("BW_SESSION")
+    return host.secret("BW_SESSION")
 
 
 def child_env(environ=None, extra=None) -> dict:

@@ -28,6 +28,7 @@ from horos.store import HorosError, Inventory  # noqa: E402
 from tests.fake_vault import FakeVault, assert_no_secret, canary  # noqa: E402
 from tests.test_cred_model import Base as ModelBase  # noqa: E402
 from tests.test_cred_routes import CredEnv, assert_no_secret_shape  # noqa: E402
+from tests.test_sdk_cli import terminal  # noqa: E402
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "sshd"
 TOOLS = all(shutil.which(t) for t in ("ssh", "ssh-keygen", "ssh-agent", "ssh-add"))
@@ -386,8 +387,7 @@ class CR69Additive(CA):
 
     def test_cli_issue_confirms_prints_and_refuses_with_exit_3(self):
         self.add()
-        with mock.patch("builtins.input", side_effect=EOFError):
-            self.assertEqual(self.cli("cred", "issue", "box-ca", "cert1")[0], 3)
+        self.assertEqual(self.cli("cred", "issue", "box-ca", "cert1", ui=terminal(None))[0], 3)
         rc, out = self.cli("cred", "issue", "box-ca", "cert1", "--yes")
         self.assertEqual(rc, 0, out)
         self.assertIn("serial=1 principals=tester", out)

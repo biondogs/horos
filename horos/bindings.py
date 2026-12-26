@@ -8,12 +8,12 @@ no direct write to a profile's config. The runner is injectable; the default is 
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 
 import yaml
 
+from . import host
 from .console import AuditError
 from .store import HorosError
 
@@ -22,15 +22,6 @@ BACKEND_KEY = "terminal.backend"
 MACHINE_KEY = "plugins.entries.horos.settings.terminal_machine"
 DEFAULT = "default"
 TIMEOUT_S = 30
-
-
-def hermes_root() -> Path:
-    """The Hermes root (the default profile's home): Hermes' own resolver, else $HERMES_HOME, else ~/.hermes."""
-    try:
-        from hermes_constants import get_default_hermes_root  # public API; lazy: plain modules never import Hermes
-        return Path(get_default_hermes_root())
-    except ImportError:
-        return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
 
 
 def _names(root: Path) -> list:
@@ -65,7 +56,7 @@ def _dig(data, *keys):
 def list_bindings(root=None) -> list:
     """Every Hermes profile: {"profile", "backend", "machine", "bound"}. ``backend`` is the profile's
     terminal.backend (None when unset), ``machine`` its terminal_machine, ``bound`` is backend == horos."""
-    root = Path(root) if root else hermes_root()
+    root = Path(root) if root else host.hermes_root()
     out = []
     for name in _names(root):
         cfg = _read(_profile_dir(root, name) / "config.yaml")

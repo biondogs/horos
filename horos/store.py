@@ -1,7 +1,6 @@
-"""Horos inventory store: one YAML file, atomic writes, stdlib + hermes_yaml/pyyaml only.
+"""Horos inventory store: one YAML file, atomic writes, stdlib + PyYAML only.
 
-No direct Hermes imports (hermes_yaml is a plain helper). Every mutation touches the inventory file
-only; nothing here contacts a machine.
+Every mutation touches the inventory file only; nothing here contacts a machine.
 """
 
 from __future__ import annotations
@@ -15,37 +14,11 @@ import tempfile
 import time
 from pathlib import Path
 
-try:  # Hermes ships no PyYAML: hermes_yaml first, then PyYAML, then ruamel.yaml (guidance.md:L57)
-    from hermes_yaml import safe_load as _load, safe_dump as _dump
-
-except ImportError:
-    try:  # PyYAML, ruamel.yaml as the fallback (same order the repo's charter tools use)
-        import yaml
-
-        def _load(text):
-            return yaml.safe_load(text)
-
-        def _dump(data):
-            return yaml.safe_dump(data, sort_keys=False)
-
-    except ImportError:  # pragma: no cover - depends on the interpreter
-        import io
-
-        from ruamel.yaml import YAML
-
-        def _load(text):
-            return YAML(typ="safe").load(text)
-
-        def _dump(data):
-            buf = io.StringIO()
-            y = YAML(typ="safe")
-            y.default_flow_style = False
-            y.dump(data, buf)
-            return buf.getvalue()
+import yaml
 
 from .console import ID_RE, validate_console
+from .host import PLUGIN_ID, process_home
 
-PLUGIN_ID = "horos"  # the one place the codename lives
 TYPES = ("restricted", "production", "staging", "test", "dev", "prototype")
 RESTRICTED = "restricted"
 # Level -> policy defaults (R2 item 2), applied ONLY where a record carries no explicit value. Contact stays
@@ -77,10 +50,16 @@ NOTES_MAX = 4096  # R2-04 T1: machine notes, plain text for agents and the page
 NOTES_BAD = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # control chars other than newline and tab
 
 
+_load = yaml.safe_load
+
+
+def _dump(data) -> str:
+    return yaml.safe_dump(data, allow_unicode=True)  # sorted keys and readable text, as Hermes' own helper wrote them
+
+
 def data_dir() -> Path:
-    """Neutral per-user plugin data dir: $HERMES_HOME/plugin-data/<id>."""
-    home = os.environ.get("HERMES_HOME") or os.path.join(os.path.expanduser("~"), ".hermes")
-    return Path(home) / "plugin-data" / PLUGIN_ID
+    """$HERMES_HOME/plugin-data/<id> of the process, so the gateway and the dashboard page share one inventory."""
+    return process_home() / "plugin-data" / PLUGIN_ID
 
 
 def default_path() -> Path:

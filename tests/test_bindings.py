@@ -4,7 +4,6 @@ A fake Hermes root with a default profile and named profiles; bind/unbind go thr
 ``hermes [-p P] config set|unset`` to the fake config.yaml files. Synthetic machines only; no real hermes is run.
 """
 
-import argparse
 import contextlib
 import io
 import json
@@ -23,6 +22,8 @@ import horos  # noqa: E402
 from horos import bindings  # noqa: E402
 from horos.console import Audit  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
+from tests.activated import activate  # noqa: E402
+from tests.test_sdk_cli import hw  # noqa: E402
 
 BOUND = {"terminal": {"backend": "horos"},
          "plugins": {"entries": {"horos": {"settings": {"terminal_machine": "box-a"}}}}}
@@ -205,23 +206,14 @@ class BindUnbind(Base):
             self.assertEqual(call.kwargs["timeout"], bindings.TIMEOUT_S)
 
 
-def hw_cli(inv_path):
-    """The plugin registered against a stand-in ctx; -> run(*argv) -> (rc, output) through its real hw parser and handler."""
-    ctx = mock.MagicMock()
-    cfg = {"inventory_path": str(inv_path)}
-    ctx.get_config = lambda k, d=None: cfg.get(k, d)
-    ctx.cli = {}
-    ctx.register_cli_command = lambda name, **kw: ctx.cli.__setitem__(name, kw)
-    ctx.register_skill = lambda *a, **k: None
-    ctx.register_tool = lambda **k: None
-    horos.register(ctx)
+def hw_cli(case, inv_path):
+    """The plugin running for one test case; -> run(*argv) -> (rc, output) through the declared hw tree."""
+    activate(case, {"inventory_path": str(inv_path)})
 
-    def run(*argv):
-        parser = argparse.ArgumentParser()
-        ctx.cli["hw"]["setup_fn"](parser)
+    def run(*argv, ui=None):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            rc = ctx.cli["hw"]["handler_fn"](parser.parse_args(list(argv)))
+            rc = hw(*argv, ui=ui)
         return rc, out.getvalue()
     return run
 
@@ -235,9 +227,9 @@ class Cli(Base):
 
     def setUp(self):
         super().setUp()
-        self.cli = hw_cli(self.inv.path)
+        self.cli = hw_cli(self, self.inv.path)
         for target in (mock.patch.dict(horos._state, {"hermes_runner": self.hermes, "hermes_root": self.root}),
-                       mock.patch.object(horos, "data_dir", return_value=self.tmp)):
+                       mock.patch.object(horos.cli, "data_dir", return_value=self.tmp)):
             target.start()
             self.addCleanup(target.stop)
 

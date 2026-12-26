@@ -816,31 +816,12 @@ class CR41HappyPath(LiveBase):
         self.assertTrue(self.logs_in(self.vault_key()))
 
     def cli(self, *argv):
-        import argparse
-
-        class Ctx:
-            def __init__(self, path):
-                self.cli, self.path = {}, path
-
-            def get_config(self, key, default=None):
-                return {"inventory_path": self.path}.get(key, default)
-
-            def register_tool(self, **kw):
-                pass
-
-            def register_cli_command(self, name, help, setup_fn, handler_fn):
-                self.cli[name] = {"setup_fn": setup_fn, "handler_fn": handler_fn}
-
-            def register_skill(self, *a, **kw):  # Hermes' signature: name, path, description=, frontmatter=
-                pass
-
-        ctx = Ctx(str(self.inv.path))
-        horos.register(ctx)
-        parser = argparse.ArgumentParser()
-        ctx.cli["hw"]["setup_fn"](parser)
+        from tests.activated import activate
+        from tests.test_sdk_cli import hw
+        activate(self, {"inventory_path": str(self.inv.path)})
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            rc = ctx.cli["hw"]["handler_fn"](parser.parse_args(list(argv)))
+            rc = hw(*argv)
         return rc, out.getvalue()
 
 
@@ -1181,17 +1162,28 @@ class CliVault(unittest.TestCase):
     def setUp(self):
         self.saved = horos._state.pop("cred_vault", None)
         self.addCleanup(lambda: self.saved is not None and horos._state.__setitem__("cred_vault", self.saved))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        env = mock.patch.dict(os.environ, {"HERMES_HOME": tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_settings_select_the_bw_backend(self):
-        entries = {"horos": {"settings": {"vault": {"backend": "vaultwarden", "server": "https://192.0.2.10"}}}}
-        with mock.patch.object(horos, "_read_plugin_entries", return_value=entries):
-            self.assertIsInstance(horos._cred_vault(), cred_vault.BwResolver)
+        vault = {"backend": "vaultwarden", "server": "https://192.0.2.10"}
+        with mock.patch.object(horos.host, "setting", {"vault": vault}.get):
+            self.assertIsInstance(horos.cli._cred_vault(), cred_vault.BwResolver)
+
+    def test_flat_vault_keys_select_the_bw_backend(self):
+        (self.home / "config.yaml").write_text(
+            "plugins: {entries: {horos: {settings: {vault.backend: vaultwarden, vault.server: 'https://192.0.2.10'}}}}")
+        self.assertIsInstance(horos.cli._cred_vault(), cred_vault.BwResolver)
 
     def test_no_settings_or_no_hermes_config_fails_closed(self):
-        with mock.patch.object(horos, "_read_plugin_entries", return_value={}):
-            self.assertIsInstance(horos._cred_vault(), cred_vault.BackendNotConfigured)
-        with mock.patch.object(horos, "_read_plugin_entries", side_effect=ImportError("no hermes_cli")):
-            self.assertIsInstance(horos._cred_vault(), cred_vault.BackendNotConfigured)
+        with mock.patch.object(horos.host, "setting", {}.get):
+            self.assertIsInstance(horos.cli._cred_vault(), cred_vault.BackendNotConfigured)
+        with mock.patch.object(horos.host, "setting", side_effect=RuntimeError("no Hermes config")):
+            self.assertIsInstance(horos.cli._cred_vault(), cred_vault.BackendNotConfigured)
 
 
 if __name__ == "__main__":

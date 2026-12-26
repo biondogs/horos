@@ -23,118 +23,6 @@ from .store import HorosError, Inventory, data_dir
 
 log = logging.getLogger("horos.agent")
 
-# Spec 9.2: descriptions steer agents. hw_script carries the script as body (never compose ssh or nested quotes);
-# hw_patch is the edit tool; a PTY (M5) is only for interactive programs.
-SCHEMAS = {}
-
-
-def _obj(desc, props, required):
-    return {"type": "object", "description": desc, "additionalProperties": False,
-            "properties": {k: {"type": t, "description": d} for k, (t, d) in props.items()},
-            "required": required}
-
-
-_M = ("string", "Machine hostname (first argument of every agent tool)")
-SCHEMAS["hw_stats"] = _obj(
-    "Read the machine's horos-agentd stats: the latest sample, or the samples since a timestamp "
-    "(stats.current / stats.since). Read-only; no command runs.",
-    {"machine": _M, "since": ("string", "ISO timestamp: return the ring-buffer samples since it")}, ["machine"])
-SCHEMAS["hw_exec"] = _obj(
-    "Run one command on the machine through its agent daemon as an argv array (exec.run). Nothing is shell-parsed: "
-    "pass the program and each argument as its own list item, quotes and $VARS included. On a connected machine "
-    "use the hw_* tools for every command; never run ssh/scp/rsync to it from your own terminal or compose ssh "
-    "strings; for multi-line work use hw_script. A command still running after 20 s goes on in the background: the "
-    "result then has running=true and a handle for hw_proc_poll, hw_proc_read and hw_proc_kill.",
-    {"machine": _M, "argv": ("array", "Program and arguments, each a separate item"),
-     "cwd": ("string", "Working directory"), "env": ("object", "Extra environment variables"),
-     "stdin": ("string", "Text sent to the process on stdin"),
-     "timeout_s": ("number", "Kill the whole process group after this many seconds")},
-    ["machine", "argv"])
-SCHEMAS["hw_script"] = _obj(
-    "Run a script on the machine (exec.script): pass the script as body, raw data — the daemon writes it to a "
-    "0600 file and runs interpreter + file + args. On a connected machine use the hw_* tools for every command; "
-    "never run ssh/scp/rsync to it from your own terminal, compose ssh strings or nest quotes; single quotes, double "
-    "quotes, $VARS, backslashes and heredocs pass through byte-identical. Default interpreter is bash -l. "
-    "Non-UTF-8 bodies go as body_b64. A script still running after 20 s goes on in the background, as with hw_exec.",
-    {"machine": _M, "body": ("string", "The script text"), "body_b64": ("string", "Script bytes, base64 (non-UTF-8)"),
-     "interpreter": ("array", 'Interpreter argv, default ["bash", "-l"]'), "args": ("array", "Arguments for the script"),
-     "cwd": ("string", "Working directory"), "env": ("object", "Extra environment variables"),
-     "stdin": ("string", "Text sent on stdin"), "timeout_s": ("number", "Kill after this many seconds")},
-    ["machine"])
-SCHEMAS["hw_read"] = _obj(
-    "Read a file on the machine (fs.read): returns size/sha256/mode plus the bytes as text when UTF-8, else "
-    "base64. offset/length slice the file.",
-    {"machine": _M, "path": ("string", "File path on the machine"), "offset": ("number", "Byte offset, default 0"),
-     "length": ("number", "Max bytes to read")}, ["machine", "path"])
-SCHEMAS["hw_write"] = _obj(
-    "Write a file on the machine (fs.write): atomic by default; if_sha256 refuses when the file changed since you "
-    "read it. Content is data, never shell.",
-    {"machine": _M, "path": ("string", "File path on the machine"), "content": ("string", "Text to write"),
-     "content_b64": ("string", "Bytes to write, base64 (non-UTF-8)"), "mode": ("number", "File mode, e.g. 493"),
-     "create_dirs": ("boolean", "Create missing parent directories"), "atomic": ("boolean", "Write via rename, default true"),
-     "if_sha256": ("string", "Refuse unless the file's sha256 equals this")}, ["machine", "path"])
-SCHEMAS["hw_patch"] = _obj(
-    "Edit a file on the machine (fs.patch): each edit's old must match exactly count times (default 1). Prefer "
-    "this over hw_write for changes; edits apply in order.",
-    {"machine": _M, "path": ("string", "File path on the machine"),
-     "edits": ("array", "List of {old, new, count?}"), "if_sha256": ("string", "Refuse unless the file's sha256 equals this")},
-    ["machine", "path", "edits"])
-SCHEMAS["hw_ls"] = _obj(
-    "List a directory on the machine (fs.list): entries with depth and optional glob filter.",
-    {"machine": _M, "path": ("string", "Directory path on the machine"), "depth": ("number", "Recursion depth, default 1"),
-     "glob": ("string", "Glob filter for entries")}, ["machine", "path"])
-SCHEMAS["hw_search"] = _obj(
-    "Search files on the machine (fs.search): ripgrep-style regex, honours .gitignore, native on the node.",
-    {"machine": _M, "path": ("string", "Root directory to search"), "regex": ("string", "Search pattern"),
-     "glob": ("string", "File glob filter"), "max_results": ("number", "Cap on matches, default 200")},
-    ["machine", "path", "regex"])
-
-_H = ("string", "Handle from hw_proc_start, or from hw_exec/hw_script when running=true")
-_SID = ("string", "Session id from hw_pty_open")
-SCHEMAS["hw_proc_start"] = _obj(
-    "Start a background process on the machine (proc.spawn): pass argv, or script {body, interpreter}. The job "
-    "belongs to the daemon and survives disconnects; its output is spooled and read back with hw_proc_read. "
-    "For one-shot commands prefer hw_exec; for interactive programs use a PTY (hw_pty_open).",
-    {"machine": _M, "argv": ("array", "Program and arguments, each a separate item"),
-     "script": ("object", "{body, interpreter?} to run as a script instead of argv"),
-     "cwd": ("string", "Working directory"), "env": ("object", "Extra environment variables"),
-     "name": ("string", "Label for the job in proc.list")}, ["machine"])
-SCHEMAS["hw_proc_poll"] = _obj(
-    "Poll a background job (proc.poll), started with hw_proc_start or handed over by hw_exec/hw_script: running state "
-    "and exit code.",
-    {"machine": _M, "handle": _H}, ["machine", "handle"])
-SCHEMAS["hw_proc_read"] = _obj(
-    "Read spooled output of a background job (proc.read): text or bytes since offset on stdout or stderr. "
-    "Output survives disconnects; pass the returned next_offset as offset to read the next chunk.",
-    {"machine": _M, "handle": _H, "stream": ("string", "'stdout' or 'stderr', default stdout"),
-     "offset": ("number", "Byte offset, default 0")}, ["machine", "handle"])
-SCHEMAS["hw_proc_kill"] = _obj(
-    "Kill a background job (proc.kill), started with hw_proc_start or handed over by hw_exec/hw_script.",
-    {"machine": _M, "handle": _H}, ["machine", "handle"])
-SCHEMAS["hw_pty_open"] = _obj(
-    "Open a PTY session on the machine (pty.open), owned by the daemon and surviving disconnects. Use a PTY only "
-    "for interactive programs (REPLs, TUIs, prompts); for ordinary commands use hw_exec or hw_script. Default is "
-    "the login shell with shell integration.",
-    {"machine": _M, "argv": ("array", "Program and arguments; default is the login shell"),
-     "cols": ("number", "Columns, default 200"), "rows": ("number", "Rows, default 50"),
-     "env": ("object", "Extra environment variables"), "name": ("string", "Label for pty.list"),
-     "shell_integration": ("boolean", "OSC 133 hooks so pty.run works, default true")}, ["machine"])
-SCHEMAS["hw_pty_run"] = _obj(
-    "Run one command in a PTY session and wait for it (pty.run); needs shell integration. Returns output, exit "
-    "code and done. For interactive programs use hw_pty_send and hw_pty_screen instead.",
-    {"machine": _M, "sid": _SID, "command": ("string", "Command line for the session's shell"),
-     "timeout_s": ("number", "Give up after this many seconds")}, ["machine", "sid", "command"])
-SCHEMAS["hw_pty_send"] = _obj(
-    "Send raw input to a PTY session (pty.write): keystrokes or text, sent as data, never shell-parsed here.",
-    {"machine": _M, "sid": _SID, "data": ("string", "Text to send to the terminal")}, ["machine", "sid", "data"])
-SCHEMAS["hw_pty_screen"] = _obj(
-    "Read the rendered screen of a PTY session (pty.snapshot): rows without ANSI, cursor, alt-screen flag, "
-    "title and last command. Read-only; does not change the session.",
-    {"machine": _M, "sid": _SID}, ["machine", "sid"])
-SCHEMAS["hw_pty_close"] = _obj(
-    "Close a PTY session started with hw_pty_open (pty.close).",
-    {"machine": _M, "sid": _SID}, ["machine", "sid"])
-
 _state = {"inventory": None, "env": None, "pool": None, "binding": None, "watch": None}
 HANDLE_RE = re.compile(r"exec-[0-9a-f]{1,64}")
 BACKGROUND_AFTER_S = 20  # hw_exec/hw_script stop waiting here; Hermes itself gives a tool call up after 420 s
@@ -142,16 +30,15 @@ BACKGROUND_AFTER_S = 20  # hw_exec/hw_script stop waiting here; Hermes itself gi
 BOUND_ALLOWED = frozenset({"hw_stats"})
 
 
-def configure(inventory=None, env=None, binding=None, send=None):
-    """Wire the inventory, the bridge env, the calling profile's terminal binding (``binding()`` -> machine or "") and
-    ``send(text, session_key)``, which posts to a Hermes session (tests inject; register() installs the real ones).
-    No arguments resets the binding (unbound) and the messages (none)."""
+def configure(inventory=None, env=None, binding=None):
+    """Wire the inventory, the bridge env and the calling profile's terminal binding (``binding()`` -> machine or "").
+    No arguments resets the binding (unbound) and forgets the watched jobs."""
     if inventory is not None:
         _state["inventory"] = inventory
     if env is not None:
         _state["env"] = env
     _state["binding"] = binding
-    _state["watch"] = job_watch.JobWatch(_job, send, job_watch.POLL_S) if send else None
+    _state["watch"] = job_watch.JobWatch(_job, job_watch.POLL_S)
     _state["pool"] = None
 
 
@@ -248,8 +135,7 @@ def _run_command(tool, args, kwargs, method, build):
         raise AgentError("the daemon answered with a handle of an unknown form")
     note = (f"Still running after {BACKGROUND_AFTER_S} s, so it goes on in the background, up to its time limit. Do not "
             "start it again. hw_proc_poll and hw_proc_read take this handle at any time, hw_proc_kill ends it.")
-    if _state["watch"]:
-        _state["watch"].watch(tool, args["machine"], result["handle"])
+    if _state["watch"] and _state["watch"].watch(tool, args["machine"], result["handle"]):
         note += " One message comes to this session when it ends, if the operator lets Horos post here."
     return {**result, "note": note}
 

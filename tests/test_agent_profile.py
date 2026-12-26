@@ -1,34 +1,31 @@
 """R2-01 M4 (13.1): the caller profile reaches policy.profiles narrowing through agent.caller_from_kwargs."""
 
+import contextlib
 import os
 import sys
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from horos import agent  # noqa: E402
+from hermes_sdk.testing import FakeServices  # noqa: E402
+from horos import agent, host  # noqa: E402
 from horos.agent_policy import PolicyDenied, check_policy, preset_policy  # noqa: E402
 
 
-def hermes_with_profile(name, override=None, pinned=None):
-    """A stand-in public hermes_constants: the active home is owned by profile ``name`` (None: no profile)."""
-    hc = types.ModuleType("hermes_constants")
-    hc.get_hermes_home = lambda: Path("/h/profiles") / (name or "x")
-    hc.get_hermes_home_override = lambda: override
-    hc.profile_name_for_home = lambda path: name
-    env = {"HERMES_PROFILE_NAME": pinned or "", "HERMES_PROFILE": ""}
-    patches = [mock.patch.dict(sys.modules, {"hermes_constants": hc}), mock.patch.dict(os.environ, env)]
-
-    class Both:
-        def __enter__(self):
-            [p.__enter__() for p in patches]
-
-        def __exit__(self, *exc):
-            [p.__exit__(*exc) for p in reversed(patches)]
-    return Both()
+@contextlib.contextmanager
+def hermes_with_profile(name, process=None, pinned=None):
+    """Hermes serving profile ``name`` (None: a home that is no profile) from a process started for ``process``."""
+    def home(profile):
+        return "/h/profiles/" + profile if profile else str(Path.home() / ".hermes" / "elsewhere")
+    env = {"HERMES_HOME": home(process or name), "HERMES_PROFILE_NAME": pinned or "", "HERMES_PROFILE": ""}
+    with FakeServices(profile=name or "custom", profile_home=home(name)) as services, mock.patch.dict(os.environ, env):
+        host.bind(services.to_services())
+        try:
+            yield
+        finally:
+            host.bind(None)
 
 
 class CallerFromKwargs(unittest.TestCase):
@@ -44,15 +41,14 @@ class CallerFromKwargs(unittest.TestCase):
             self.assertEqual(agent.caller_from_kwargs({"task_id": "t1"})["session"], "t1")
             self.assertEqual(agent.caller_from_kwargs({})["session"], "")
 
-    def test_a_launcher_pin_names_the_profile_unless_a_home_override_is_bound(self):
+    def test_a_launcher_pin_names_the_profile_unless_another_profile_is_served(self):
         with hermes_with_profile("home-owner", pinned="kanban-worker"):
             self.assertEqual(agent.hermes_profile(), "kanban-worker")
-        with hermes_with_profile("home-owner", override="/h/profiles/home-owner", pinned="kanban-worker"):
-            self.assertEqual(agent.hermes_profile(), "home-owner")   # the override's profile, not the launcher's pin
+        with hermes_with_profile("home-owner", process="launcher", pinned="kanban-worker"):
+            self.assertEqual(agent.hermes_profile(), "home-owner")   # the served profile, not the launcher's pin
 
     def test_no_hermes_means_empty_profile(self):
-        with mock.patch.dict(sys.modules, {"hermes_constants": None}):
-            self.assertEqual(agent.caller_from_kwargs(self.KWARGS)["profile"], "")
+        self.assertEqual(agent.caller_from_kwargs(self.KWARGS)["profile"], "")
 
     def test_unnamed_profile_is_empty(self):
         with hermes_with_profile(None):

@@ -4,7 +4,6 @@ Synthetic hosts and temp inventories only; sockets and subprocesses are blocked 
 Run: TMPDIR=$(mktemp -d /tmp/horos.XXXXXX) python3 -m unittest discover -s tests -t .
 """
 
-import argparse
 import contextlib
 import datetime
 import io
@@ -22,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import horos  # noqa: E402
 from horos import credentials  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
+from tests.activated import activate  # noqa: E402
+from tests.test_sdk_cli import hw  # noqa: E402
 
 TODAY = datetime.date(2026, 12, 21)
 
@@ -47,33 +48,11 @@ class Base(unittest.TestCase):
             target.start()
             self.addCleanup(target.stop)
 
-    def _ctx(self, cfg):
-        class Ctx:
-            def __init__(s):
-                s.tools, s.cli, s.skills = {}, {}, {}
-
-            def get_config(s, k, d=None):
-                return cfg.get(k, d)
-
-            def register_tool(s, **kw):
-                s.tools[kw["name"]] = kw
-
-            def register_cli_command(s, name, **kw):
-                s.cli[name] = kw
-
-            def register_skill(s, name, path, description="", frontmatter=None):
-                s.skills[name] = path
-
-        return Ctx()
-
-    def cli(self, *argv):
-        ctx = self._ctx({"inventory_path": str(self.path)})
-        horos.register(ctx)
-        parser = argparse.ArgumentParser()
-        ctx.cli["hw"]["setup_fn"](parser)
+    def cli(self, *argv, ui=None):
+        activate(self, {"inventory_path": str(self.path)})
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            rc = ctx.cli["hw"]["handler_fn"](parser.parse_args(list(argv)))
+            rc = hw(*argv, ui=ui)
         return rc, out.getvalue()
 
     def machine(self, name="m1", **kw):

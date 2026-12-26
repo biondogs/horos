@@ -47,6 +47,22 @@ class LongDaemon(FakeDaemon):
         return reply, close
 
 
+class Session:
+    """The SDK session of a tool call: ``key`` is the calling chat's, also from a copied context."""
+
+    session_id = ""
+
+    def __init__(self, key, send):
+        self._key, self._send = key, send
+
+    @property
+    def key(self):
+        return self._key.get()
+
+    def inject(self, text):
+        return self._send(text, self.key)
+
+
 class LongCalls(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -59,17 +75,19 @@ class LongCalls(unittest.TestCase):
         self.Daemon = type("Daemon", (LongDaemon,), {"polled": queue.Queue()})
         self.daemons, self.sent, self.takes = [], queue.Queue(), True
         self.key = contextvars.ContextVar("key", default="chat-1")
-        for p in (mock.patch.object(job_watch, "POLL_S", 0.01), mock.patch.object(health, "BACKOFF_START_S", 0.01), mock.patch.object(job_watch, "session_key", self.key.get)):
+        for p in (mock.patch.object(job_watch, "POLL_S", 0.01), mock.patch.object(health, "BACKOFF_START_S", 0.01)):
             p.start()
             self.addCleanup(p.stop)
         self.dial = lambda argv: None
-        self.wire(self.send)
+        token = job_watch.current_session.set(Session(self.key, lambda text, key: self.send(text, key)))
+        self.addCleanup(job_watch.current_session.reset, token)
+        self.wire()
         self.addCleanup(agent_tools.configure)
         self.addCleanup(self.end, running=False, exit_code=0)
 
-    def wire(self, send):
+    def wire(self):
         aliases = frozenset({f"box-a-{ALIAS}", f"box-b-{ALIAS}"})
-        agent_tools.configure(inventory=self.inv, env=agent.BridgeEnv("/c/cfg", aliases, self.spawn), send=send)
+        agent_tools.configure(inventory=self.inv, env=agent.BridgeEnv("/c/cfg", aliases, self.spawn))
 
     def spawn(self, argv):
         self.dial(argv)
@@ -127,7 +145,7 @@ class LongCalls(unittest.TestCase):
 
     def test_a_session_that_saw_the_end_is_not_told_and_another_one_looking_changes_nothing(self):
         with mock.patch.object(job_watch, "POLL_S", 3600):  # the watch itself never gets to ask
-            self.wire(self.send)
+            self.wire()
         self.call("hw_exec", argv=["make"])
         self.call("hw_proc_poll", handle="exec-1")
         self.call("hw_proc_kill", handle="exec-1")  # only a request: the job may go on
@@ -226,7 +244,7 @@ class LongCalls(unittest.TestCase):
         self.assertIn("allow_gateway_injection", logs.output[0])
 
     def test_outside_hermes_the_note_only_says_to_poll(self):
-        self.wire(None)
+        job_watch.current_session.set(None)
         self.assertNotIn("message", self.call("hw_exec", argv=["make"])["note"])
 
     def test_a_daemon_that_cannot_hand_over_is_waited_for_as_before(self):

@@ -53,7 +53,7 @@ Release 2 (v2.0.0):
 | 4. Skill + MCP server with level-aware guardrails | done |
 | 5. `/metrics` export + optional Prometheus/Grafana compose | done |
 | 6. Multi-terminal Console | done |
-| Plugin-SDK pass (skill via `ctx.register_skill`, Console panes on SDK timers/dispose) | done |
+| Plugin-SDK pass (tools, CLI, hook, skill and terminal backend declared with `hermes_sdk`, Console panes on SDK timers/dispose) | done |
 
 ## Rules built in
 - **Contact policy, per machine, default `never`.** `never`: never contacted. `on-request`:
@@ -318,12 +318,12 @@ only the operator raises it), when an agent may ssh itself (`agent_ssh`), the le
 tools for every command, file, process and terminal (its own ssh only as a backup where `agent_ssh` allows it), that
 it builds no ssh string to a Horos machine itself unless `agent_ssh` is `allowed` there, that Horos owns machine access (the agent uses no keys of
 its own and asks for no password, key or passphrase), that it calls `hw_stats` before heavy work, and that a refused
-`hw_*` call is final (no terminal or ssh fallback). The plugin registers it with `ctx.register_skill`, so an enabled
+`hw_*` call is final (no terminal or ssh fallback). The plugin declares it with `plugin.skill`, so an enabled
 Horos serves it read-only as
 `skill_view("horos:horos")`; nothing is copied into `$HERMES_HOME/skills/`.
 
 ### SSH guard (R2-04 G1)
-The skill only *tells* the model not to ssh. The guard enforces it: the plugin registers a Hermes `pre_tool_call` hook
+The skill only *tells* the model not to ssh. The guard enforces it: the plugin handles Hermes' `tool.before_call` event (`pre_tool_call`)
 (`ssh_guard.py`) that refuses a `terminal` command or an `execute_code` body which would open ssh to an inventory
 machine. The command is parsed as shell: `ssh`, `slogin`, `mosh`, `autossh`, `ssh-copy-id`, `sftp`, `scp`, `rsync` and
 `sshfs`, behind `sudo`, `env`, `timeout`, `xargs` or `sshpass`, inside `sh -c`/`bash -lc`/`eval` and `$( )`, plus
@@ -364,7 +364,7 @@ plugins:
       settings:
         terminal_machine: <machine>
 ```
-The plugin registers a `horos` terminal backend (`ctx.register_terminal_environment_provider`, `terminal_backend.py`).
+The plugin registers a `horos` terminal backend (`plugin.provider`, `terminal_backend.py`).
 That profile's `terminal` tool, the file tools (which run through the backend's `execute()`), `execute_code` and
 background commands then run on the machine through its `horos-agentd`, over the gateway's pooled bridge, as
 `exec.script` with the command as the script body (no ssh string, no quoting). Every command passes the same checks
@@ -397,14 +397,15 @@ reads the binding on every use).
   (refused unless the profile is bound to that machine). `/entities` rows carry `bound_agents`.
 
 `python3 -m horos.mcp_server --inventory <path>` serves the same `hw_*` tools (the plugin's own schemas and
-handlers) over stdio MCP (JSON-RPC 2.0, newline-delimited, protocol 2025-06-18; no dependencies; empty
+handlers) over stdio MCP (JSON-RPC 2.0, newline-delimited, protocol 2025-06-18; it needs `hermes_sdk`, so run it with
+Hermes' own Python; empty
 `--inventory` = the plugin data dir default). Run it from the directory that contains the `horos` package.
 Wire it into Hermes `config.yaml`:
 
 ```yaml
 mcp_servers:
   horos:
-    command: python3
+    command: /path/to/hermes/venv/bin/python3
     args: ["-m", "horos.mcp_server", "--inventory", "/path/to/inventory.yaml"]
     cwd: /path/containing/horos   # parent of the package dir; omit if it is on PYTHONPATH
 ```
@@ -545,7 +546,7 @@ the `ConnectedMonitor` instead (see *Remote agent*).
 From the repository root (use a short temporary path for the SSH agent socket):
 `TMPDIR=$(mktemp -d /tmp/horos.XXXXXX) python3 -m unittest discover -s tests -t .` (add `-v` for names). Console tests run a gated fixture
 dashboard in-process with fake PTYs; synthetic hosts and a temp inventory only. Needs PyYAML, fastapi, starlette,
-httpx (the Hermes venv has them; they are Hermes's own pins, not plugin dependencies; pytest is not installed). One test fails if any file in the repository
+httpx and `hermes_sdk` (the Hermes venv has them; they are Hermes's own, not plugin dependencies; pytest is not installed). One test fails if any file in the repository
 contains a site-specific string: keep examples and docs generic.
 
 Live check (C14): `tests/fixtures/sshd/run.sh "<dir>"` builds a disposable sshd container (debian pinned by digest).
@@ -571,13 +572,14 @@ board cards. The child env is built from an allow-list, not inherited then trimm
 
 ## Dependencies
 Declared in `pyproject.toml` beside `plugin.yaml`, bounded `>=floor,<next-major`: `pyyaml>=6,<7`,
-`ptyprocess>=0.7,<1`, `fastapi>=0.110,<1`, `pydantic>=2,<3` (Python >= 3.10). Only what the plugin imports is declared, and
-all four admit the pins of Hermes 1.0.8 (`hermes-agent[all]`). starlette and httpx are Hermes's own pins and are not
+`ptyprocess>=0.7,<1`, `fastapi>=0.110,<1`, `pydantic>=2,<3` (Python >= 3.11). `hermes_sdk` comes with Hermes (1.1.1 or later). Only what the plugin imports is declared, and
+all four admit the pins of Hermes 1.1.1 (`hermes-agent[all]`). starlette and httpx are Hermes's own pins and are not
 declared: a plugin bound on them (the old `starlette<1`) makes `hermes plugins enable` fail as unsatisfiable. `agent.py`, `agent_policy.py`,
 `metrics.py` and `mcp_server.py` add none. `agentd/` has its own Cargo dependencies.
 Validate from the repository root after any manifest or dependency change:
 ```
-hermes plugins validate ./horos --install-deps
+hermes plugins manifest ./horos --check
+hermes plugins validate ./horos --require-sdk --install-deps
 hermes plugins doctor ./horos
 ```
 Read the warnings; a clean run is the gate for catalog submission.

@@ -1,6 +1,6 @@
 """SSH guard: Hermes' own terminal and code tools may not open ssh to an inventory machine (R2-04 G1).
 
-Registered as a Hermes ``pre_tool_call`` hook. A ``terminal`` command or ``execute_code`` body that would run ssh, scp,
+``sdk_guard`` runs it before each tool call. A ``terminal`` command or ``execute_code`` body that would run ssh, scp,
 sftp, rsync, mosh, sshfs or ssh-copy-id against an inventory machine (its name, its console ssh alias or that alias's
 resolved HostName, or any other alias in the ssh config that leads to it, directly or as a jump host), or that names it
 as a ``user@host:`` / ``ssh://`` remote, is refused with a message pointing at the Horos path for that machine:
@@ -379,7 +379,7 @@ def message(tool_name, recs):
 
 
 def pre_tool_call(tool_name=None, args=None, session_id="", task_id="", tool_call_id="", **_kw):
-    """Hermes pre_tool_call hook: {"action": "block", "message"} or None."""
+    """The decision on one tool call: {"action": "block", "message"} or None."""
     key = TOOLS.get(tool_name)
     if key is None or not isinstance(args, dict) or not isinstance(args.get(key), str):
         return None

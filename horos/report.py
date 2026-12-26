@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import urllib.request
 
 from . import credentials as credentials_mod
 from . import health as health_mod
@@ -102,6 +103,19 @@ def render(inv: Inventory, fmt: str = "md", health=None) -> str:
     return "\n".join(lines) + "\n"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The target URL may carry a credential: a redirect is an HTTPError, never a second request."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+def _post(url: str, body: bytes) -> None:
+    request = urllib.request.Request(url, data=body, method="POST")
+    with urllib.request.build_opener(_NoRedirect).open(request, timeout=10) as reply:
+        reply.read()
+
+
 def notify(text: str, target: str, sender=None) -> bool:
     """POST the report to the configured notification target URL.
 
@@ -110,16 +124,7 @@ def notify(text: str, target: str, sender=None) -> bool:
     if not target:
         return False
     if sender is None:
-        import urllib.request
-
-        def sender(u, body):
-            req = urllib.request.Request(u, data=body, method="POST")
-            try:  # redirect-safe credentialed send when Hermes is importable (guidance.md:L41)
-                from hermes_cli.urllib_security import open_credentialed_url
-            except ImportError:
-                urllib.request.urlopen(req, timeout=10).read()
-            else:
-                open_credentialed_url(req, timeout=10).read()
+        sender = _post
 
     sender(target, text.encode())
     return True

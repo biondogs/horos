@@ -70,7 +70,7 @@ SKILL_PROMPT = (
 SCHEMAS_SCRIPT = (
     "import json,sys;from hermes_cli.plugins import get_plugin_manager;from tools.registry import registry\n"
     "get_plugin_manager().discover_and_load()\n"
-    "mods={n:m for n,m in sys.modules.items() if (n=='horos' or n.endswith('.horos') or n.endswith('.horos.agent_tools')) and hasattr(m,'SCHEMAS')}\n"
+    "mods={n:m for n,m in sys.modules.items() if n.endswith('.sdk_tools') and hasattr(m,'SCHEMAS')}\n"
     "names=sorted(n for n in registry.get_all_tool_names() if n.startswith('hw_'))\n"
     "defs={d['function']['name']:d['function'] for d in registry.get_definitions(set(names),quiet=True)}\n"
     "print('RESULT'+json.dumps({'mods':{n:m.SCHEMAS for n,m in mods.items()},'names':names,"
@@ -204,18 +204,15 @@ def run(ctx):
         row = next((ln.strip() for ln in block.splitlines() if ln.strip().startswith("- horos:horos")), None)
         assert row, "no '- horos:horos' row inside <available_skills>:\n%s" % block[:600]
         desc = next(d for n, d in got["rows"] if n == "horos:horos")
-        assert desc, "the model sees %r with no description: ctx.register_skill passed none (plugin_skills entry description is empty)" % row
+        assert desc, "the model sees %r with no description: plugin.skill passed none (plugin_skills entry description is empty)" % row
         assert row == "- horos:horos: " + re.sub(r"\s*\n\s*", " ", desc), (
             "the prompt row does not carry the skill's description:\n  row  %r\n  desc %r" % (row, desc))
         return ev("prompt_builder.build_skills_system_prompt() in the container lists %r (%d chars of prompt block)" % (row[:300], len(block)))
 
     def schemas():
         got = result(c, SCHEMAS_SCRIPT)
-        pkg = {n: s for n, s in got["mods"].items() if not n.endswith("agent_tools")}
-        agent = {n: s for n, s in got["mods"].items() if n.endswith("agent_tools")}
-        assert len(pkg) == 1 and len(agent) == 1, "expected horos and horos.agent_tools modules with SCHEMAS, got %s" % sorted(got["mods"])
-        plugin, tools = next(iter(pkg.values())), next(iter(agent.values()))
-        assert all(plugin.get(n) == s for n, s in tools.items()), "horos.SCHEMAS does not contain every agent_tools.SCHEMAS entry unchanged"
+        plugin = next(iter(got["mods"].values()), None)
+        assert plugin, "no loaded horos.sdk_tools module with SCHEMAS, got %s" % sorted(got["mods"])
         names = got["names"]
         assert len(names) == 29 and set(names) == set(plugin), "registry hw_* %d tools, SCHEMAS %d: only registry %s, only SCHEMAS %s" % (
             len(names), len(plugin), sorted(set(names) - set(plugin)), sorted(set(plugin) - set(names)))
@@ -229,7 +226,7 @@ def run(ctx):
                 bad.append("%s: get_definitions() payload differs from SCHEMAS: %s" % (n, json.dumps(sent)[:200]))
         assert not bad, "; ".join(bad)
         return ev("all %d hw_* tools: registry entry schema+description and the get_definitions() payload (what the model receives) "
-                  "carry horos.SCHEMAS as their parameters, and the %d agent_tools.SCHEMAS entries are unchanged inside it" % (len(names), len(tools)))
+                  "carry the declared SCHEMAS as their parameters" % len(names))
 
     def save_snapshot(label, text):
         ctx.report.dir.mkdir(parents=True, exist_ok=True)

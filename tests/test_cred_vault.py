@@ -21,7 +21,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from horos import cred_vault  # noqa: E402
+from hermes_sdk.testing import FakeServices  # noqa: E402
+from horos import cred_vault, host  # noqa: E402
 from horos.console import Audit  # noqa: E402
 from horos.cred_vault import (BackendNotConfigured, ItemMissing, Redactor, SecretBytes,  # noqa: E402
                                  VaultError, VaultLocked, VaultNotConfigured, VaultUnreachable)
@@ -267,13 +268,17 @@ class CR19ChildEnv(Base):
         self.assertEqual(cred_vault.child_env(environ, {"BW_SESSION": c})["BW_SESSION"], c)
 
     def test_the_session_comes_through_hermes_secret_route_not_the_process_env(self):
-        """Catalog rule 11: under Hermes the bw session is the active profile's (agent.secret_scope), never os.environ's."""
-        scope = mock.MagicMock(get_secret=lambda name: "from-scope" if name == "BW_SESSION" else None)
+        """Catalog rule 11: under Hermes the bw session is the active profile's (Services.secrets), never os.environ's."""
+        self.addCleanup(host.bind, None)
         with mock.patch.dict(os.environ, {"BW_SESSION": "from-environ"}):
-            with mock.patch.dict(sys.modules, {"agent": mock.MagicMock(secret_scope=scope), "agent.secret_scope": scope}):
+            with FakeServices(secrets={"BW_SESSION": "from-scope"}) as services:
+                host.bind(services.to_services())
                 self.assertEqual(cred_vault._bw_session(), "from-scope")
-            with mock.patch.dict(sys.modules, {"agent.secret_scope": None}):   # outside Hermes: the process env
-                self.assertEqual(cred_vault._bw_session(), "from-environ")
+            with FakeServices() as services:   # the profile has none: another's in the process env is not used
+                host.bind(services.to_services())
+                self.assertIsNone(cred_vault._bw_session())
+            host.bind(None)   # outside Hermes: the process env
+            self.assertEqual(cred_vault._bw_session(), "from-environ")
 
     def test_real_child_sees_only_allow_listed_env(self):
         c = canary()

@@ -4,7 +4,6 @@ Synthetic hosts only; temp inventory only; sockets and subprocesses are blocked 
 Run: TMPDIR=$(mktemp -d /tmp/horos.XXXXXX) python3 -m unittest discover -s tests -t .
 """
 
-import argparse
 import contextlib
 import io
 import json
@@ -23,10 +22,16 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+import yaml  # noqa: E402
+from hermes_sdk.commands import CliCommand, Skill  # noqa: E402
+from hermes_sdk.tools import ArgumentError  # noqa: E402
+
 import horos  # noqa: E402
 from horos import probe, report, store  # noqa: E402
 from horos.console import Audit, AuditError  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
+from tests.activated import activate  # noqa: E402
+from tests.test_sdk_cli import hw  # noqa: E402
 
 PLUGIN_DIR = REPO_ROOT / "horos"
 _real_subprocess_popen = subprocess.Popen  # Base.setUp blocks subprocess for the code under test; guard plumbing needs the real one
@@ -180,46 +185,28 @@ class Tests(Base):
         with self.assertRaises(HorosError):
             report.render(inv, "xml")
 
-    def _ctx(self, cfg):
-        class Ctx:
-            def __init__(s):
-                s.tools, s.cli, s.skills, s.skill_meta = {}, {}, {}, {}
-
-            def get_config(s, k, d=None):
-                return cfg.get(k, d)
-
-            def register_tool(s, **kw):
-                s.tools[kw["name"]] = kw
-
-            def register_cli_command(s, name, **kw):
-                s.cli[name] = kw
-
-            def register_skill(s, name, path, description="", frontmatter=None):
-                s.skills[name] = path
-                s.skill_meta[name] = (description, frontmatter)
-
-        return Ctx()
-
     def test_a6_plugin_registers_and_cli(self):
-        ctx = self._ctx({"inventory_path": str(self.path)})
-        horos.register(ctx)
-        self.assertEqual(set(ctx.tools), {"hw_list", "hw_add", "hw_retire", "hw_type", "hw_board", "hw_lock",
+        host = activate(self, {"inventory_path": str(self.path)})
+        tools = {t.name: t for t in horos.plugin.tools}
+        self.assertEqual(set(tools), {"hw_list", "hw_add", "hw_retire", "hw_type", "hw_board", "hw_lock",
                                           "hw_watch", "hw_contact", "hw_report", "hw_cred_list", "hw_cred_due",
                                           "hw_cred_plan", "hw_stats", "hw_exec",
                                           "hw_script", "hw_read", "hw_write", "hw_patch", "hw_ls", "hw_search",
                                           "hw_proc_start", "hw_proc_poll", "hw_proc_read", "hw_proc_kill",
                                           "hw_pty_open", "hw_pty_run", "hw_pty_send", "hw_pty_screen", "hw_pty_close"})
-        self.assertEqual({t["toolset"] for t in ctx.tools.values()}, {"horos"})
-        self.assertIn("hw", ctx.cli)
-        self.assertEqual(set(ctx.skills), {"horos"})  # skill_view("horos:horos")
-        self.assertEqual(ctx.skills["horos"].read_text().splitlines()[1], "name: horos")
+        self.assertEqual({t.toolset for t in tools.values()}, {"horos"})
+        self.assertIn("hw", {c.name for c in horos.plugin.extensions if isinstance(c, CliCommand)})
+        skill, = (s for s in horos.plugin.extensions if isinstance(s, Skill))
+        self.assertEqual(skill.name, "horos")  # skill_view("horos:horos")
+        text = skill.resolve(PLUGIN_DIR).read_text()
+        self.assertEqual(text.splitlines()[1], "name: horos")
         # Hermes lists a plugin skill with the description it is handed: it must be the file's own, parsed
-        desc, fm = ctx.skill_meta["horos"]
+        desc, fm = skill.description, yaml.safe_load(text.split("\n---", 1)[0].removeprefix("---"))
         self.assertEqual((fm["name"], fm["metadata"]["hermes"]["requires_tools"]), ("horos", ["hw_list"]))
         self.assertEqual(desc, fm["description"])
         self.assertTrue(desc)
         self.assertEqual(horos._state["cfg"]["inventory_path"], str(self.path))
-        call = lambda n, a: json.loads(ctx.tools[n]["handler"](a))  # noqa: E731
+        call = lambda n, a: json.loads(host.call_tool(n, a))  # noqa: E731
         self.assertIs(call("hw_add", {"machine": "x", "board": "board-a", "access": "ssh"})["watched"], False)
         self.assertEqual(call("hw_add", {"machine": "x2", "board": "board-a", "access": "ssh"})["contact"], "never")
         self.assertIs(call("hw_watch", {"machine": "x", "state": "on"})["watched"], True)
@@ -230,13 +217,10 @@ class Tests(Base):
         self.assertEqual(call("hw_list", {"watched": True})["machines"][0]["machine"], "x")
         self.assertEqual(call("hw_report", {"format": "json"})["report"]["total"], 2)
 
-        parser = argparse.ArgumentParser()
-        ctx.cli["hw"]["setup_fn"](parser)
-
         def run(*a):
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                rc = ctx.cli["hw"]["handler_fn"](parser.parse_args(list(a)))
+                rc = hw(*a)
             return rc, out.getvalue()
 
         rc, out = run("list", "--watched", "no")
@@ -251,15 +235,14 @@ class Tests(Base):
 
     def test_every_registered_tool_tells_hermes_its_arguments(self):
         """Hermes builds the definition as {**schema, "name": ...} and reads the arguments from schema["parameters"]."""
-        ctx = self._ctx({"inventory_path": str(self.path)})
-        horos.register(ctx)
-        for name, tool in ctx.tools.items():
+        tools = {t.name: t for t in horos.plugin.tools}
+        for name, tool in tools.items():
             with self.subTest(tool=name):
-                schema = tool["schema"]
-                self.assertEqual((schema["name"], schema["description"]), (name, tool["description"]))
+                schema = tool.schema
+                self.assertEqual(schema["description"], tool.description)
                 self.assertEqual(schema["parameters"]["type"], "object")
                 self.assertTrue(schema["parameters"]["properties"])  # every hw_* tool takes at least one argument
-        self.assertEqual(ctx.tools["hw_type"]["schema"]["parameters"]["required"], ["machine", "type"])
+        self.assertEqual(tools["hw_type"].schema["parameters"]["required"], ["machine", "type"])
 
     def test_notify_only_when_target_set(self):
         sent = []
@@ -333,28 +316,20 @@ class Tests(Base):
 
     def test_register_uses_settings_path(self):
         config = {"plugins": {"entries": {"horos": {"settings": {"inventory_path": str(self.path)}}}}}
-        base = self._hermes_ctx(config)
-        base.tools, base.cli = {}, {}
-        base.register_tool = lambda **kw: base.tools.__setitem__(kw["name"], kw)
-        base.register_cli_command = lambda name, **kw: base.cli.__setitem__(name, kw)
-        base.register_skill = lambda name, path, *a, **kw: None
-        horos.register(base)
+        host = activate(self, config["plugins"]["entries"]["horos"]["settings"])
         self.assertEqual(horos._state["cfg"]["inventory_path"], str(self.path))
-        json.loads(base.tools["hw_add"]["handler"]({"machine": "z", "board": "board-a", "access": "none"}))
+        json.loads(host.call_tool("hw_add", {"machine": "z", "board": "board-a", "access": "none"}))
         self.assertTrue(self.path.exists())
 
     def test_discover_cli_runs_only_when_discovery_on(self):
         self.inv.add("w1", "board-a", "ssh", contact="watched")
         self.inv.add("n1", "board-a", "ssh")
         for flag, expect_run in ((False, False), (True, True)):
-            ctx = self._ctx({"inventory_path": str(self.path), "discovery": flag})
-            horos.register(ctx)
-            parser = argparse.ArgumentParser()
-            ctx.cli["hw"]["setup_fn"](parser)
+            activate(self, {"inventory_path": str(self.path), "discovery": flag})
             out = io.StringIO()
             with mock.patch.object(probe, "run", return_value={"probed": []}) as run_mock, \
                     contextlib.redirect_stdout(out):
-                rc = ctx.cli["hw"]["handler_fn"](parser.parse_args(["discover"]))
+                rc = hw("discover")
             self.assertEqual((rc, run_mock.called), (0, expect_run))
 
     # -- contact precedence ------------------------------------------------
@@ -476,12 +451,9 @@ class Tests(Base):
         self.assertEqual((raw["contact"], raw["watched"]), ("never", False))
 
     def test_cli_add_without_contact_is_never(self):
-        ctx = self._ctx({"inventory_path": str(self.path)})
-        horos.register(ctx)
-        parser = argparse.ArgumentParser()
-        ctx.cli["hw"]["setup_fn"](parser)
+        activate(self, {"inventory_path": str(self.path)})
         with contextlib.redirect_stdout(io.StringIO()):
-            rc = ctx.cli["hw"]["handler_fn"](parser.parse_args(["add", "m", "b", "ssh"]))
+            rc = hw("add", "m", "b", "ssh")
         self.assertEqual(rc, 0)
         raw = rows(self.inv)[0]
         self.assertEqual((raw["contact"], raw["watched"]), ("never", False))
@@ -498,13 +470,10 @@ class Tests(Base):
         ])
 
     def _migrate_cli(self, *argv):
-        ctx = self._ctx({"inventory_path": str(self.path)})
-        horos.register(ctx)
-        parser = argparse.ArgumentParser()
-        ctx.cli["hw"]["setup_fn"](parser)
+        activate(self, {"inventory_path": str(self.path)})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            rc = ctx.cli["hw"]["handler_fn"](parser.parse_args(["migrate-contact", *argv]))
+            rc = hw("migrate-contact", *argv)
         return rc, out.getvalue()
 
     def test_migrate_contact_dry_run_writes_nothing(self):
@@ -558,26 +527,22 @@ class Tests(Base):
         self.assertIn(fcntl.LOCK_EX, seen)
 
     def test_import_cli(self):
-        ctx = self._ctx({"inventory_path": str(self.path)})
-        horos.register(ctx)
-        parser = argparse.ArgumentParser()
-        ctx.cli["hw"]["setup_fn"](parser)
+        activate(self, {"inventory_path": str(self.path)})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            rc = ctx.cli["hw"]["handler_fn"](parser.parse_args(["import", str(PLUGIN_DIR / "examples" / "seed.yaml")]))
+            rc = hw("import", str(PLUGIN_DIR / "examples" / "seed.yaml"))
         self.assertEqual(rc, 0)
         self.assertIn("example-a", out.getvalue())
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(ctx.cli["hw"]["handler_fn"](parser.parse_args(["import", str(self.tmp / "missing.yaml")])), 1)
+            self.assertEqual(hw("import", str(self.tmp / "missing.yaml")), 1)
 
     # -- no session launcher / no stored credentials ----------------------
     def test_no_session_launcher_tool(self):
-        ctx = self._ctx({"inventory_path": str(self.path)})
-        horos.register(ctx)
+        activate(self, {"inventory_path": str(self.path)})
         # M4 agent tools take argv/env as data (spec 9.2: argv array, never a shell string, no credentials).
         agent_tools = {"hw_exec", "hw_script", "hw_proc_start", "hw_pty_open"}  # M4/M5: argv/env as data (spec 9.2), never a shell string
-        for name, tool in ctx.tools.items():
-            props = set(tool["schema"]["parameters"]["properties"])
+        for tool in horos.plugin.tools:
+            name, props = tool.name, set(tool.schema["parameters"]["properties"])
             banned = {"command", "argv", "cmd", "env", "password", "token", "secret", "url"}
             allowed = ({"argv", "env"} if name in agent_tools else set()) | ({"command"} if name == "hw_pty_run" else set())
             self.assertFalse(props & (banned - allowed), name)
@@ -621,17 +586,12 @@ class Tests(Base):
 class Levels(Base):
     """R2 item 2: the level drives policy defaults through store.LEVEL_DEFAULTS; an explicit value wins."""
 
-    _ctx = Tests._ctx
-
     def cli(self, *argv):
-        ctx = self._ctx({"inventory_path": str(self.path)})
-        horos.register(ctx)
-        parser = argparse.ArgumentParser()
-        ctx.cli["hw"]["setup_fn"](parser)
+        host = activate(self, {"inventory_path": str(self.path)})
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            rc = ctx.cli["hw"]["handler_fn"](parser.parse_args(list(argv)))
-        return rc, out.getvalue(), ctx
+            rc = hw(*argv)
+        return rc, out.getvalue(), host
 
     def test_table_has_one_row_per_type_and_restricted_is_the_most_locked_down(self):
         self.assertEqual(tuple(store.LEVEL_DEFAULTS), store.TYPES)
@@ -655,9 +615,8 @@ class Levels(Base):
         self.assertEqual(store.level_of({"type": "bogus"}), "restricted")  # an unknown level fails closed
 
     def test_restricted_refuses_a_raised_contact_unless_the_operator_path_sets_it(self):
-        ctx = self._ctx({"inventory_path": str(self.path)})
-        horos.register(ctx)
-        call = lambda n, a: json.loads(ctx.tools[n]["handler"](a))  # noqa: E731
+        host = activate(self, {"inventory_path": str(self.path)})
+        call = lambda n, a: json.loads(host.call_tool(n, a))  # noqa: E731
         self.assertIn("error", call("hw_add", {"machine": "r0", "board": "b", "access": "ssh", "type": "restricted",
                                               "contact": "watched"}))
         self.assertEqual(call("hw_add", {"machine": "r1", "board": "b", "access": "ssh", "type": "restricted"})["contact"], "never")
@@ -671,9 +630,8 @@ class Levels(Base):
         self.assertEqual(self.inv.get("r1")["contact"], "watched")
 
     def test_agent_hw_type_cannot_retype_a_restricted_machine(self):
-        ctx = self._ctx({"inventory_path": str(self.path)})
-        horos.register(ctx)
-        call = lambda n, a: json.loads(ctx.tools[n]["handler"](a))  # noqa: E731
+        host = activate(self, {"inventory_path": str(self.path)})
+        call = lambda n, a: json.loads(host.call_tool(n, a))  # noqa: E731
         call("hw_add", {"machine": "r1", "board": "b", "access": "ssh", "type": "restricted"})
         self.assertIn("operator-only", call("hw_type", {"machine": "r1", "type": "dev"}).get("error", ""))
         self.assertIn("error", call("hw_contact", {"machine": "r1", "contact": "on-request"}))
@@ -729,7 +687,7 @@ class Levels(Base):
 class AgentSshSetting(Base):
     """agent_ssh, the operator's per-machine permission for an agent's own ssh (the guard's side: test_ssh_guard)."""
 
-    _ctx, cli = Tests._ctx, Levels.cli
+    cli = Levels.cli
 
     def setUp(self):
         super().setUp()
@@ -846,14 +804,18 @@ class AgentSshSetting(Base):
 
     def test_agents_can_read_the_value_and_no_tool_can_set_it(self):
         self.inv.set_agent_ssh("box-a", "allowed")
-        _, _, ctx = self.cli("list")
-        call = lambda n, a: json.loads(ctx.tools[n]["handler"](a))  # noqa: E731
+        _, _, host = self.cli("list")
+        call = lambda n, a: json.loads(host.call_tool(n, a))  # noqa: E731
         self.assertEqual([m["agent_ssh"] for m in call("hw_list", {})["machines"]], ["allowed"])
         for name, schema in horos.SCHEMAS.items():
             self.assertNotIn("agent_ssh", schema["properties"], name)
-        added = call("hw_add", {"machine": "x", "board": "board-a", "access": "ssh", "type": "dev", "agent_ssh": "allowed"})
+        asked = {"machine": "x", "board": "board-a", "access": "ssh", "type": "dev", "agent_ssh": "allowed"}
+        with self.assertRaisesRegex(ArgumentError, "agent_ssh"):
+            call("hw_add", asked)
+        self.assertEqual(len(rows(self.inv)), 1)
+        added = json.loads(horos.HANDLERS["hw_add"](asked))  # the MCP server calls the handler directly
         self.assertEqual((added["agent_ssh"], "agent_ssh" in rows(self.inv)[1]), ("blocked", False))
-        self.assertNotIn("hw_ssh", ctx.tools)
+        self.assertNotIn("hw_ssh", {t.name for t in horos.plugin.tools})
 
     def test_the_report_carries_the_value_in_json_and_md(self):
         self.inv.set_agent_ssh("box-a", "allowed")

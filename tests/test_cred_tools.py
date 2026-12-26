@@ -42,13 +42,13 @@ class CredToolsTest(unittest.TestCase):
         self.inv.cred_add("box-a", {"id": "login-key", "kind": "ssh-key", "vault_ref": "horos/login-key",
                                     "login_user": "u", "purpose": self.c, "created": "2026-01-01",
                                     "fingerprint": "SHA256:old", "rotation": {"interval_days": 180}})
-        self._saved = (horos.data_dir, horos._state["cfg"]["inventory_path"])
-        horos.data_dir = lambda: self.data
+        self._saved = (horos.tools.data_dir, horos._state["cfg"]["inventory_path"])
+        horos.tools.data_dir = lambda: self.data
         horos._state["cfg"]["inventory_path"] = str(self.inv.path)
         self.addCleanup(self._restore)
 
     def _restore(self):
-        horos.data_dir, horos._state["cfg"]["inventory_path"] = self._saved
+        horos.tools.data_dir, horos._state["cfg"]["inventory_path"] = self._saved
 
     def scan(self, text):
         for shape in SECRET_SHAPES:

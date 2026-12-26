@@ -22,9 +22,9 @@ description: >-
 maintainer: biondogs
 tier: community
 category: tools
-requires_hermes: ">=1.0.0"
+requires_hermes: ">=1.1.1"
 docs_url: https://github.com/biondogs/horos/blob/0000000000000000000000000000000000000000/horos/README.md
-version: "2.3.0"
+version: "2.4.0"
 image: https://raw.githubusercontent.com/biondogs/horos/0000000000000000000000000000000000000000/docs/media/banner.jpg
 screenshots:
   - https://raw.githubusercontent.com/biondogs/horos/0000000000000000000000000000000000000000/docs/media/inventory.png

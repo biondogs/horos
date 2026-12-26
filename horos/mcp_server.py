@@ -1,7 +1,7 @@
 """Horos MCP server (R2 item 4): the hw_* tools over stdio, with level-aware guardrails.
 
-Dependency-free JSON-RPC 2.0, newline-delimited, MCP protocolVersion 2025-06-18. Tool schemas and handlers are
-the plugin's own (SCHEMAS/HANDLERS); this module adds only transport and the agent_actions gate. Run:
+JSON-RPC 2.0, newline-delimited, MCP protocolVersion 2025-06-18. Tool schemas (read from the hermes_sdk declarations in
+sdk_tools) and handlers are the plugin's own; this module adds only transport and the agent_actions gate. Run:
 ``python3 -m horos.mcp_server --inventory <path>``.
 """
 

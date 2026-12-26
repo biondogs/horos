@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gated_app  # noqa: E402
 import test_bindings  # noqa: E402
 import test_console  # noqa: E402
+from tests.test_sdk_cli import terminal  # noqa: E402
 from horos import agent, agent_lifecycle as lc, agent_policy as ap  # noqa: E402
 from horos.console import Audit  # noqa: E402
 from horos.store import Inventory  # noqa: E402
@@ -284,7 +285,7 @@ class AgentCli(unittest.TestCase):
                                      "bin": f"/home/u/.horos/agentd/0.1.0-{SHA[:8]}/horos-agentd",
                                      "unit": "user", "run_as": "u", "policy": ap.preset_policy("staging")})
         self.inv.set_contact("box-a", "connected", operator=True)
-        self.cli = test_bindings.hw_cli(self.inv.path)
+        self.cli = test_bindings.hw_cli(self, self.inv.path)
         patcher = mock.patch.object(lc, "make_env", return_value=self.env)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -318,8 +319,7 @@ class AgentCli(unittest.TestCase):
             rc, out = self.cli("agent", "upgrade", "box-a", "--yes")
             self.assertEqual((rc, out.splitlines()), (0, ["ends on box-a:", "  job exec-1: make all, running 61 s",
                                                           "  terminal pty-1: shell", "upgraded box-a: 0.3.0 (user unit, run as u)"]))
-            with mock.patch("builtins.input", return_value="n"):
-                rc, out = self.cli("agent", "upgrade", "box-a")
+            rc, out = self.cli("agent", "upgrade", "box-a", ui=terminal("n"))
             self.assertEqual((rc, "job exec-1" in out, upgraded), (1, True, ["box-a"]))
         self.assertIs(FakeDaemon._job, real)
         with mock.patch.object(lc.Lifecycle, "upgrade", upgrade), \

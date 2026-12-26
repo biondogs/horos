@@ -1,6 +1,5 @@
 """R2-04 T1: teams (hardware boards <-> kanban boards + profiles), machine notes, and their enforcement on agent paths."""
 
-import argparse
 import contextlib
 import io
 import json
@@ -19,6 +18,7 @@ from horos import agent_tools, store, teams  # noqa: E402
 from horos.agent import AgentRefused  # noqa: E402
 from horos.store import HorosError, Inventory, NOTES_MAX  # noqa: E402
 from tests.test_agent_tools import ALIAS, Rig, agent_block  # noqa: E402
+from tests.test_sdk_cli import hw  # noqa: E402
 
 
 class Base(unittest.TestCase):
@@ -280,11 +280,9 @@ class HandlerTests(Base):
 
 class CliTests(Base):
     def run_cli(self, *argv):
-        parser = argparse.ArgumentParser()
-        horos.setup_cli(parser)
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = horos.cli(parser.parse_args(list(argv)))
+            code = hw(*argv)
         return code, out.getvalue(), err.getvalue()
 
     def test_team_list_add_set_rm(self):

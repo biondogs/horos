@@ -12,8 +12,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +23,8 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import horos  # noqa: E402
 from horos import terminal_backend  # noqa: E402
+from horos.agent import AgentRefused, Reply  # noqa: E402
+from tests.activated import activate  # noqa: E402
 
 HERMES = Path(os.environ.get("HERMES_AGENT_SRC") or Path.home() / ".hermes" / "hermes-agent")
 HERMES_PY = HERMES / "venv" / "bin" / "python"
@@ -89,45 +93,94 @@ class ThroughHermesBaseEnvironment(unittest.TestCase):
         self.assertEqual(self.out["refused_create"], "machine is frozen")
 
 
+class TerminalBoundary(unittest.TestCase):
+    def test_sudo_is_opaque_to_hermes_and_caller_stdin_is_unchanged(self):
+        received = []
+
+        class Backend:
+            def open(self, **kwargs):
+                return self
+
+            def execute(self, cmd, cwd, *, stdin_data):
+                received.append(cmd)
+                return subprocess.run(["bash", "-c", self.prepare(cmd, cwd) + '\necho "${PIPESTATUS[@]}"'],
+                                      input=stdin_data, capture_output=True, text=True, timeout=5)
+
+        sdk = SimpleNamespace(ScriptBackend=Backend, TerminalEnvironmentProvider=object)
+        with mock.patch.dict(sys.modules, {"hermes_sdk.terminal": sdk}):
+            env = terminal_backend.provider(lambda: "box-a").create_environment(cwd="/tmp", timeout=5)
+        result = env.execute("sudo() { cat; }; sudo a && sudo b; false | true", stdin_data="caller\n")
+        self.assertNotIn("sudo", received[0])
+        self.assertEqual(result.stdout, "caller\n1 0\n")
+        self.assertEqual(result.returncode, 0)
+
+    def test_denied_fetch_does_not_fall_back_to_a_shell_or_overwrite_destination(self):
+        shell, session = mock.Mock(), mock.Mock()
+        session.call.side_effect = AgentRefused("denied by policy")
+        env = terminal_backend._Environment(shell, "box-a", "t1")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(terminal_backend, "_session",
+                                                                     return_value=({}, session)):
+            dest = Path(tmp) / "dest"
+            dest.write_bytes(b"keep")
+            with self.assertRaisesRegex(RuntimeError, "could not read '~/.ssh/key' on box-a: denied by policy"):
+                env.fetch_file("~/.ssh/key", dest, max_bytes=10)
+            self.assertEqual(session.call.call_args.args, ("fs.read", {"path": "~/.ssh/key", "length": 11}))
+            self.assertEqual(dest.read_bytes(), b"keep")
+            shell.execute.assert_not_called()
+
+    def test_kill_before_handle_arrives_and_legacy_no_op(self):
+        class Backend:
+            def open(self, **kwargs):
+                return self
+
+        sdk = SimpleNamespace(ScriptBackend=Backend, TerminalEnvironmentProvider=object)
+        for capable in (True, False):
+            with self.subTest(capable=capable), mock.patch.dict(sys.modules, {"hermes_sdk.terminal": sdk}):
+                session = mock.Mock(hello={"caps": ["exec.background"] if capable else []})
+                started, release = threading.Event(), threading.Event()
+
+                def call(method, params, **kwargs):
+                    if method == "exec.script":
+                        started.set()
+                        if not release.wait(5):
+                            raise TimeoutError
+                        if "background_after_s" not in params:
+                            return Reply({"exit_code": 7, "stdout": "done"}, {})
+                        return Reply({"running": True, "handle": "exec-abc", "stdout": "part"}, {})
+                    if method == "proc.kill":
+                        return Reply({"sent": True}, {})
+                    if method == "proc.poll":
+                        return Reply({"running": False, "signal": "SIGKILL", "stdout_bytes": 7, "stderr_bytes": 0}, {})
+                    if method == "proc.read":
+                        return Reply({"data": 1, "size": 7}, {1: b"partial"})
+                    raise AssertionError(method)
+
+                session.call.side_effect = call
+                env = terminal_backend.provider(lambda: "box-a").create_environment(cwd="/tmp", timeout=5)
+                with mock.patch.object(terminal_backend, "_session", return_value=({}, session)):
+                    proc = env.start(SimpleNamespace(script="sleep 5", login=False, timeout=5, stdin=None))
+                    self.assertTrue(started.wait(5))
+                    proc.kill()
+                    release.set()
+                    with proc.stdout:
+                        self.assertEqual(proc.wait(5), 129 if capable else 7)
+                        self.assertEqual(proc.stdout.read(), "partial" if capable else "done")
+                kills = [c.args[1] for c in session.call.call_args_list if c.args[0] == "proc.kill"]
+                self.assertEqual(kills, [{"handle": "exec-abc", "signal": "SIGKILL"}] if capable else [])
+
+
 class Registration(unittest.TestCase):
-    def ctx(self, cfg, registered):
-        class Ctx:
-            def get_config(self, k, d=None):
-                return cfg.get(k, d)
-
-            def register_tool(self, **kw):
-                pass
-
-            def register_cli_command(self, *a, **kw):
-                pass
-
-            def register_skill(self, *a, **kw):
-                pass
-
-            def register_hook(self, *a, **kw):
-                pass
-
-            def register_terminal_environment_provider(self, provider):
-                registered.append(provider)
-
-        return Ctx()
-
     def test_the_provider_reads_the_profiles_terminal_machine_live(self):
-        registered, made, cfg = [], [], {"terminal_machine": " box-a "}
+        made = []
+        host = activate(self, {"terminal_machine": " box-a "})
         with mock.patch.object(terminal_backend, "provider", side_effect=lambda m: made.append(m) or ("provider", m)):
-            horos.register(self.ctx(cfg, registered), entries={})
-        self.assertEqual(registered, [("provider", made[0])])
+            for factory in horos.plugin.provider_factories:
+                self.assertEqual(factory(host.services.to_services()), ("provider", made[0]))
         self.assertEqual(made[0](), "box-a")
-        cfg["terminal_machine"] = "box-b"  # hw bind after the gateway loaded the plugin: no restart
+        host.services.settings.set("terminal_machine", "box-b")  # hw bind after the gateway loaded the plugin: no restart
         self.assertEqual(made[0](), "box-b")
-        cfg["terminal_machine"] = 7          # a wrong type reads as unbound
+        host.services.settings.set("terminal_machine", 7)  # a wrong type reads as unbound
         self.assertEqual(made[0](), "")
-
-    def test_outside_hermes_nothing_is_registered(self):
-        registered = []
-        with mock.patch.object(terminal_backend, "provider", side_effect=ImportError("no hermes")):
-            horos.register(self.ctx({}, registered), entries={})
-        self.assertEqual(registered, [])
 
 
 if __name__ == "__main__":

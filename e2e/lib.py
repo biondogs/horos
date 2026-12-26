@@ -18,7 +18,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN_SRC = REPO / "horos"
-IMAGE_DEFAULT = "nousresearch/hermes-agent:latest"
+IMAGE_DEFAULT = "nousresearch/hermes-agent:v1.1.1"
 WEBAPP_PORT = 9120
 HOME = "/opt/data"
 PLUGIN_DIR = HOME + "/plugins/horos"

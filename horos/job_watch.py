@@ -1,9 +1,9 @@
 """One message to the session when a command that hw_exec/hw_script handed over ends.
 
 The gateway polls the jobs it handed out, in the context of the call that started each one, so access, team and profile
-are checked as that agent's own. The message names the machine, the result and the handle, never text the machine chose
-(output, error messages): it becomes input to the agent. Watches live in memory: after a gateway restart the job and its
-handle remain, only the message is lost.
+are checked as that agent's own and the message goes to that call's session. The message names the machine, the result and
+the handle, never text the machine chose (output, error messages): it becomes input to the agent. Watches live in memory:
+after a gateway restart the job and its handle remain, only the message is lost.
 """
 
 from __future__ import annotations
@@ -14,23 +14,28 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .agent import AgentRefused, RpcFailure
 from .health import Backoff
 from .store import HorosError
+
+if TYPE_CHECKING:
+    from hermes_sdk.services import SessionService
 
 log = logging.getLogger("horos.agent")
 POLL_S = 10.0
 GIVE_UP_S = 24 * 3600  # the daemon keeps a finished job this long
 
 
-def session_key() -> str:
-    """The calling Hermes session's routing key; "" outside Hermes (the MCP server) or when none is bound."""
-    try:
-        from gateway.session_context import get_session_env
-    except ImportError:
-        return ""
-    return get_session_env("HERMES_SESSION_KEY", "") or ""
+# The session of the running tool call, set around each call by the plugin; None outside Hermes (the MCP server).
+current_session: contextvars.ContextVar[SessionService | None] = contextvars.ContextVar("horos_current_session",
+                                                                                        default=None)
+
+
+def _conversation(session) -> str:
+    """What makes two calls the same conversation: the gateway's route key, else the session id."""
+    return session.key or session.session_id
 
 
 def _outcome(job) -> str:
@@ -50,31 +55,41 @@ def _outcome(job) -> str:
 @dataclass
 class Watch:
     tool: str
-    session: str
+    session: SessionService
+    conversation: str
     context: contextvars.Context
     since: float = field(default_factory=time.monotonic)
     backoff: Backoff = field(default_factory=Backoff)
 
 
 class JobWatch:
-    """``poll(machine, handle)`` returns the job's state; ``send(text, session_key)`` posts and returns whether it could."""
+    """``poll(machine, handle)`` returns the job's state."""
 
-    def __init__(self, poll, send, interval):
-        self._poll, self._send, self._interval = poll, send, interval
+    def __init__(self, poll, interval):
+        self._poll, self._interval = poll, interval
         self._jobs, self._lock, self._thread = {}, threading.Lock(), None
 
-    def watch(self, tool, machine, handle):
+    def watch(self, tool, machine, handle) -> bool:
+        """False without a session: there is nobody to tell, so no message may be promised."""
+        session = current_session.get()
+        if session is None:
+            return False
         with self._lock:
-            self._jobs[machine, handle] = Watch(tool, session_key(), contextvars.copy_context())
+            self._jobs[machine, handle] = Watch(tool, session, _conversation(session), contextvars.copy_context())
             if self._thread is None:
                 self._thread = threading.Thread(target=self._loop, name="horos-job-watch", daemon=True)
                 self._thread.start()
+        return True
 
     def forget(self, machine, handle):
         """The session that started the job has seen its end: there is nothing left to tell it."""
+        session = current_session.get()
+        if session is None:
+            return
+        conversation = _conversation(session)
         with self._lock:
             held = self._jobs.get((machine, handle))
-            if held and held.session == session_key():
+            if held and held.conversation == conversation:
                 del self._jobs[machine, handle]
 
     def _loop(self):
@@ -104,7 +119,8 @@ class JobWatch:
             if self._jobs.pop(key, None) is None:
                 return
         try:
-            taken = self._send(f"The {job.tool} command on {key[0]} {what}", job.session)
+            # inject() reaches the session of the calling context, so this must stay inside job.context
+            taken = job.session.inject(f"[system] The {job.tool} command on {key[0]} {what}")
         except Exception:  # noqa: BLE001 - Hermes' side; the watch of the other jobs goes on
             log.exception("horos: posting that %s on %s ended failed", key[1], key[0])
             return

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NamedTuple
 
+from . import host
 from .agent_policy import PolicyDenied, check_policy, policy_sha256
 from .console import ALIAS_RE, spawn_env
 from .store import AGENT_LIVE, BIN_RE, CONNECTED, data_dir
@@ -112,20 +113,9 @@ def caller(kind="agent", profile="", session="", tool=""):
 
 
 def hermes_profile():
-    """13.1: Hermes passes a tool handler no profile kwarg (task_id, session_id, conversation_id, user_task only), but the
-    handler runs in the calling task's context. Named through the public hermes_constants API (catalog rule 9), in
-    Hermes' own order: outside a home override a launcher pin (the kanban dispatcher's HERMES_PROFILE_NAME/HERMES_PROFILE),
-    else the profile owning the active home. Outside Hermes (the MCP server) there is none: "" matches no narrowing entry."""
-    try:
-        from hermes_constants import get_hermes_home, get_hermes_home_override, profile_name_for_home
-    except ImportError:
-        return ""
-    if get_hermes_home_override() is None:
-        for env_name in ("HERMES_PROFILE_NAME", "HERMES_PROFILE"):
-            pinned = (os.environ.get(env_name) or "").strip()
-            if pinned:
-                return pinned
-    return profile_name_for_home(get_hermes_home()) or ""
+    """13.1: Hermes passes a tool handler no profile kwarg; host.py names the calling profile. Outside Hermes (the MCP
+    server) there is none: "" matches no narrowing entry."""
+    return host.profile()
 
 
 def caller_from_kwargs(kwargs, tool=""):

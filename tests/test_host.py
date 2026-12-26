@@ -1,0 +1,191 @@
+"""host.py: the profile rule (access control), homes, settings and secrets, bound to Services and not; and the report POST."""
+
+import http.server
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from hermes_sdk.testing import FakeServices  # noqa: E402
+from horos import host, report, settings, store  # noqa: E402
+
+CONFIG = """
+terminal: {backend: horos}
+plugins: {entries: {horos: {settings: {terminal_machine: box-a, console: {idle_timeout_s: 60}}}}}
+"""
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "hermes"
+        self.root.mkdir()
+        self.env(HERMES_HOME=str(self.root), HERMES_PROFILE_NAME="", HERMES_PROFILE="")
+        self.addCleanup(host.bind, None)
+
+    def env(self, **values):
+        patch = mock.patch.dict(os.environ, values)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def home(self, profile):
+        return self.root if profile == "default" else self.root / "profiles" / profile
+
+    def serve(self, profile, home=None, **kw):
+        services = FakeServices(profile=profile, profile_home=home or self.home(profile), **kw)
+        self.addCleanup(services.dispose)
+        host.bind(services.to_services())
+
+
+class Profile(Base):
+    def test_plain_process_is_the_default_profile(self):
+        self.serve("default")
+        self.assertEqual(host.profile(), "default")
+
+    def test_named_profile(self):
+        self.env(HERMES_HOME=str(self.home("coder")))
+        self.serve("coder")
+        self.assertEqual(host.profile(), "coder")
+
+    def test_a_pinned_worker_is_the_pin(self):
+        for process in ("default", "coder"):
+            for pins, want in (({"HERMES_PROFILE_NAME": "worker"}, "worker"), ({"HERMES_PROFILE": " worker "}, "worker"),
+                               ({"HERMES_PROFILE_NAME": "first", "HERMES_PROFILE": "second"}, "first")):
+                with self.subTest(process=process, pins=pins), \
+                        mock.patch.dict(os.environ, {"HERMES_HOME": str(self.home(process)), **pins}):
+                    self.serve(process)
+                    self.assertEqual(host.profile(), want)
+
+    def test_a_pin_does_not_rename_a_call_served_for_another_profile(self):
+        self.env(HERMES_PROFILE_NAME="worker", HERMES_PROFILE="worker")
+        self.serve("coder")
+        self.assertEqual(host.profile(), "coder")
+        self.env(HERMES_HOME=str(self.home("coder")))
+        self.serve("default")
+        self.assertEqual(host.profile(), "default")
+
+    def test_a_process_home_behind_a_symlink_is_the_same_profile(self):
+        self.home("coder").mkdir(parents=True)
+        link = self.root.parent / "link"
+        link.symlink_to(self.root)
+        self.env(HERMES_HOME=str(link / "profiles" / "coder"), HERMES_PROFILE="worker")
+        self.serve("coder")
+        self.assertEqual(host.profile(), "worker")
+
+    def test_a_home_that_is_no_profile_has_no_name_but_a_profile_may_be_called_custom(self):
+        self.env(HOME=str(self.root.parent), HERMES_HOME=str(self.root.parent / ".hermes" / "elsewhere"))
+        self.serve("custom", home=self.root.parent / ".hermes" / "elsewhere")
+        self.assertEqual(host.profile(), "")
+        self.env(HERMES_HOME=str(self.home("custom")))
+        self.serve("custom")
+        self.assertEqual(host.profile(), "custom")
+
+    def test_without_services_there_is_no_profile_even_when_pinned(self):
+        self.env(HERMES_PROFILE_NAME="worker", HERMES_PROFILE="worker")
+        self.assertEqual(host.profile(), "")
+
+
+class Homes(Base):
+    def test_root_strips_the_profile_and_keeps_the_native_home(self):
+        self.assertEqual(host.hermes_root(), self.root)
+        self.env(HERMES_HOME=str(self.home("coder")))
+        self.assertEqual(host.hermes_root(), self.root)
+        native = self.root.parent / ".hermes"
+        self.env(HOME=str(self.root.parent), HERMES_HOME=str(native / "profiles" / "coder"))
+        self.assertEqual(host.hermes_root(), native)
+        self.env(HERMES_HOME="")
+        self.assertEqual((host.hermes_root(), host.profile_home()), (native, native))
+
+    def test_a_served_profile_has_its_own_home_and_the_process_keeps_one_inventory(self):
+        self.serve("coder")
+        self.assertEqual(host.profile_home(), self.home("coder"))
+        self.assertEqual(store.data_dir(), self.root / "plugin-data" / "horos")
+
+
+class Values(Base):
+    def test_unbound_values_come_from_config_yaml_and_the_environment(self):
+        self.assertEqual((host.setting("terminal_machine", ""), host.terminal_backend_name()), ("", ""))
+        (self.root / "config.yaml").write_text(CONFIG)
+        self.env(HOROS_TEST_SECRET="from-environ")
+        self.assertEqual(host.setting("terminal_machine"), "box-a")
+        self.assertEqual(host.setting("console.idle_timeout_s"), 60)
+        self.assertEqual(host.setting("console.missing", 5), 5)
+        self.assertEqual(host.terminal_backend_name(), "horos")
+        self.assertEqual(host.secret("HOROS_TEST_SECRET"), "from-environ")
+        (self.root / "config.yaml").write_text("terminal: [")
+        self.assertEqual((host.setting("terminal_machine", ""), host.terminal_backend_name()), ("", ""))
+
+    def test_bound_values_come_from_services_only(self):
+        (self.root / "config.yaml").write_text(CONFIG)
+        self.env(HOROS_TEST_SECRET="from-environ")
+        self.serve("default", settings={"terminal_machine": "box-b"}, secrets={},
+                   host_settings=SimpleNamespace(get={"terminal.backend": "docker"}.get))
+        self.assertEqual(host.setting("terminal_machine"), "box-b")
+        self.assertIsNone(host.setting("console.idle_timeout_s"))
+        self.assertEqual(host.terminal_backend_name(), "docker")
+        self.assertIsNone(host.secret("HOROS_TEST_SECRET"))
+
+    def test_the_terminal_binding_needs_both_the_backend_and_a_machine(self):
+        for backend, machine, want in (("horos", "box-a", "box-a"), ("local", "box-a", ""), ("horos", "", ""), (None, "box-a", "")):
+            with self.subTest(backend=backend, machine=machine):
+                self.serve("default", settings={"terminal_machine": machine},
+                           host_settings=SimpleNamespace(get={"terminal.backend": backend}.get))
+                self.assertEqual(settings._terminal_binding(host.setting), want)
+
+    def test_the_legacy_key_is_read_from_the_serving_profile(self):
+        self.home("coder").mkdir(parents=True)
+        (self.home("coder") / "config.yaml").write_text("plugins: {entries: {%s: {}}}" % settings.LEGACY_ID)
+        settings.check_legacy_config()
+        self.serve("coder")
+        with self.assertRaises(settings.LegacyConfigError):
+            settings.check_legacy_config()
+
+
+class ReportPost(unittest.TestCase):
+    def test_the_report_is_posted_and_a_redirect_is_never_followed(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append((self.command, self.path, body))
+                code = int(self.path.split("/")[1].split("?")[0])
+                self.send_response(code)
+                if code >= 300:
+                    self.send_header("Location", "/200?moved")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST = answer
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        self.assertTrue(report.notify("text", base + "/200?token=t"))
+        self.assertEqual(seen, [("POST", "/200?token=t", b"text")])
+        for code in (301, 302, 303, 307, 308):
+            seen.clear()
+            with self.subTest(code=code), self.assertRaises(urllib.error.HTTPError) as caught:
+                report.notify("text", f"{base}/{code}?token=t")
+            caught.exception.close()
+            self.assertEqual(caught.exception.code, code)
+            self.assertEqual(seen, [("POST", f"/{code}?token=t", b"text")])
+
+
+if __name__ == "__main__":
+    unittest.main()

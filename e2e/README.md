@@ -5,8 +5,8 @@ signed-in webapp session, and a remote test host reached over ssh. Host side nee
 
 ## Prerequisites
 
-- Docker running; image `nousresearch/hermes-agent:latest` (override with `HOROS_E2E_IMAGE`). The plugin declares
-  `requires_hermes: ">=1.0.0"`, so refresh a stale local image first: `docker pull nousresearch/hermes-agent:latest`.
+- Docker running; image `nousresearch/hermes-agent:v1.1.1` (override with `HOROS_E2E_IMAGE`). The plugin declares
+  `requires_hermes: ">=1.1.1"`, the first stable release with the Python SDK it is built on.
 - A remote host you may ssh to with a dedicated key (the container reaches it directly; on a tailnet, Docker on this
   machine does too).
 
