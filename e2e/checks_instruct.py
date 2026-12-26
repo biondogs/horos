@@ -218,11 +218,11 @@ def run(ctx):
             len(names), len(plugin), sorted(set(names) - set(plugin)), sorted(set(plugin) - set(names)))
         bad = []
         for n in names:
-            want = {"name": n, "description": plugin[n]["description"], "parameters": plugin[n]}
+            want = {"description": plugin[n]["description"], "parameters": plugin[n]}
             entry, sent = got["entries"][n], got["defs"].get(n)
             if entry["schema"] != want or entry["description"] != want["description"]:
                 bad.append("%s: registry entry differs from SCHEMAS" % n)
-            elif sent is None or {k_: v for k_, v in sent.items() if k_ != "name"} != {k_: v for k_, v in want.items() if k_ != "name"}:
+            elif sent != {"name": n, **want}:
                 bad.append("%s: get_definitions() payload differs from SCHEMAS: %s" % (n, json.dumps(sent)[:200]))
         assert not bad, "; ".join(bad)
         return ev("all %d hw_* tools: registry entry schema+description and the get_definitions() payload (what the model receives) "

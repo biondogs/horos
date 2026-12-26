@@ -115,7 +115,7 @@ class Core:
         """`hw list` -> {machine: {board,type,lock,contact,console,agent,ssh}} from the real column output."""
         out = {}
         for ln in self.cli("list").splitlines():
-            m, board, typ, lock, contact, console, agent, ssh = ln.split("\t")
+            m, board, typ, lock, contact, console, agent, ssh, policy = ln.split("\t")
             out[m] = {"board": board, "type": typ, "lock": lock, "contact": contact,
                       "console": console.partition("=")[2], "agent": agent.partition("=")[2], "ssh": ssh.partition("=")[2]}
         return out
