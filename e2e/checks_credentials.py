@@ -263,11 +263,12 @@ class Suite:
         status, plan = self.c.http("POST", API % MACHINE + "/plan")
         assert status == 200 and plan["online"] is True and plan["verified"] is True and plan["bindable"] is True \
             and plan["findings"] == [], plan
-        assert plan["ak_sha256"] == sha and plan["ak_lines"] == 3, (plan.get("ak_sha256"), plan.get("ak_lines"), sha)
+        lines = self.st["before"].lines + 1  # K1 on top of what the machine had
+        assert plan["ak_sha256"] == sha and plan["ak_lines"] == lines, (plan.get("ak_sha256"), plan.get("ak_lines"), lines, sha)
         assert self.safe.sha() == sha == self.st["k1_sha"] and self.safe.count(self.blobs[0]) == 1
         return ev("CLI default and the page route plan online through the agent's read-only key list (%s): findings none, "
-                  "K1 found exactly once, ak_sha256 equals the remote sha256 %s with 3 lines; the remote is unchanged"
-                  % (text.splitlines()[1], sha))
+                  "K1 found exactly once, ak_sha256 equals the remote sha256 %s with %d lines; the remote is unchanged"
+                  % (text.splitlines()[1], sha, lines))
 
     def ce5(self):
         self.need("registered")

@@ -16,7 +16,10 @@ REMOTE_ROW = "tr[data-entity=%s]" % fl.REMOTE
 PANE = "[data-testid=horos-term][data-session=\"%s\"]"
 GEOMETRY = ("(function(){var tr=document.querySelector('%s'),inl=document.querySelector('[data-testid=horos-inline]'),"
             "ch=tr.querySelector('[data-testid=horos-expand]'),i=inl.getBoundingClientRect(),c=ch.getBoundingClientRect(),"
-            "rows=document.querySelectorAll('tr[data-entity]');return {adjacent:tr.nextElementSibling===inl,"
+            "rows=document.querySelectorAll('tr[data-entity]'),box=[0,innerHeight];for(var p=inl.parentElement;p;p=p.parentElement)"
+            "if(/auto|scroll/.test(getComputedStyle(p).overflowY)&&p.scrollHeight>p.clientHeight){"
+            "var t=p.getBoundingClientRect().top+p.clientTop;box=[t,t+p.clientHeight];break}"
+            "return {adjacent:tr.nextElementSibling===inl,row:tr.getBoundingClientRect().top,box:box,"
             "expanded:ch.getAttribute('aria-expanded'),last:rows[rows.length-1].dataset.entity,"
             "inline:[i.top,i.bottom],chevron:[c.top,c.bottom],viewport:innerHeight}})()") % REMOTE_ROW
 FOCUS = ("(function(){var f=document.querySelector('[data-testid=horos-form]'),a=document.activeElement;"
@@ -159,11 +162,13 @@ def run(ctx):
             b.wait("document.querySelector('%s').getAttribute('aria-expanded')==='true'" % CHEV, "aria-expanded true", 15)
             g = b.js(GEOMETRY)
             assert g["last"] == fl.REMOTE and g["adjacent"] and g["expanded"] == "true", g
-            assert 0 <= g["inline"][0] and g["inline"][1] <= g["viewport"], "inline row outside the viewport: %s" % g
-            assert 0 <= g["chevron"][0] and g["chevron"][1] <= g["viewport"], "chevron outside the viewport: %s" % g
+            top, bottom = g["box"]
+            fits = g["inline"][1] - g["row"] <= bottom - top + PX  # otherwise the page puts the row at the top
+            assert g["inline"][1] <= bottom + PX if fits else abs(g["row"] - top) <= PX, "details not scrolled into view: %s" % g
+            assert top - PX <= g["chevron"][0] and g["chevron"][1] <= bottom, "chevron outside the visible area: %s" % g
             state["expanded"] = True
-            return "last row %s: aria-expanded=true, inline row is its next sibling, rect %s within viewport height %s; screenshot %s" % (
-                g["last"], g["inline"], g["viewport"], b.shot("ui-2-last-row-expanded"))
+            return "last row %s: aria-expanded=true, inline row is its next sibling, rect %s, %s in the visible %s; screenshot %s" % (
+                g["last"], g["inline"], "whole" if fits else "its row at the top", g["box"], b.shot("ui-2-last-row-expanded"))
 
         def edit_escape():
             need("expanded")

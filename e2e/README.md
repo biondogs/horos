@@ -1,7 +1,8 @@
 # Horos e2e harness
 
 A real Hermes (the official Docker image) with this plugin mounted read-only, the gateway and webapp running, a real
-signed-in webapp session, and a remote test host reached over ssh. Host side needs only `python3` (stdlib) and `docker`.
+signed-in webapp session, and a remote test host reached over ssh. Host side needs only `python3` (stdlib) and `docker`;
+the credentials suite and `qc_up.py` also need Hermes' `hermes_sdk` package on `PYTHONPATH`.
 
 ## Prerequisites
 

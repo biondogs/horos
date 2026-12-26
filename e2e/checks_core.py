@@ -125,7 +125,7 @@ def restricted_rules(k):
                 k.refused("hw_watch", "operator-only", machine=RESTRICTED, state="on"),
                 k.refused("hw_type", "operator-only", machine=RESTRICTED, type="dev")]
     assert k.rows()[RESTRICTED] == {"board": BOARD, "type": "restricted", "lock": "none", "contact": "never",
-                                    "console": "disabled", "agent": "none"}
+                                    "console": "disabled", "agent": "none", "ssh": "blocked"}, k.rows()[RESTRICTED]
     k.cli("contact", RESTRICTED, "watched")
     assert k.rows()[RESTRICTED]["contact"] == "watched", "operator CLI must be allowed to raise a restricted box"
     k.cli("type", RESTRICTED, "dev")
