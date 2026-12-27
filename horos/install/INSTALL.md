@@ -149,7 +149,8 @@ itself unless you say so:
   `hermes config set plugins.entries.horos.settings.system_service true`. `auto` then tries it before `background`.
 
 To check whether a login has passwordless sudo: `ssh <host> sudo -n true`. To go back:
-`hermes hw agent upgrade <machine> --unit user` (or `background`) removes the system unit. A machine that runs as a system
+`hermes hw agent upgrade <machine> --unit user` (or `background`) removes the system unit. Not tried with SELinux enforcing:
+there systemd may refuse a program that lies in a home folder, and the install then says that it did not start. A machine that runs as a system
 service keeps doing so when it is upgraded, whatever the setting says.
 
 `--unit user|system|background` forces one: it does not fall back, and fails with its own error. An upgrade with `auto`
@@ -268,11 +269,15 @@ operator's: `hw cred ca-check <machine>` prints the checklist — the CA public 
 file, an `AuthorizedPrincipalsFile` example and the ssh-config `CertificateFile` line for the gateway identity. Horos
 changes nothing on the machine.
 
-**Optional: set up SSH certificates.** Skip this unless you want them; ssh keys work without it. It needs root on each machine
-once, to make its sshd trust your CA. Keep an open root session on the machine until step 6 works.
+**Optional: set up SSH certificates.** Skip this unless you want them; ssh keys work without it. You need root on each machine
+once, to make its sshd trust your CA. Keep a root session open on the machine until step 6 has shown its line. Before you start:
+the vault is configured and unlocked (see *Vault* above), and the machine's contact is not `never` (`hermes hw contact <machine>
+on-request`).
+
+Whoever holds the CA key can log in as any user on every machine that trusts it. Treat it like a root password.
+
 1. Make a CA key, on a trusted computer: `ssh-keygen -t ed25519 -N '' -C horos-ca -f horos_ca`. Store the whole text of
-   `horos_ca` in the notes of a secure note in your vault, named for example `horos/ssh-ca`, then delete that file. Keep
-   `horos_ca.pub`.
+   `horos_ca` in the notes of a secure note in your vault, named for example `horos/ssh-ca`, then delete that file.
 2. Register it for a machine (`<user>` is the login the gateway uses there), and say how to sign. `--pubkey` is the public
    half of the key the gateway logs in with:
    ```
@@ -282,24 +287,37 @@ once, to make its sshd trust your CA. Keep an open root session on the machine u
    ```
 3. On the machine, as root: put the CA public key line that `ca-check` printed into `/etc/ssh/horos_ca.pub`, and add the file
    `/etc/ssh/sshd_config.d/60-horos-ca.conf` with the one line `TrustedUserCAKeys /etc/ssh/horos_ca.pub`. If
-   `sshd -T | grep -i trustedusercakeys` already names another file, add the line to that file instead: sshd reads only one.
-4. Check and reload: `sshd -t && systemctl reload ssh` (the service is `sshd` on Fedora, RHEL and Arch).
-5. Issue one: `hermes hw cred issue <machine> login-cert`. Add the `CertificateFile` line that `ca-check` printed to the
-   machine's `Host` block in the gateway's ssh config, below its `IdentityFile`.
-6. Try it: `ssh -v <host> true 2>&1 | grep -i certificate` shows that the server accepted it.
+   `sshd -T | grep -i trustedusercakeys` already names another file, add the key line to that file instead: sshd reads only one.
+4. Check and reload: `sshd -t && systemctl reload ssh` (the service is `sshd` on Fedora, RHEL and Arch). Then
+   `sshd -T | grep -i trustedusercakeys` must name the file. If it says `none`, this sshd does not read `sshd_config.d` (RHEL 8,
+   for one): put the line into `/etc/ssh/sshd_config` itself, above any `Match` block, and repeat this step.
+5. On the gateway, issue one: `hermes hw cred issue <machine> login-cert`. Add the `CertificateFile` line that `ca-check` printed
+   to the machine's `Host` block in the gateway's ssh config, below its `IdentityFile`.
+6. Prove that the machine accepts it, on the gateway:
+   `ssh -v -o ControlPath=none <host> true 2>&1 | grep 'Server accepts key.*CERT'`. It must print a line. If it prints nothing,
+   the login still uses the plain key: the certificate is not accepted, so do not go on.
 
-A certificate is good for its login name only, and for 8 hours by default (24 at most). `hw cred ca <machine> login-cert
---auto-renew on` renews it before it expires, except on production and restricted machines. The machine's
-`authorized_keys` is not changed: remove the plain key there yourself once certificates work, if you want certificates only.
+If the machine's sshd has an `AuthorizedPrincipalsFile` (`sshd -T | grep -i authorizedprincipalsfile` names one), the login name
+must also be listed there; otherwise ignore the example that `ca-check` prints for it.
 
-To turn it off: `hermes hw cred retire <machine> login-cert`, remove the `CertificateFile` line, and on the machine delete
-`/etc/ssh/sshd_config.d/60-horos-ca.conf` and `/etc/ssh/horos_ca.pub` and reload sshd.
+A certificate is good for its login name only, and for 8 hours by default (24 at most). `hermes hw cred ca <machine> login-cert
+--auto-renew on` renews it before it expires, while the vault is unlocked, except on production and restricted machines. The
+machine's `authorized_keys` is not changed, so the plain key keeps working too. If you want certificates only, remove it there
+yourself, but only after step 6 has printed its line, and with a second way in: without a valid certificate you are locked out.
+
+With your own signer instead of the vault: `--signer command --sign-with "<command>" --ca-public-key <file>`. The command is stored
+in the inventory as plain text, so it must not contain a password or token. It gets the request as JSON on stdin and prints
+the certificate.
+
+To turn it off, in this order: put the plain key back into the machine's `authorized_keys` if you had removed it, and check that
+`ssh -o CertificateFile=none -o ControlPath=none <host> true` works. Then remove the `CertificateFile` line, run `hermes hw cred
+retire <machine> login-cert`, and on the machine delete `/etc/ssh/horos_ca.pub` and what step 3 or 4 added, and reload sshd.
 
 **Due and overdue** are computed on read: `expired`, `expiring`, `overdue`, `due`, `ok`, `unscheduled` (retired hidden).
 `/metrics` exports `horos_credential_days_remaining{machine,credential,kind}` (names only, negative when past);
 `hw report` gains a Credentials section. Every plan, refusal, step, verify, rollback and issue appends an audit line
 (`cred_plan`, `cred_denied`, `cred_apply_start`, `cred_step`, `cred_verify`, `cred_rollback`, `cred_end`, `cred_issue`,
-`cred_mark`) to `console-audit.jsonl`; lines carry names, dates and public fingerprints, never values.
+`cred_mark`, `cred_ca`) to `console-audit.jsonl`; lines carry names, dates and public fingerprints, never values.
 
 **What agents can and cannot do.** Agents get three read-only tools: `hw_cred_list`, `hw_cred_due` and `hw_cred_plan`
 (offline, `bindable: false` — an agent plan can never be applied); the MCP server exposes the same three and refuses

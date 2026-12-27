@@ -20,8 +20,9 @@ the operator allows it for that machine (off by default; no agent tool can chang
 - **Shell / processes:** all subprocesses are fixed argv, never a shell: `ssh`, `scp`, `bw`, `ssh-keygen`, `ssh-agent`, `ssh-add`,
   `hermes config set`. Background: the health scheduler, one bridge per connected machine, ssh-certificate renewal.
 - **On remote machines (operator-confirmed):** `hw agent install` copies the pinned `horos-agentd` binary to
-  `~/.horos/agentd/` and starts it: under systemd where the login may do that (it may turn linger on for that login, and
-  says so), otherwise as a background process that the next connection starts again. Uninstall removes the binary, its
+  `~/.horos/agentd/` and starts it: as the login's own systemd service where it may have one (it may turn linger on for that login, and
+  says so), otherwise as a background process that the next connection starts again. A system-wide service through sudo is
+  optional and off by default. Uninstall removes the binary, its
   state and the unit; linger stays on. A confirmed credential-rotation plan changes the login user's SSH key list and
   installs issued certificates there.
 - **Reads outside its data dir:** the gateway's ssh config (Host aliases) and the keys ssh uses.
@@ -45,7 +46,7 @@ the operator allows it for that machine (off by default; no agent tool can chang
   - `console.py:100` (`ssh_dir_access`): reads the gateway's ssh config to list Host aliases for the Console.
   - `skills/.../SKILL.md:76` (`ssh_dir_access`): the skill tells the agent those paths are refused.
 - Private core imports (rule 9): none. Everything comes from `hermes_sdk` or from modules listed in `plugin_api.json`.
-- Tests: 1000 unit tests run, 10 skipped, none fails. 98 daemon tests pass on Linux. Real-Hermes e2e (smoke, parity),
+- Tests: 1007 unit tests run, 10 skipped, none fails. 98 daemon tests pass on Linux. Real-Hermes e2e (smoke, parity),
   on Hermes 1.1.1: 25 pass, 0 fail, 0 skipped.
 
 ## Screenshots

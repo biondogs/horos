@@ -177,7 +177,7 @@ class Lifecycle:
         prior = rec.get("agent") or {}
         self.inv.set_agent(machine, {"state": "installing", "last_error": ""})
         stage = {"dir": None, "installed": None, "linger_enabled": False, "unit": None, "kept": None,
-                 "could_be_system": False}
+                 "could_be_system": False, "not_as": ""}
         try:
             fields = self._steps(rec, alias, unit, stage)
         except (AgentError, HorosError, OSError, KeyError) as exc:
@@ -194,7 +194,7 @@ class Lifecycle:
                     linger_enabled=stage["linger_enabled"])
         self._settle(machine)
         return {**(self.inv.get(machine).get("agent") or fields), "linger_enabled": stage["linger_enabled"],
-                "could_be_system": stage["could_be_system"]}
+                "could_be_system": stage["could_be_system"], "not_as": stage["not_as"].rstrip("; ")}
 
     def _steps(self, rec, alias, unit, stage) -> dict:
         uname = self._remote(alias, ["uname", "-sm"])  # 7.1 step 2
@@ -212,7 +212,7 @@ class Lifecycle:
             script = f"umask 077; mkdir -p {keep} && cp {_tok(prior['bin'])} {keep}/horos-agentd"
             if self._remote(alias, ["sh", "-c", f"'{script}'"]).returncode == 0:
                 stage["kept"] = keep
-        ways = [unit] if unit != "auto" or self.env.system_service else self._ways_without_sudo(alias, report, prior, stage)
+        ways = [unit] if unit != "auto" or self.env.system_service else self._ways(alias, report, prior, stage)
         try:
             for way in ways:  # step 5
                 unit = way
@@ -221,9 +221,10 @@ class Lifecycle:
                     break
                 except NoAnswer:
                     raise
-                except LifecycleError:
+                except LifecycleError as exc:
+                    stage["not_as"] += f"{way}: {exc}; "
                     if way == ways[-1]:
-                        raise
+                        raise LifecycleError(stage["not_as"].rstrip("; ") if len(ways) > 1 else str(exc)) from exc
                     self._upload(alias, place, art)  # the failed one may have used it up
         except NoAnswer:
             if not self._never_ran(alias, part):  # the new helper may be in place, and the old one gone
@@ -246,21 +247,32 @@ class Lifecycle:
     def _upload(self, alias, place, art):
         """The binary's bytes go over stdin only."""
         script = f"umask 077; mkdir -p {place} && cat > {place}/horos-agentd.part && chmod 700 {place}/horos-agentd.part"
-        up = self._remote(alias, ["sh", "-c", f"'{script}'"], art.data, UPLOAD_S)
+        try:
+            up = self._remote(alias, ["sh", "-c", f"'{script}'"], art.data, UPLOAD_S)
+        except NoAnswer as exc:  # nothing was installed from it
+            raise LifecycleError(str(exc)) from exc
         if up.returncode != 0:
             raise LifecycleError(f"upload failed: {_tail(up.stderr)}")
 
-    def _ways_without_sudo(self, alias, report, prior, stage) -> list:
-        """What "auto" may try while a system-wide service is not allowed. The installer's own auto would take sudo when it
-        works without a password, so for such a login the ways are named one by one. A machine that runs as one stays."""
-        if not report.get("sudo_n"):
-            return ["auto"]
-        if prior.get("unit") == "system":
-            return ["system"]
+    def _ways(self, alias, report, prior, stage) -> list:
+        """What "auto" means while a system-wide service is not allowed: each way by its name, because the installer's own auto
+        asks sudo by itself. A machine that has a helper keeps the way it runs in."""
+        now = self._runs_as(alias, report) or prior.get("unit")
+        if now in ("system", "background"):
+            return [now]
         linger = (report.get("systemd") or {}).get("linger")
         if not linger and self._remote(alias, ["loginctl", "enable-linger"]).returncode == 0:
             linger = stage["linger_enabled"] = True
         return ["user", "background"] if linger else ["background"]
+
+    def _runs_as(self, alias, report):
+        """The machine's own note of the way its helper runs, or None: the record here may be missing or older."""
+        state = report.get("state_dir")
+        if not isinstance(state, str) or not TOKEN_RE.fullmatch(state):
+            return None
+        said = self._remote(alias, ["cat", f"{state}/mode"])
+        way = said.stdout.decode(errors="replace").strip()
+        return way if said.returncode == 0 and way in ("user", "system", "background") else None
 
     def _never_ran(self, alias, part) -> bool:
         """An installer renames its own file before it changes anything: if that can still be removed, it did not run and no

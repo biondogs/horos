@@ -275,7 +275,7 @@ const press = (k) => {
         if (url.indexOf("/agent/log") >= 0) return json(200, { lines: [{ ts: 1, method: "exec.run" }, { ts: 2, method: "fs.read" }] });
         if (url.endsWith("/agent/jobs")) return json(200, { running: ["make all"], terminals: ["build"], hidden: [] });
         if (url.endsWith("/agent/upgrade")) return json(200, { ok: true, version: "0.1.1" });
-        if (url.endsWith("/agent/install")) return mode === "agent-fail" ? json(500, { detail: "needs_a_login_shell" }) : json(200, { ok: true, unit_kind: "user" });
+        if (url.endsWith("/agent/install")) return mode === "agent-fail" ? json(500, { detail: "needs_a_login_shell" }) : json(200, { ok: true, unit: "user" });
         if (url.endsWith("/agent/uninstall")) return json(200, { ok: true, removed: [], binary_removed: true, refs_left: 0 });
         if (url.endsWith("/vault/status")) return json(200, { vault: "ready" });
         if (url.indexOf("/machines/") >= 0 && (url.endsWith("/credentials") || url.endsWith("/credentials/"))) return json(200, { credentials: url.indexOf("box-a") >= 0 ? [CRED_A] : [CRED_B] });

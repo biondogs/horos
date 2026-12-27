@@ -1108,7 +1108,7 @@ async function start(list, dock, g, ctx) {
         if (alias !== undefined) await reload() // the list then shows the alias that is stored
         return
       }
-      done = 'Agent installed on ' + ent.machine + (r.body && r.body.unit_kind ? ' (unit: ' + r.body.unit_kind + ')' : '')
+      done = 'Agent installed on ' + ent.machine + (r.body && r.body.unit ? (r.body.unit === 'background' ? ' (in the background)' : ' (' + r.body.unit + ' service)') : '')
       // R2-04 T1: the same Save's other fields (type, board, notes) follow the install in one PATCH
       if (Object.keys(rest).length) more = await call('PATCH', path, rest)
     } catch (e) { if (!done) { say('error', 'Agent install failed (network error)'); return } }

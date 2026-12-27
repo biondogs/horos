@@ -109,10 +109,11 @@ _command("hw cred ca", "turn on or change how an ssh-cert credential is signed (
          Arg("--pubkey", "public key file of the gateway identity to certify"),
          Arg("--principal", "a login name the certificate is for (repeatable; default: the credential's login user)", repeat=True),
          Arg("--validity", "how long a certificate lasts, 24h at most (default 8h)"),
-         Arg("--sign-with", "the signer command line (only with --signer command)"),
+         Arg("--sign-with", "the signer command line (only with --signer command); it is stored as text, so no password or token in it"),
          Arg("--ca-public-key", "public key file of the CA (only with --signer command)"),
          Arg("--auto-renew", "renew it before it expires (never on production or restricted machines)", choices=("on", "off")),
-         Arg("--host-certs", "also allow host certificates (issue --host)", choices=("on", "off")))
+         Arg("--host-certs", "also allow host certificates (issue --host)", choices=("on", "off")),
+         Arg("--host-principal", "a host name for host certificates (repeatable; default: the machine's name)", repeat=True))
 _command("hw cred ca-check", "print the operator CA checklist (read-only, spec 7.5)",
          MACHINE, Arg("--id", "one ssh-cert credential (default: all of the machine's)"))
 

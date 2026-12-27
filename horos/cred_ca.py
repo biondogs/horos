@@ -189,7 +189,8 @@ def _load_ca(resolver, ref, work, env, proc):
     """CA key -> the private agent over stdin; returns the CA public line from the agent. Never a file."""
     secret = resolver.get(ref)
     try:
-        added = _run(proc, ["ssh-add", "-"], env, input=secret.reveal())
+        key = secret.reveal()
+        added = _run(proc, ["ssh-add", "-"], env, input=key if key.endswith(b"\n") else key + b"\n")  # a pasted note may lose it
     finally:
         secret.close()
     if added.returncode != 0:
@@ -292,7 +293,7 @@ def _fingerprint(subject, proc):
 
 def cert_path(certs_dir, rec, cred, host=False) -> Path:
     """Named after the machine too: two machines may use one credential id."""
-    return Path(certs_dir) / f"{rec['id']}-{cred['id']}{'-host' if host else ''}.cert"
+    return Path(certs_dir) / f"{rec['id']}.{cred['id']}{'.host' if host else ''}.cert"  # no id has a dot
 
 
 def configured(rec, cred, new) -> dict:

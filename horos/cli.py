@@ -195,6 +195,8 @@ def _agent_cli(args, inv) -> int:
         print(f"{'installed' if args.action == 'install' else 'upgraded'} {args.machine}: {done['version']} ({way}, run as {done['run_as']})")
         if done.get("linger_enabled"):
             print(f"note: the install turned linger on for {done['run_as']} on {args.machine} (undo: loginctl disable-linger {done['run_as']})")
+        if done.get("not_as"):
+            print(f"note: it does not run in the first way tried. {done['not_as']}")
         if done.get("could_be_system"):
             print(f"note: it runs in the background and starts with Horos' next connection after a reboot. To run it as a system-wide "
                   f"service through sudo: hw agent upgrade {args.machine} --unit system")
@@ -362,11 +364,13 @@ def _cred_ca(args, inv) -> int:
     rec, cred = _cred_of(inv, args.machine, args.id)
     if cred.get("kind") != "ssh-cert":
         raise HorosError(f"{args.id!r} is a {cred.get('kind')} credential; certificates need --kind ssh-cert")
+    if cred.get("state") == "retired":
+        raise HorosError(f"{args.id!r} is retired")
     new = {key: value for key, value in (
-        ("signer", args.signer), ("pubkey", args.pubkey), ("principals", args.principal), ("validity", args.validity),
+        ("signer", args.signer), ("pubkey", str(Path(args.pubkey).expanduser().absolute()) if args.pubkey else None), ("principals", args.principal), ("validity", args.validity),
         ("command", shlex.split(args.sign_with) if args.sign_with else None),
         ("public_key", cred_ca_mod.read_subject(args.ca_public_key, "the CA public key") if args.ca_public_key else None),
-        ("host_certs", args.host_certs == "on" if args.host_certs else None)) if value}
+        ("host_certs", args.host_certs == "on"), ("host_principals", args.host_principal)) if value}
     if args.host_certs == "off":
         new["host_certs"] = False
     fields = {"rotation": {"auto": args.auto_renew == "on"}} if args.auto_renew else {}
@@ -374,9 +378,16 @@ def _cred_ca(args, inv) -> int:
     if new or fields:
         inv.cred_edit(args.machine, args.id, fields, ca=new)
         cred = _cred_of(inv, args.machine, args.id)[1]
+    auto = (cred.get("rotation") or {}).get("auto") is True
     d = cred_ca_mod.describe(rec, {**cred, "ca": ca})
     print(f"{args.machine}/{args.id}: signer {d['signer']}, principals {', '.join(d['principals'])}, validity {d['validity']}, "
-          f"automatic renewal {'on' if (cred.get('rotation') or {}).get('auto') else 'off'}")
+          f"automatic renewal {'on' if auto else 'off'}")
+    if new or fields:  # never the signer command: it may hold anything
+        console_mod.Audit(data_dir() / "console-audit.jsonl").write(
+            "cred_ca", machine=args.machine, cred=args.id, signer=d["signer"], principals=d["principals"], validity=d["validity"],
+            auto=auto, actor=credentials_mod.actor_view(_cli_actor()))
+    if auto and rec.get("level") in credentials_mod.GATED_LEVELS:
+        print(f"note: {args.machine} is {rec['level']}: its certificates are never renewed by themselves")
     print(f"next: hw cred ca-check {args.machine} prints what to set up on the machine; Horos does not change it")
     return 0
 

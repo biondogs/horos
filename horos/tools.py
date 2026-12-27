@@ -22,12 +22,20 @@ from .store import PLUGIN_ID, HorosError, data_dir
 logger = logging.getLogger(__name__)
 
 
+def _shown(out):
+    """Agents see a credential's names and dates. How a certificate is signed stays out: a signer command may hold anything."""
+    for rec in out.get("machines") or [out] if isinstance(out, dict) else ():
+        if isinstance(rec, dict) and isinstance(rec.get("credentials"), list):
+            rec["credentials"] = [{k: v for k, v in c.items() if k != "ca"} for c in rec["credentials"]]
+    return out
+
+
 def _tool(fn):
     """Handlers take (args, **kw) and return a JSON string; never raise."""
 
     def wrapper(args, **kwargs):
         try:
-            return json.dumps(fn(args or {}), sort_keys=True)
+            return json.dumps(_shown(fn(args or {})), sort_keys=True)
         except HorosError as exc:
             return json.dumps({"error": str(exc)})
         except Exception as exc:  # noqa: BLE001

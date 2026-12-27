@@ -210,7 +210,7 @@ ROWS = [
     ('cred ca-check box-a', 1, '', "hw cred: no ssh-cert credential on 'box-a'\n"),
     ('cred add box-a cert --kind ssh-cert --ref horos/ca --login-user u', 0, 'added box-a/cert\n'),
     ('cred ca box-a cert --signer command --pubkey /none.pub --principal u --validity 1h --sign-with s --ca-public-key /none.pub'
-     ' --auto-renew on --host-certs on', 1, '', 'hw cred: the CA public key is not readable\n'),
+     ' --auto-renew on --host-certs on --host-principal h', 1, '', 'hw cred: the CA public key is not readable\n'),
     ('cred ca box-a key --signer vault', 1, '',
      "hw cred: 'key' is a ssh-key credential; certificates need --kind ssh-cert\n"),
     ('cred ca-check box-a', 0, '== box-a/cert\nchecklist\ncert\n'),

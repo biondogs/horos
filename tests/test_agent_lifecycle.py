@@ -159,7 +159,8 @@ class RA23InstallUserUnit(Live):
             ["sh", "-c", f"'umask 077; mkdir -p ~/.horos/agentd/{d} && cat > ~/.horos/agentd/{d}/horos-agentd.part"
                          f" && chmod 700 ~/.horos/agentd/{d}/horos-agentd.part'"],
             [part, "self-test", "--expect-sha256", self.sha],
-            [part, "install", "--json", "--unit", "auto"]])
+            ["cat", f"/home/tester/.horos/agentd/hosts/{remote('tester', 'hostname').stdout.strip()}/mode"],
+            [part, "install", "--json", "--unit", "user"]])
         self.assertEqual((rec["contact"], got["state"], got["unit"], got["run_as"], got["sha256"]),
                          ("connected", "installed", "user", "tester", self.sha))
         self.assertEqual(got["bin"], f"/home/tester/.horos/agentd/{d}/horos-agentd")
@@ -199,6 +200,48 @@ class RA24SystemUnitFallback(Live):
             return self.ssh(argv, data, timeout)
         got = lc.Lifecycle(self.inv, dataclasses.replace(self.env, ssh=ssh)).install("box")
         self.assertEqual(got["unit"], "background")
+        self.assertIn("user: install failed: it did not start", got["not_as"])
+
+    def test_the_installer_is_never_left_to_ask_sudo_by_itself(self):
+        self.machine(alias="horos-sudoer")
+
+        def ssh(argv, data=None, timeout=60):  # the self-test's own question came too late
+            out = self.ssh(argv, data, timeout)
+            return subprocess.CompletedProcess(argv, 0, out.stdout.replace(b'"sudo_n": true', b'"sudo_n": false'), b"") if "self-test" in argv else out
+        got = lc.Lifecycle(self.inv, dataclasses.replace(self.env, ssh=ssh)).install("box")
+        self.assertEqual(got["unit"], "background")
+        self.assertNotIn("auto", [a for argv, _ in self.calls for a in argv])
+
+    def test_a_reinstall_keeps_the_way_the_machine_says_it_runs(self):
+        self.machine(alias="horos-sudoer")
+        self.life.install("box", "system")
+        self.inv.set_contact("box", "never", operator=True, force_forget=True)  # the record knows nothing any more
+        self.assertEqual(self.life.install("box")["unit"], "system")
+        self.life.uninstall("box")
+        self.life.install("box", "background")
+        self.linger("sudoer")
+        self.inv.set_agent("box", {"state": "failed"})
+        self.assertEqual(self.life.install("box")["unit"], "background")
+
+    def test_a_second_upload_that_is_lost_takes_no_helper_down(self):
+        self.machine(alias="horos-sudoer")
+        self.linger("sudoer")
+        self.life.install("box")
+        self.inv.set_agent("box", {"state": "failed"})
+        pid, uploads = remote("root", "pgrep -f '[h]oros-agentd run'").stdout, []
+
+        def ssh(argv, data=None, timeout=60):
+            if data:
+                uploads.append(1)
+                if len(uploads) > 1:
+                    raise OSError("connection lost")
+            if argv[-2:] == ["--unit", "user"]:
+                self.ssh([*argv[:-5], "rm", argv[-5]])
+                return subprocess.CompletedProcess(argv, 0, b'{"ok": false, "error": "it did not start"}', b"")
+            return self.ssh(argv, data, timeout)
+        with self.assertRaisesRegex(lc.LifecycleError, "connection lost"):
+            lc.Lifecycle(self.inv, dataclasses.replace(self.env, ssh=ssh)).install("box")
+        self.assertEqual(remote("root", "pgrep -f '[h]oros-agentd run'").stdout, pid)
 
     def test_with_the_setting_a_sudo_n_user_gets_a_system_unit(self):
         self.machine(alias="horos-sudoer")
@@ -440,7 +483,7 @@ class UpgradeFlow(Live):
         self.assertEqual((got["state"], got["sha256"]), ("installed", sha2))
         self.assertNotEqual(got["bin"], old)
         self.assertEqual([argv[-2:] for argv, _ in self.calls if "install" in argv],
-                         [["--unit", "auto"], ["--unit", "user"]], "an upgrade keeps the way the machine runs")
+                         [["--unit", "user"], ["--unit", "user"]], "an upgrade keeps the way the machine runs")
         self.assertEqual(remote("tester", f"test -e {old}").returncode, 1)
         with self.session() as s:
             self.assertEqual(s.hello["sha256"], sha2)
