@@ -5,12 +5,7 @@
 - **Health and monitoring:** up / down / unknown / not monitored, last check, latency, last error and a short history. Watched machines are checked on a schedule (every 300 s), on-request machines only on a user's Check now, and never-contact machines are never touched. Health also appears in the report. Checks use the real SSH runner with one ssh-config source (`ssh -F`, BatchMode, 5 s connect, hard deadline).
 - **Console:** Console → Confirm → an audited session.
 - **Styled to match Hermes** (light and dark), with one opt-in that survives refresh.
-- **Proof:**
-  - Dev review SHIP (final recheck at compound 03b6e370).
-  - Real-gateway proof on the twin HQ: UP, DOWN on the same stopped box, Check now, the scheduler, and ps/sshd/health.json evidence.
-  - The operator passed it end to end on the twin on 2026-12-17.
-  - Installed on live HQ the same day; no restart needed.
-- **Source:** compound repo `plugins/horos` at 9473c66 (R1 commits 3996fa2, 23a0e52, 03b6e37, 9473c66). The install kit is now in `horos/install/`.
+- **Proof:** checked end to end on a real Hermes gateway (up, down, Check now and the scheduler), then installed on a live one.
 
 ## Release 2: merged to main (v2.0.0)
 - **Item 1 — remote agent environment (R2-01 agentd):** M1 done (daemon core: framing, handshake, sys/stats/exec/fs, policy, JSONL log, self-test, bridge; RA1-RA12 integration tests; musl builds), M2 done (agent.py / agent_policy.py client, `connected` contact) M3 done (install/upgrade/uninstall lifecycle: pinned artifacts in the plugin data dir, `hw agent` CLI, dashboard agent routes, page install/decommission confirms, lifecycle e2e suite) and M4 done (the eight `hw_*` agent tools of spec 9.2 with access and policy refusals, caller profile via `agent.caller_from_kwargs` (13.1), the page's Agent policy editor with GET/PUT agent policy routes, tools e2e suite), M5 done (daemon-owned `proc.*` background jobs with spooled output and retention, `pty.*` sessions

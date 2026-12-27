@@ -1,4 +1,4 @@
-# plugin-catalog: add horos (community, tools)
+# feat(plugin-catalog): add horos plugin
 
 Adds `plugin-catalog/horos.yaml`: Horos 2.4.1, pinned to the commit in the entry, `subdir: horos` (46 files, MIT; the
 repo root holds tests, the e2e harness and the Rust daemon sources, none installed).
@@ -48,8 +48,9 @@ the operator allows it for that machine (off by default; no agent tool can chang
   - `cli.py:204`, `plugin.yaml:67` (`sudo_usage`): a hint and a setting's label that name the optional system-wide service. The
     plugin itself runs no sudo; the daemon's installer does, only when the operator chose that service.
 - Private core imports (rule 9): none. Everything comes from `hermes_sdk` or from modules listed in `plugin_api.json`.
-- Tests: 1011 unit tests run, 10 skipped, none fails. 98 daemon tests pass on Linux. Real-Hermes e2e (smoke, parity),
-  on Hermes 1.1.1: 25 pass, 0 fail, 0 skipped.
+- Tests: 1011 unit tests run, 10 skipped, none fails. 98 daemon tests pass on Linux. All 12 end-to-end
+  suites on a real Hermes 1.1.1: 141 checks pass, none fails, 3 skipped. The tools, upgrades and credential rotation were
+  also run against two real Linux servers.
 
 ## Screenshots
 
