@@ -125,6 +125,16 @@ def _job(machine, handle):
         return session.ask("proc.poll", {"handle": handle}, caller=who).result
 
 
+def _as_typed(argv, result) -> dict:
+    """No shell reads an argv, so a "~" is a folder of that name: "rm -f ~/x" removes nothing and still exits 0."""
+    odd = [a for a in argv or () if isinstance(a, str) and (a == "~" or a.startswith("~/"))]
+    if not odd:
+        return result
+    said = (f"{', '.join(odd[:3])}: no shell ran, so ~ was not turned into the home folder and the command got it as typed. Use "
+            "the full path, or hw_script.")
+    return {**result, "note": f"{result['note']} {said}" if result.get("note") else said}
+
+
 def _run_command(tool, args, kwargs, method, build):
     """exec.*: the result, or a handle when the command outlasts BACKGROUND_AFTER_S (daemons from 0.3.0 on)."""
     def with_limit(session):
@@ -216,7 +226,7 @@ def hw_exec(args, kwargs):
                 params[key] = args[key]
         return params, None
 
-    return _run_command("hw_exec", args, kwargs, "exec.run", build)
+    return _as_typed(argv, _run_command("hw_exec", args, kwargs, "exec.run", build))
 
 
 @_tool
@@ -331,7 +341,7 @@ def hw_proc_start(args, kwargs):
         return params, None
 
     result, _ = _run("hw_proc_start", args, kwargs, "proc.spawn", build)
-    return result
+    return _as_typed(argv, result)
 
 
 @_tool

@@ -118,7 +118,8 @@ _tool("hw_stats",
       machine=_AGENT_MACHINE, since=_optional("string", "ISO timestamp: return the ring-buffer samples since it"))
 _tool("hw_exec",
       "Run one command on the machine through its agent daemon as an argv array (exec.run). Nothing is shell-parsed: "
-      "pass the program and each argument as its own list item, quotes and $VARS included. On a connected machine "
+      "pass the program and each argument as its own list item, quotes and $VARS included; ~ and * are not expanded, so "
+      "give full paths or use hw_script. On a connected machine "
       "use the hw_* tools for every command; never run ssh/scp/rsync to it from your own terminal or compose ssh "
       "strings; for multi-line work use hw_script. A command still running after 20 s goes on in the background: the "
       "result then has running=true and a handle for hw_proc_poll, hw_proc_read and hw_proc_kill.",

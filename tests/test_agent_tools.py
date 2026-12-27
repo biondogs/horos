@@ -156,6 +156,16 @@ class ToolsCase(unittest.TestCase):
         self.assertIn("nothing was sent", said)
         self.assertNotIn("may have run", said)
 
+    def test_a_home_folder_nobody_expanded_is_pointed_out(self):
+        self.make("m1")
+        for tool in ("hw_exec", "hw_proc_start"):
+            note = self.call(tool, {"machine": "m1", "argv": ["rm", "-f", "~/x"]})["note"]
+            self.assertIn("~/x: no shell ran", note)
+            for argv in (["rm", "/home/u/x"], ["sh", "-c", "rm ~/x"], ["grep", "a~/b", "f"]):
+                self.assertNotIn("note", self.call(tool, {"machine": "m1", "argv": argv}), argv)
+        with unittest.mock.patch.object(agent_tools, "_run_command", return_value={"running": True, "note": "Still running."}):
+            self.assertRegex(self.call("hw_exec", {"machine": "m1", "argv": ["ls", "~"]})["note"], "^Still running. ~: no shell ran")
+
     def test_ra34_hw_exec(self):
         self.make("m1")
         out = self.call("hw_exec", {"machine": "m1", "argv": ["ls", "-la", "a b"], "cwd": "/tmp",
