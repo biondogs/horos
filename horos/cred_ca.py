@@ -299,8 +299,9 @@ def issue(rec, cred, actor, *, resolver, inv, audit, certs_dir, host=False, plan
     cfg = ca_config(rec, cred, host)
     subject = read_subject(cfg["pubkey"])
     subject_fp = _fingerprint(subject, proc)
-    serial = int(cred["ca"].get("serial") or 0) + 1  # spec 7.2: monotonic; persisted before signing, so a failure burns one
-    inv.cred_edit(rec["machine"], cred["id"], {}, ca={"serial": serial})
+    # spec 7.2: monotonic; persisted before signing, so a failure burns one
+    counted = inv.cred_edit(rec["machine"], cred["id"], {}, ca=lambda ca: {"serial": int(ca.get("serial") or 0) + 1})
+    serial = counted["credential"]["ca"]["serial"]
     kid = key_id(rec, cred, serial)
     text = (_sign_vault(cfg, cred, resolver, subject, kid, serial, proc) if cfg["signer"] == "vault"
             else _sign_command(cfg, subject, kid, serial, proc))
@@ -312,6 +313,8 @@ def issue(rec, cred, actor, *, resolver, inv, audit, certs_dir, host=False, plan
         raise HorosError("signer returned a certificate that does not match the request")
     rec_now = inv.get(rec["machine"])
     now = next((c for c in rec_now.get("credentials") or [] if c.get("id") == cred["id"]), {})
+    if rec_now.get("lock") == "frozen":
+        raise HorosError(f"{rec['machine']!r} was frozen while its certificate was signed")
     if now.get("state") != cred.get("state") or ca_config(rec_now, now, host) != cfg:
         raise HorosError("the credential was changed while its certificate was signed: issue it again")
     path = Path(certs_dir) / (f"{cred['id']}-host.cert" if host else f"{cred['id']}.cert")

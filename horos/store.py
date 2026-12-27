@@ -436,7 +436,7 @@ class Inventory:
         if type == RESTRICTED:  # entering restricted never keeps a raised contact
             if effective_contact(rec) == CONNECTED:  # ...and must not silently leave connected (5.1)
                 raise HorosError("connected machine: decommission the agent before making it restricted")
-            if (rec.get("agent") or {}).get("state") == "installing":  # it will be connected in a moment
+            if (rec.get("agent") or {}).get("state") in ("installing", *AGENT_LIVE):  # it will be connected in a moment
                 raise HorosError("the agent is being installed: wait for it, or uninstall it, before making it restricted")
             rec["contact"], rec["watched"] = "never", False
         old = agent_ssh_of(rec)
@@ -610,7 +610,8 @@ class Inventory:
 
     @_mutator
     def cred_edit(self, machine, cid, fields, ca=None):
-        """``ca``: certificate fields to merge into the ones stored now; ``fields["ca"]`` replaces them all."""
+        """``ca``: certificate fields to merge into the ones stored now, or a function that names them from those;
+        ``fields["ca"]`` replaces them all."""
         from . import credentials
         records = self.load()
         rec = self._find(records, machine)
@@ -622,7 +623,8 @@ class Inventory:
         if isinstance(fields.get("rotation"), dict) and isinstance(cred.get("rotation"), dict):
             fields = {**fields, "rotation": {**cred["rotation"], **fields["rotation"]}}
         if ca:
-            fields = {**fields, "ca": {**(cred.get("ca") or {}), **ca}}
+            stored = cred.get("ca") or {}
+            fields = {**fields, "ca": {**stored, **(ca(stored) if callable(ca) else ca)}}
         if fields.get("expires") == "":
             fields = {**fields, "expires": None}
         cred, warnings = credentials.normalize({**cred, **fields})

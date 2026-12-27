@@ -510,6 +510,18 @@ class ConnectionLostDuringTheSwap(Live):
         self.assertNotIn("previous-", self.listing())
         self.life.uninstall("box")
 
+    def test_a_helper_the_installer_never_touched_goes_on(self):
+        self.life.install("box")
+        old, before = self.inv.get("box")["agent"], self.listing()
+        pid = remote("root", "pgrep -f '[h]oros-agentd run'").stdout
+        self.pin(FAKE + b"# v2\n", "0.2.0")
+        for unit in ("auto", "background"):
+            with self.subTest(unit=unit), self.assertRaisesRegex(lc.LifecycleError, "connection lost$"):
+                self.life_losing(ran=False).upgrade("box", unit)
+            self.assertEqual({**self.inv.get("box")["agent"], "last_error": ""}, old)
+            self.assertEqual(self.listing(), before)
+            self.assertEqual(remote("root", "pgrep -f '[h]oros-agentd run'").stdout, pid, "its jobs would have ended")
+
     def test_a_first_install_leaves_nothing_behind(self):
         before = self.listing()
         for ran in (True, False):

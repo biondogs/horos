@@ -254,6 +254,19 @@ class CR64CommandSigner(CA):
                 self.assertEqual(self.issue()["principals"], ["tester"])
                 next(self.certs.iterdir()).unlink()
 
+    def test_a_machine_frozen_while_signing_gets_no_certificate(self):
+        self.add(signer="command", command=self.command())
+        with self.assertRaisesRegex(HorosError, "was frozen"):
+            self.issue_edited(lambda: self.inv.set_lock("box-ca", "frozen"))
+        self.assertFalse(self.certs.exists() and any(self.certs.iterdir()))
+
+    def test_two_issues_at_once_never_share_a_serial(self):
+        self.add(signer="command", command=self.command())
+        seen = self.view()  # both start from this read
+        first, second = (cred_ca.issue(*seen, OP, resolver=self.vault, inv=self.inv, audit=self.audit, certs_dir=self.certs)
+                         for _ in range(2))
+        self.assertEqual((first["serial"], second["serial"]), (1, 2))
+
     def test_a_failing_command_and_garbage_output_are_refused_with_fixed_text(self):
         for argv, text in ((["false"], "exit 1"), (["echo", "not a cert"], "one certificate line")):
             self.add(f"box-{text[:4].strip()}", signer="command", command=argv)

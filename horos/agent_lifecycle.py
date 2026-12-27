@@ -212,9 +212,10 @@ class Lifecycle:
                 stage["kept"] = keep
         try:
             done = self._json_step(alias, [part, "install", "--json", "--unit", unit], INSTALL_S)  # step 5
-        except NoAnswer:  # the new helper may be in place, and the old one gone
-            home = prior["bin"].rpartition(f"/{AGENTD_REL}/")[0] if prior.get("bin") else "~"
-            stage["installed"], stage["unit"] = f"{home}/{AGENTD_REL}/{art.dirname}/horos-agentd", unit
+        except NoAnswer:
+            if not self._never_ran(alias, part):  # the new helper may be in place, and the old one gone
+                home = prior["bin"].rpartition(f"/{AGENTD_REL}/")[0] if prior.get("bin") else "~"
+                stage["installed"], stage["unit"] = f"{home}/{AGENTD_REL}/{art.dirname}/horos-agentd", unit
             raise
         if not BIN_RE.fullmatch(done["bin"]):
             raise LifecycleError(f"install reported a bin outside {BIN_RE.pattern}")
@@ -227,6 +228,14 @@ class Lifecycle:
         return {"state": "installed", "version": done["version"], "sha256": art.sha256, "target": art.target,
                 "bin": done["bin"], "unit": done["unit_kind"], "run_as": report["user"], "last_error": "",
                 "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "policy": policy}
+
+    def _never_ran(self, alias, part) -> bool:
+        """An installer renames its own file before it changes anything: if that can still be removed, it did not run and no
+        longer can. False when the machine cannot be asked."""
+        try:
+            return self._remote(alias, ["rm", part]).returncode == 0
+        except NoAnswer:
+            return False
 
     def _policy(self, machine) -> dict:
         """The machine's policy as it is now: the operator may save another one at any time."""

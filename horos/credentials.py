@@ -465,7 +465,8 @@ def _delivery(cred):
 
 def read_trail(audit_path, machine, cid):
     """Spec 8.6: the last apply's trail for one credential: its plan id, machines, fingerprints and every
-    ``cred_step`` line under that plan id (all sessions: apply, resume). None when there is none."""
+    ``cred_step`` line under that plan id (all sessions: apply, resume), and the state it ended in. None when there is
+    none."""
     try:
         text = Path(audit_path).read_text()
     except FileNotFoundError:
@@ -480,8 +481,9 @@ def read_trail(audit_path, machine, cid):
         return None
     plan_id = starts[-1]["plan_id"]
     first = next(x for x in starts if x["plan_id"] == plan_id)
+    last = [x for x in lines if x.get("plan_id") == plan_id and x.get("event") in ("cred_apply_start", "cred_end")][-1]
     return {"plan_id": plan_id, "machines": first.get("machines") or [machine], "old_fp": first.get("old_fp"),
-            "new_fp": first.get("new_fp"),
+            "new_fp": first.get("new_fp"), "state": last.get("state") or "rotating",
             "steps": [x for x in lines if x.get("event") == "cred_step" and x.get("plan_id") == plan_id]}
 
 
@@ -863,9 +865,11 @@ def recover(rec, cred, actor, env, mode, *, others=(), confirm_id=None, confirm=
     using a fresh preflight. Confirm-gated like an apply (the gate table on the credential as if active)."""
     if mode not in ("resume", "rollback"):
         raise ApplyRefused("invalid_mode")
-    if cred.get("state") not in ("rotating", *FAILED_STATES):
+    state, trail = cred.get("state"), read_trail(env.audit.path, rec["machine"], cred["id"])
+    if state == "retired" and trail:  # retired while it was rotated: what the rotation left can still be cleared up
+        state = trail["state"]
+    if state not in ("rotating", *FAILED_STATES):
         raise ApplyRefused("not_interrupted")
-    trail = read_trail(env.audit.path, rec["machine"], cred["id"])
     with _cred_lock(env.locks_dir, rec["id"], cred["id"]):
         if trail is None:
             raise ApplyRefused("no_trail")
@@ -906,7 +910,7 @@ def recover(rec, cred, actor, env, mode, *, others=(), confirm_id=None, confirm=
         if mode == "rollback" and revoked:
             run.refuse("revoked")  # the old key is gone there: rolling back would lock the operator out
         if mode == "resume":
-            if cred.get("state") == "failed:rollback":
+            if state == "failed:rollback":
                 run.refuse("rollback_failed")
             if last < 3:
                 run.refuse("restart")  # nothing changed and the key was never stored: roll back, plan again
@@ -916,7 +920,7 @@ def recover(rec, cred, actor, env, mode, *, others=(), confirm_id=None, confirm=
                     run.refuse("trail_mismatch")
             run.pre = {m: run.sha0[m] for m in names}
         try:
-            run.start(("rotating", *FAILED_STATES))
+            run.start(("rotating", "retired", *FAILED_STATES))
             if mode == "resume":
                 return run.drive(last + 1)
             try:

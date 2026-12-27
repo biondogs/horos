@@ -659,9 +659,10 @@ class Levels(Base):
 
     def test_restricted_is_refused_while_the_agent_is_being_installed(self):
         self.inv.add("w3", "b", "ssh", type="dev")
-        self.inv.set_agent("w3", {"state": "installing"})
-        with self.assertRaisesRegex(HorosError, "being installed"):
-            self.inv.set_type("w3", "restricted", operator=True)
+        for state in ("installing", "installed"):  # installed: connected a moment later
+            self.inv.set_agent("w3", {"state": state})
+            with self.assertRaisesRegex(HorosError, "being installed"):
+                self.inv.set_type("w3", "restricted", operator=True)
         self.assertEqual(self.inv.get("w3")["type"], "dev")
         self.inv.set_agent("w3", None)
         self.assertEqual(self.inv.set_type("w3", "restricted", operator=True)["type"], "restricted")

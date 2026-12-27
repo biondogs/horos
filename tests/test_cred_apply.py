@@ -1032,6 +1032,29 @@ class CR49MutexCrashResume(LiveBase):
         self.assertEqual((res["outcome"], res["state"]), ("rolled_back", "active"))
         self.assert_unchanged()
 
+    def test_one_retired_during_an_interrupted_rotation_can_still_be_cleared_up(self):
+        self.machine("m1")
+        self.cred()
+        with self.assertRaises(KeyboardInterrupt):
+            self.apply(hook=fail_at(7, exc=KeyboardInterrupt))
+        self.inv.cred_retire("m1", "login-key")
+        self.assertEqual(self.recover("rollback")["outcome"], "rolled_back")
+        self.assert_unchanged()
+        self.assertEqual(self.inv.get("m1")["credentials"][0]["state"], "retired")
+        with self.assertRaises(credentials.ApplyRefused) as cm:
+            self.recover("rollback")
+        self.assertEqual(cm.exception.reason, "not_interrupted")
+
+    def test_one_retired_during_an_interrupted_rotation_can_be_finished(self):
+        self.machine("m1")
+        self.cred()
+        with self.assertRaises(KeyboardInterrupt):
+            self.apply(hook=fail_at(8, exc=KeyboardInterrupt))
+        self.inv.cred_retire("m1", "login-key")
+        self.assertEqual(self.recover("resume")["outcome"], "rotated")
+        self.assertFalse(self.logs_in(self.k0), "the old key is gone from the machine")
+        self.assertEqual(self.inv.get("m1")["credentials"][0]["state"], "retired")
+
     def test_an_interrupt_then_resume_finishes(self):
         self.machine("m1")
         self.cred()
