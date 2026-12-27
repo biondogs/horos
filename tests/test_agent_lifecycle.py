@@ -212,6 +212,28 @@ class RA24SystemUnitFallback(Live):
         self.assertEqual(got["unit"], "background")
         self.assertNotIn("auto", [a for argv, _ in self.calls for a in argv])
 
+    def test_linger_is_turned_on_where_the_login_may_and_a_hanging_loginctl_stops_no_install(self):
+        def life(answer):
+            def ssh(argv, data=None, timeout=60):
+                if "loginctl" in argv:
+                    return answer(argv)
+                return self.ssh(argv, data, timeout)
+            return lc.Lifecycle(self.inv, dataclasses.replace(self.env, ssh=ssh))
+
+        def turned_on(argv):
+            self.linger("sudoer")
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        def hangs(argv):
+            raise subprocess.TimeoutExpired(argv, 60)
+        self.machine(alias="horos-sudoer")
+        with self.assertLogs("horos.agent", "WARNING"):
+            got = life(hangs).install("box")
+        self.assertEqual((got["unit"], got["linger_enabled"]), ("background", False))
+        self.life.uninstall("box")
+        got = life(turned_on).install("box")
+        self.assertEqual((got["unit"], got["linger_enabled"]), ("user", True))
+
     def test_a_reinstall_keeps_the_way_the_machine_says_it_runs(self):
         self.machine(alias="horos-sudoer")
         self.life.install("box", "system")

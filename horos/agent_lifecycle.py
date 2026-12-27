@@ -261,8 +261,11 @@ class Lifecycle:
         if now in ("system", "background"):
             return [now]
         linger = (report.get("systemd") or {}).get("linger")
-        if not linger and self._remote(alias, ["loginctl", "enable-linger"]).returncode == 0:
-            linger = stage["linger_enabled"] = True
+        if not linger:
+            try:
+                linger = stage["linger_enabled"] = self._remote(alias, ["loginctl", "enable-linger"]).returncode == 0
+            except NoAnswer as exc:
+                log.warning("horos agent: %s did not say whether it turned linger on: %s", alias, exc)
         return ["user", "background"] if linger else ["background"]
 
     def _runs_as(self, alias, report):

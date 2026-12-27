@@ -301,7 +301,8 @@ If the machine's sshd has an `AuthorizedPrincipalsFile` (`sshd -T | grep -i auth
 must also be listed there; otherwise ignore the example that `ca-check` prints for it.
 
 A certificate is good for its login name only, and for 8 hours by default (24 at most). `hermes hw cred ca <machine> login-cert
---auto-renew on` renews it before it expires, while the vault is unlocked, except on production and restricted machines. The
+--auto-renew on` renews it before it expires, while the vault is unlocked, except on production and restricted machines and when
+`health_interval_s` is `0` (the scheduler that renews is off then). The
 machine's `authorized_keys` is not changed, so the plain key keeps working too. If you want certificates only, remove it there
 yourself, but only after step 6 has printed its line, and with a second way in: without a valid certificate you are locked out.
 
@@ -309,9 +310,12 @@ With your own signer instead of the vault: `--signer command --sign-with "<comma
 in the inventory as plain text, so it must not contain a password or token. It gets the request as JSON on stdin and prints
 the certificate.
 
-To turn it off, in this order: put the plain key back into the machine's `authorized_keys` if you had removed it, and check that
-`ssh -o CertificateFile=none -o ControlPath=none <host> true` works. Then remove the `CertificateFile` line, run `hermes hw cred
-retire <machine> login-cert`, and on the machine delete `/etc/ssh/horos_ca.pub` and what step 3 or 4 added, and reload sshd.
+To turn it off, in this order, again with a root session open on the machine:
+1. Put the plain key back into the machine's `authorized_keys` if you had removed it.
+2. Remove the `CertificateFile` line from the gateway's ssh config, and check that `ssh -o ControlPath=none <host> true` works. If it
+   does not, the plain key is not back: do not go on. (The line has to go first: ssh offers the certificate as long as it is there.)
+3. Run `hermes hw cred retire <machine> login-cert`, and on the machine delete `/etc/ssh/horos_ca.pub` and what step 3 or 4 of the
+   setup added, and reload sshd.
 
 **Due and overdue** are computed on read: `expired`, `expiring`, `overdue`, `due`, `ok`, `unscheduled` (retired hidden).
 `/metrics` exports `horos_credential_days_remaining{machine,credential,kind}` (names only, negative when past);
