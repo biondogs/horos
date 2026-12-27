@@ -5,6 +5,8 @@ Plugin id `horos`, version from `plugin.yaml`. Placeholders: `GW` = the gateway 
 Plugin paths are relative to `horos/` in the checkout or `HH/plugins/horos/` after installation.
 Nothing here is required beyond step 1-3; steps 4-6 are optional.
 
+**Needs Hermes 1.1.1 or newer** (`hermes --version`): Horos 2.4.0 is built on the Python SDK that comes with it.
+
 ## 0. Before you start
 Record the gateway's home split (the health check reads `$HOME/.ssh/config` of the gateway process, not the passwd home):
 ```
@@ -12,7 +14,18 @@ docker exec GW sh -c 'echo HOME=$HOME; echo HERMES_HOME=$HERMES_HOME; id -u; get
 ```
 (Without a container, run the same commands as the gateway user.)
 
-## 1. Install the plugin files (staged, byte-identical)
+## 1. Install the plugin files
+**With Hermes.** As the gateway user, with the full commit of the release you want (each
+[release](https://github.com/biondogs/horos/releases) names its commit):
+```
+hermes plugins install --force --ref <commit> --enable biondogs/horos/horos
+```
+It installs into `HH/plugins/horos`, enables the plugin and asks two things: whether to prepare the Python dependencies (`y`;
+`--yes-deps` answers it) and whether to edit the settings now (Enter; nothing has to be set). Go on with the gateway restart in step 2. `--force` is needed because Hermes scans a plugin that is not in its
+catalog and blocks it when the scan has cautions; run the command without it to read them first. `--force` also replaces a
+copy that is already there.
+
+**Staged, from a checkout.** When you want to compare every byte, or the gateway cannot reach GitHub.
 Export only the catalog subdirectory (`subdir: horos`) from git into a fresh staging directory:
 ```
 stage=$(mktemp -d /tmp/horos-install.XXXXXX) &&
@@ -35,7 +48,7 @@ Proceed only if `IDENTICAL` printed. Without a container, the same flow is `mv` 
 
 Dependencies come from `pyproject.toml` (`pyyaml, ptyprocess, fastapi, pydantic`, all bounded and compatible with Hermes's own pins). Check them once:
 ```
-hermes plugins validate HH/plugins/horos --install-deps
+hermes plugins validate HH/plugins/horos --require-sdk --install-deps
 hermes plugins doctor HH/plugins/horos
 ```
 
@@ -65,8 +78,8 @@ there: `hermes hw console <machine> --kind ssh --ssh-alias <alias>`.
 
 Agents may not ssh to an inventory machine themselves. For one the helper cannot run on (macOS, Windows), allow it with
 `hermes hw ssh <machine> allow` (`block` takes it back). It sets the record's `agent_ssh` field (`blocked`, the default, or
-`allowed`), whatever its `contact`; see *SSH guard* in `README.md`. An inventory from 2.0.0 needs no
-edit: every machine starts blocked. The guard now also refuses the other `Host` aliases of an inventory machine, aliases
+`allowed`), whatever its `contact`; see *SSH guard* in `README.md`. An older inventory needs no
+edit: every machine starts blocked. The guard also refuses the other `Host` aliases of an inventory machine, aliases
 that jump through one, an ssh run on the far side of another, and ssh on a later line or inside `if`/`for`/`while`, so check any alias your agents rely on.
 
 Existing files from before the `contact` field: `hermes hw migrate-contact` (dry run), then `--write`.
@@ -85,7 +98,7 @@ MCP client the same `hw_*` tools, add to `HH/config.yaml`:
 ```yaml
 mcp_servers:
   horos:
-    command: python3
+    command: python3   # must be Hermes' own Python, which has hermes_sdk; in the official image python3 is
     args: ["-m", "horos.mcp_server", "--inventory", "HH/plugin-data/horos/inventory.yaml"]
     cwd: HH/plugins   # the directory that contains the `horos` package
 ```
@@ -100,8 +113,8 @@ no TCP port, and agent tool calls reach it as argv arrays and raw bytes, never a
 - Linux: v1 supports `x86_64` and `aarch64` (static musl builds); any other `uname -sm` fails before upload.
 - ssh from the gateway as the login user, with the record's `console.ssh_alias` a literal `Host` in the ssh config
   the gateway reads (step 3).
-- Nothing else: neither sudo nor linger nor systemd is required. Where the login has them the daemon runs always-on
-  under systemd; otherwise it runs in the background (see *How it runs* below).
+- Nothing else: neither sudo nor linger nor systemd is required. Where the login may have its own systemd service, the daemon
+  runs always-on in it; otherwise it runs in the background. A system-wide service through sudo is optional (see *How it runs* below).
 
 **Pinned artifacts.** The plugin ships no binary: whoever runs the gateway builds the daemon from its source. In a checkout of the repository
 (Docker needed), `e2e/build_agentd_linux.sh --test <outdir>` tests it and writes both Linux builds with their `PINNED.json`;
@@ -245,7 +258,8 @@ hw cred plan <machine> <id> [--offline]            print the rotation plan
 hw cred rotate <machine> <id> [--yes] [--confirm-id MACHINE] [--dry-run]
 hw cred resume|rollback <machine> <id> [--yes] [--confirm-id MACHINE]
 hw cred ca <machine> <id> [--signer vault|command] [--pubkey FILE] [--principal NAME ...] [--validity 8h]
-        [--auto-renew on|off] [--sign-with "ARGV"] [--ca-public-key FILE] [--host-certs on|off]   how it is signed
+        [--auto-renew on|off] [--sign-with "ARGV"] [--ca-public-key FILE] [--host-certs on|off]
+        [--host-principal NAME ...]                how it is signed; --host-principal names the host in host certificates
 hw cred issue <machine> <id> [--yes] [--host]      issue a short-lived ssh certificate (ssh-cert)
 hw cred ca-check <machine> [--id ID]               print the operator CA checklist (read-only)
 ```
@@ -336,11 +350,25 @@ single-use nonce) and the CLI above.
 - Process evidence the shipped runner was used: `ps -eo args | grep "[s]sh -F"` while a check runs.
 
 ## Upgrade
-Repeat steps 1-2 with the new ref: 1a moves the running copy to `HH/plugin-backups/`, 1b-1c install and verify the
-new one, then restart the gateway. Inventory, `health.json` and `console-audit.jsonl` live in the plugin data dir
+Repeat step 1 with the new commit, then restart the gateway. With Hermes, the same `hermes plugins install --force --ref`
+command replaces the copy and leaves it enabled. Staged, 1a moves the running copy to `HH/plugin-backups/` and 1b-1c install and
+verify the new one. Inventory, `health.json` and `console-audit.jsonl` live in the plugin data dir
 and are untouched. The desktop-half switch persists in the browser; reload desktop plugins after the restart.
 
+**From 2.3.0 or older to 2.4.0:**
+- Update Hermes to 1.1.1 or newer first; Horos 2.4.0 does not load on an older one.
+- Machines on `horos-agentd` 0.3.0 need no update. `hermes hw agent status <machine>` shows the version.
+- Restart at a quiet moment: the finish message of a long command that still runs is lost (the command and its handle stay).
+- `hw agent` takes its options after the action: `hw agent status box-a --yes`, not `hw agent --yes status box-a`.
+- An install no longer turns to sudo by itself. A machine that runs as a system-wide service keeps doing so.
+- A `HERMES_PROFILE` set by hand no longer affects team limits, and `hw report --notify` refuses redirects.
+- An MCP client must start the server with Hermes' own Python (step 5).
+- Issued SSH certificates have a new file name, `<machine>.<credential>.cert`: issue again and update the `CertificateFile` line
+  (`hermes hw cred ca-check <machine>` prints it).
+
 ## Rollback
+Installed with Hermes: run the install command again with the commit of the old release, then restart the gateway.
+Staged:
 ```
 hermes plugins disable horos
 docker exec GW sh -c "rm -rf HH/plugins/horos && mv HH/plugin-backups/horos.bak-<tag> HH/plugins/horos"

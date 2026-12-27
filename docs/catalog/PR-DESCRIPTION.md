@@ -28,15 +28,15 @@ the operator allows it for that machine (off by default; no agent tool can chang
 - **Reads outside its data dir:** the gateway's ssh config (Host aliases) and the keys ssh uses.
 - **Writes outside its data dir:** binding a profile to a machine edits that profile's `config.yaml` through
   `hermes config set` (terminal backend and machine).
-- **Messages to a session:** when a command an agent started on a machine outlasts the call, one message (`ctx.inject_message`:
+- **Messages to a session:** when a command an agent started on a machine outlasts the call, one message (through the Hermes SDK's session service:
   machine, exit code, duration, handle; never output) goes to the session that started it. Only with the operator's
   `allow_gateway_injection`.
 - **Credentials:** stores vault reference names only, never values; no route, tool or flag reveals a secret. The vault
-  session is the `bw_session` secret setting (`BW_SESSION`), read with `agent.secret_scope.get_secret`.
+  session is the `bw_session` secret setting (`BW_SESSION`), read through the Hermes SDK's secrets service.
 
 ## Review notes
 
-- `hermes plugins validate --install-deps` at the pinned sha (stock `nousresearch/hermes-agent:v1.1.1`):
+- `hermes plugins validate --require-sdk --install-deps` at the pinned sha (stock `nousresearch/hermes-agent:v1.1.1`):
   Validation passed. Dependencies pinned with upper bounds; no committed binaries: the daemon is
   Rust source in the repo. The plugin neither ships nor downloads a binary (rule 17): the operator builds the daemon with
   `e2e/build_agentd_linux.sh` and pins it by sha256; no self-update; the Desktop page stays inside the plugin SDK.
@@ -45,6 +45,8 @@ the operator allows it for that machine (off by default; no agent tool can chang
     reads/writes of `~/.ssh` and `~/.gnupg` on managed machines.
   - `console.py:100` (`ssh_dir_access`): reads the gateway's ssh config to list Host aliases for the Console.
   - `skills/.../SKILL.md:76` (`ssh_dir_access`): the skill tells the agent those paths are refused.
+  - `cli.py:202`, `plugin.yaml:67` (`sudo_usage`): a hint and a setting's label that name the optional system-wide service. The
+    plugin itself runs no sudo; the daemon's installer does, only when the operator chose that service.
 - Private core imports (rule 9): none. Everything comes from `hermes_sdk` or from modules listed in `plugin_api.json`.
 - Tests: 1009 unit tests run, 10 skipped, none fails. 98 daemon tests pass on Linux. Real-Hermes e2e (smoke, parity),
   on Hermes 1.1.1: 25 pass, 0 fail, 0 skipped.

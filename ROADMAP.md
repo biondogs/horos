@@ -17,16 +17,19 @@
 with OSC 133 bash/zsh shims and vt100 snapshots, both surviving bridge drops and gateway restarts; the nine
 `hw_proc_*`/`hw_pty_*` agent tools; proc_pty e2e suite), M6 done (connected-machine health per spec 9.1: `ConnectedMonitor` with `stats.subscribe` heartbeats, `up`/`degraded`/`down` with ssh's last error, reconnect backoff 5 s-5 min, `stats.since` gap fill; stats in `hw report` and `/metrics`; the spec 9.3 Agent panel with `GET .../agent/stats` and operator-only `GET .../agent/log` routes; health_connected e2e suite), M7 done (release docs: the full Remote agent section and production guidance in
 horos/install/INSTALL.md, the suite list in e2e/README.md, the RA54 statvfs seam and open items in agentd/DECISIONS.md;
-RA54 hung-mount and RA55 GPU fixture tests). Open: the operator end-to-end pass and live rollout remain.
+RA54 hung-mount and RA55 GPU fixture tests).
 - **Item 2 — device levels:** done. `restricted` level and the `store.LEVEL_DEFAULTS` policy table (contact, console, agent actions); restricted refuses raised contact off the operator path; retype to restricted is operator-only.
 - **Item 3 — credentials and rotation:** done (R2-03 chain on main: spec, C1 model, C2 resolver, C3 plan engine,
-  C4 page, C2b bw backend, C5+C6 rotation, C7 SSH CA, C8 agent-surface). Open: the operator end-to-end pass and live
-  rollout. Bitwarden Secrets Manager (`bws`) is out of scope.
-- **Item 4 — skill, plugin and MCP:** done. `horos/skills/horos/SKILL.md` registered via `ctx.register_skill`, plus `horos/mcp_server.py` (stdio, hw_* tools, level-aware write guardrails).
+  C4 page, C2b bw backend, C5+C6 rotation, C7 SSH CA, C8 agent-surface). Bitwarden Secrets Manager (`bws`) is out of scope.
+- **Item 4 — skill, plugin and MCP:** done. `horos/skills/horos/SKILL.md` registered with the plugin, plus `horos/mcp_server.py` (stdio, hw_* tools, level-aware write guardrails).
 - **Item 5 — monitoring tie-in:** done. `/metrics` Prometheus text export of stored health, plus an optional self-hosted Prometheus/Grafana compose in `horos/deploy/monitoring` (loopback-only, pinned tags).
 - **Item 6 — multi-terminal Console:** done. Tabs + split panes, one pane/socket/Close per session, per-click session id returned with the nonce, limit refusal shown, Console disabled with the reason.
 - **R1 follow-ups:** both done — the health ssh runner passes `-o ConnectionAttempts=1`, and `proof_real.py` takes the suffixed session cookie from env or `--cookie-stdin`.
 - **Issue #1:** fixed — details and edit open inline under their machine row.
+
+## Since then
+Released versions and what changed in each: [Releases](https://github.com/biondogs/horos/releases). The remote agent runs on live
+machines, and since 2.4.0 the plugin is built on the public Hermes Python SDK.
 
 ## Candidates for later releases
 Proposed, not built: [docs/ROADMAP-CANDIDATES.md](docs/ROADMAP-CANDIDATES.md) lists each candidate with its source, the Hermes surface it would use and its open questions.

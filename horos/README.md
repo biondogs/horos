@@ -9,10 +9,13 @@ One YAML file lists your machines: `machine, board, access (ssh|tailscale|none),
 type (restricted|production|staging|test|dev|prototype), lock (none|frozen), contact
 (never|on-request|watched|connected), watched, agent_ssh (blocked|allowed), vault refs, proposed_type`. Tools
 `hw_list hw_add hw_retire hw_type hw_board hw_lock hw_watch hw_contact hw_report` and an `hw` CLI
-(`list add retire type board lock watch contact ssh agent report import migrate-contact console discover probe`) change that file only.
+(`list add retire type board lock watch contact ssh notes report import migrate-contact console discover probe`) change that file only;
+`agent`, `cred`, `team` and `bind` are described below.
 The plugin id is `horos`; the `hw` command name is unchanged.
 
-The catalog installs `horos/` (`subdir: horos`). Plugin paths here are relative to that
+**Needs Hermes 1.1.1 or newer.** Install and upgrade: [install/INSTALL.md](install/INSTALL.md).
+
+An install contains the `horos/` directory of the repository. Plugin paths here are relative to that
 directory. `agentd/`, `tests/`, `e2e/`, `docs/` and `upstream/` are paths in the
 source repository root, not part of the install.
 
@@ -48,9 +51,9 @@ Release 2 (v2.0.0):
 
 | item | status |
 |---|---|
-| 1. Remote agent (`agentd/` Rust daemon + `agent.py` client) | M1 (daemon), M2 (client, `connected` contact), M3 (install/upgrade/uninstall lifecycle, `hw agent` CLI, agent routes), M4 (eight `hw_*` agent tools, policy editor on the page, GET/PUT agent policy routes), M5 (daemon-owned `proc.*`/`pty.*` jobs and PTY sessions, nine `hw_proc_*`/`hw_pty_*` agent tools), M6 (connected-machine health `up`/`degraded`/`down` with reconnect backoff, stats in the report and `/metrics`, Agent panel with `GET .../agent/stats` and `GET .../agent/log` routes) and M7 (release docs, RA54 hung-mount and RA55 GPU fixture tests) done. done. Open: the operator end-to-end pass and live rollout remain. (The CI musl workflow ran green on main 2026-12-23, run 51208235326.) |
+| 1. Remote agent (`agentd/` Rust daemon + `agent.py` client) | M1 (daemon), M2 (client, `connected` contact), M3 (install/upgrade/uninstall lifecycle, `hw agent` CLI, agent routes), M4 (eight `hw_*` agent tools, policy editor on the page, GET/PUT agent policy routes), M5 (daemon-owned `proc.*`/`pty.*` jobs and PTY sessions, nine `hw_proc_*`/`hw_pty_*` agent tools), M6 (connected-machine health `up`/`degraded`/`down` with reconnect backoff, stats in the report and `/metrics`, Agent panel with `GET .../agent/stats` and `GET .../agent/log` routes) and M7 (release docs, RA54 hung-mount and RA55 GPU fixture tests) done. |
 | 2. Levels incl. `restricted` driving policy defaults | done |
-| 3. Credentials management and rotation | done (R2-03 chain on main: spec, C1 model, C2 resolver, C3 plan engine, C4 page, C2b bw backend, C5+C6 rotation, C7 SSH CA, C8 agent-surface). Open: the operator end-to-end pass and live rollout. Bitwarden Secrets Manager (`bws`) is out of scope |
+| 3. Credentials management and rotation | done (R2-03 chain on main: spec, C1 model, C2 resolver, C3 plan engine, C4 page, C2b bw backend, C5+C6 rotation, C7 SSH CA, C8 agent-surface). Bitwarden Secrets Manager (`bws`) is out of scope |
 | 4. Skill + MCP server with level-aware guardrails | done |
 | 5. `/metrics` export + optional Prometheus/Grafana compose | done |
 | 6. Multi-terminal Console | done |
@@ -106,7 +109,7 @@ Release 2 (v2.0.0):
   `<inventory_path>.lock`.
 
 ## Tools and CLI
-Agent tools (schemas in `__init__.SCHEMAS`; each reads or edits the inventory file only):
+Agent tools (declared in `sdk_tools.py`; each reads or edits the inventory file only):
 
 | tool | arguments | does |
 |---|---|---|
@@ -172,7 +175,8 @@ CLI (`hw <command>`): `list` (`--board --type --watched yes|no --contact`), `add
 (`--kind ssh|url --ssh-alias --url`; no tool), `agent <install|upgrade|uninstall|status|jobs|policy|log> <machine>`
 (`--yes`, `--unit auto|user|system|background`, `--force-forget` on uninstall; `--preset observe|operate|full` or `--file PATH`
 on policy; `--lines N` on log; CLI and dashboard routes only, no tool), `bindings`, `bind <profile> <machine>`,
-`unbind <profile>` (see *Bound agents*), `discover`, `probe <machine>`. The CLI is the operator
+`unbind <profile>` (see *Bound agents*), `board <machine> <board>`, `team` and `notes` (see *Teams and machine notes*), `cred` (see
+*Credentials* in `install/INSTALL.md`), `discover`, `probe <machine>`. The CLI is the operator
 path: it may set `restricted`, raise contact on restricted machines and set `connected` (only once an agent is
 installed on the record).
 
@@ -333,7 +337,7 @@ Horos serves it read-only as
 
 ### SSH guard (R2-04 G1)
 The skill only *tells* the model not to ssh. The guard enforces it: the plugin handles Hermes' `tool.before_call` event (`pre_tool_call`)
-(`ssh_guard.py`) that refuses a `terminal` command or an `execute_code` body which would open ssh to an inventory
+in `ssh_guard.py` and refuses a `terminal` command or an `execute_code` body which would open ssh to an inventory
 machine. The command is parsed as shell: `ssh`, `slogin`, `mosh`, `autossh`, `ssh-copy-id`, `sftp`, `scp`, `rsync` and
 `sshfs`, behind `sudo`, `env`, `timeout`, `xargs` or `sshpass`, inside `sh -c`/`bash -lc`/`eval` and `$( )`, plus
 `user@host:` and `ssh://` remotes (git), jump hosts (`-J`, `ProxyJump`, `ProxyCommand`, also in `scp` options and rsync's
@@ -548,8 +552,7 @@ session only; PUT body `{policy | preset, confirm: true}`, validated by `agent_p
 the record and pushed to a connected daemon). M5 ships the daemon-owned `proc.*` background jobs (spooled output
 readable by offset through `proc.read`, retention sweep) and `pty.*` sessions (OSC 133 bash/zsh shims, vt100
 snapshots, idle timeout), both surviving bridge drops and gateway restarts, plus the nine `hw_proc_*`/`hw_pty_*`
-agent tools of spec 9.2. M6 ships connected-machine health (spec 9.1): `health.py`'s `ConnectedMonitor` keeps one bridge per `connected` machine, subscribes to `stats.subscribe` and stores the daemon's heartbeat samples in `health.json` as the machine's `stats`/`stats_at`; the status is `up` while a heartbeat lands within 3 x the health interval, else `degraded` with the reason, and a dead bridge maps to `down` with ssh's last error; reconnects follow a `Backoff` (5 s doubling to 5 min) and `stats.since` fills the outage gap from the daemon's ring. The stats ride along in `hw report` (md note and json `stats`/`stats_at`) and `/metrics` (`degraded` renders `horos_machine_up 0`). The Agent panel (spec 9.3) on a connected machine's details row shows state, version, unit, run-as, last heartbeat and live stats (disks sorted % full first) with a Log tail button, plus the existing Upgrade and Uninstall confirms; its routes are `GET /api/plugins/horos/machines/<id>/agent/stats` (pure file reads, answers disconnected machines too) and `GET .../agent/log?lines=N` (the daemon log tail via `sys.log_tail`, operator caller only; 1..500, 409 when not connected). M7 is the release docs and the RA54/RA55 fixture tests; the operator end-to-end
-pass and live rollout remain.
+agent tools of spec 9.2. M6 ships connected-machine health (spec 9.1): `health.py`'s `ConnectedMonitor` keeps one bridge per `connected` machine, subscribes to `stats.subscribe` and stores the daemon's heartbeat samples in `health.json` as the machine's `stats`/`stats_at`; the status is `up` while a heartbeat lands within 3 x the health interval, else `degraded` with the reason, and a dead bridge maps to `down` with ssh's last error; reconnects follow a `Backoff` (5 s doubling to 5 min) and `stats.since` fills the outage gap from the daemon's ring. The stats ride along in `hw report` (md note and json `stats`/`stats_at`) and `/metrics` (`degraded` renders `horos_machine_up 0`). The Agent panel (spec 9.3) on a connected machine's details row shows state, version, unit, run-as, last heartbeat and live stats (disks sorted % full first) with a Log tail button, plus the existing Upgrade and Uninstall confirms; its routes are `GET /api/plugins/horos/machines/<id>/agent/stats` (pure file reads, answers disconnected machines too) and `GET .../agent/log?lines=N` (the daemon log tail via `sys.log_tail`, operator caller only; 1..500, 409 when not connected).
 
 `connected` is operator-only: `hw_contact` and `hw_watch` refuse to enter or leave it, and a record can read
 `connected` only once it carries an installed agent block (written by `hw agent install` or the dashboard
