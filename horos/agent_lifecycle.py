@@ -199,7 +199,9 @@ class Lifecycle:
     def _steps(self, rec, alias, unit, stage) -> dict:
         uname = self._remote(alias, ["uname", "-sm"])  # 7.1 step 2
         if uname.returncode != 0:
-            raise LifecycleError(f"uname -sm failed: {_tail(uname.stderr)}")
+            why = _tail(uname.stderr)
+            hint = f" (as the gateway's user, run once: ssh {alias}, and accept its key)" if "Host key verification failed" in why else ""
+            raise LifecycleError(f"uname -sm over ssh failed: {why}{hint}")
         art = agent_pins.load_artifact(self.env.pins_dir, agent_pins.target_for(uname.stdout.decode(errors="replace")))
         place = f"{HOME_AGENTD}/{_tok(art.dirname)}"
         stage["dir"] = f"{AGENTD_REL}/{art.dirname}"

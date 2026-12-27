@@ -605,6 +605,17 @@ class ConnectionLostDuringTheSwap(Live):
         self.assertNotIn("previous-", self.listing())
         self.life.uninstall("box")
 
+    def test_a_first_install_says_what_is_missing(self):
+        def ssh(argv, data=None, timeout=60):
+            return subprocess.CompletedProcess(argv, 255, b"", b"Host key verification failed.\r\n")
+        with self.assertRaisesRegex(lc.LifecycleError, "run once: ssh .*accept its key"):
+            lc.Lifecycle(self.inv, dataclasses.replace(self.env, ssh=ssh)).install("box")
+        with tempfile.TemporaryDirectory() as empty, self.assertRaisesRegex(agent.AgentError, "no helper to install yet.*Quick start"):
+            lc.Lifecycle(self.inv, dataclasses.replace(self.env, pins_dir=Path(empty))).install("box")
+        self.inv.update_console("box", {"kinds": ["ssh"], "ssh_alias": "not-there"}) if hasattr(self.inv, "update_console") else self.inv.set_console("box", kinds=["ssh"], ssh_alias="not-there")
+        with self.assertRaisesRegex(agent.AgentError, "hw console <machine> --kind ssh"):
+            self.life.install("box")
+
     def test_a_helper_the_installer_never_touched_goes_on(self):
         self.life.install("box")
         old, before = self.inv.get("box")["agent"], self.listing()

@@ -22,21 +22,27 @@ processes and terminals on a machine through a small agent daemon — instead of
 
 ## Install
 
-Needs **Hermes 1.1.1 or newer**. As the user that runs your gateway:
+Needs **Hermes 1.1.1 or newer**. As the user that runs your gateway, from the Hermes plugin catalog:
 
 ```bash
-hermes plugins install --force --ref fd189d2c5259a28ee0369415b3773e21085ae953 --enable biondogs/horos/horos
+hermes plugins install horos
 ```
 
-Answer `y` when it asks to prepare the Python dependencies, and Enter when it offers to edit the settings: the defaults are
-fine. Then restart the gateway. The commit is release `v2.4.0`; [Releases](https://github.com/biondogs/horos/releases) lists the others.
-The same command upgrades an existing copy.
+If Hermes answers that it is not in the catalog, install it from this repository:
 
-`--force` is needed because Horos is not in the Hermes plugin catalog: Hermes scans such a plugin and blocks it when the scan
-has cautions. The scan flags, for example, that Horos reads the gateway's ssh config; *What it touches* below lists what it
-does. Leave `--force` out to read the findings first: nothing is installed then.
+```bash
+hermes plugins install --force --enable biondogs/horos/horos
+```
 
-Next: [add machines and connect them](horos/install/INSTALL.md).
+Answer `y` when it asks to enable Horos or to prepare the Python dependencies, and Enter when it offers to edit the settings: the
+defaults are fine. Then restart the gateway. To get one exact release, add `--ref <commit>`; each
+[release](https://github.com/biondogs/horos/releases) names its commit.
+
+Outside the catalog `--force` is needed, because Hermes scans such a plugin and blocks it when the scan has cautions. The scan
+flags, for example, that Horos reads the gateway's ssh config; *What it touches* below lists what it does. Leave `--force` out
+to read the findings first: nothing is installed then.
+
+Next: [connect your first machine](horos/install/INSTALL.md#quick-start-your-first-machine).
 
 Inventory page · operator Console · 29 `hw_*` tools · `hw` CLI · skill + MCP server · Linux agents
 
@@ -50,6 +56,10 @@ Inventory page · operator Console · 29 `hw_*` tools · `hw` CLI · skill + MCP
   choose the optional system-wide service. Credential rotation changes the login user's SSH key list.
 - **On the gateway:** reads the ssh config and the keys ssh uses; writes its own data dir;
   binding a profile edits that profile's `config.yaml` through `hermes config set`.
+- **In your chats:** when a command an agent started outlasts its call, one message goes to that chat when it ends: machine, exit
+  code, duration and handle, never output. Off until you set `allow_gateway_injection` for Horos.
+- **In the background:** scheduled health checks of watched machines, one ssh connection per connected machine, and renewal of
+  ssh certificates if you turned that on.
 - **Secrets:** vault reference names only, never values; the `bw` session is the `bw_session`
   secret setting, read through Hermes' secret route.
 

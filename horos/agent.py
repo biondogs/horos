@@ -408,7 +408,8 @@ def access_refusal(entity: dict, aliases, purpose="tool"):
     if entity.get("access") != "ssh":
         return "access is not ssh"
     if not isinstance(alias, str) or not ALIAS_RE.fullmatch(alias) or alias not in aliases:
-        return "no console.ssh_alias that is a literal Host in the ssh config"
+        return ("no ssh alias that is a literal Host in the gateway's ssh config: add the machine there, then "
+                "hw console <machine> --kind ssh --ssh-alias <Host>")
     return None
 
 

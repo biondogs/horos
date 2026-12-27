@@ -39,11 +39,13 @@ def _says_y(ui, question) -> bool:
 def _confirmed(args, what, inv, env) -> bool:
     """9.3: ending a daemon ends its running jobs and PTY sessions; they are named, also with --yes, then the operator
     confirms (or passed --yes)."""
-    if (inv.get(args.machine).get("agent") or {}).get("state") in AGENT_LIVE:
+    state = (inv.get(args.machine).get("agent") or {}).get("state", "none")
+    if state in AGENT_LIVE:
         for line in _what_ends(inv, args.machine, env):
             print(line, flush=True)
     return args.yes or _says_y(
-        args.ui, f"{what} {args.machine}? Running background jobs and PTY sessions on it end.")
+        args.ui, f"{what} {args.machine}? " + ("It is copied there over ssh and runs as that login." if state == "none" else
+                                               "Running background jobs and PTY sessions on it end."))
 
 
 def agent_policy_view(rec) -> dict:
@@ -214,7 +216,11 @@ def cli(args) -> int:
     try:
         if cmd == "list":
             w = {"yes": True, "no": False, None: None}[args.watched]
-            for r in inv.list(args.board, args.type, w, args.contact):
+            rows = inv.list(args.board, args.type, w, args.contact)
+            if not rows:
+                print("hw: no machine matches" if inv.list() else
+                      "hw: no machines yet; add one: hw add <machine> <board> ssh --type dev", file=sys.stderr)
+            for r in rows:
                 print(f"{r['machine']}\t{r['board']}\t{r['type']}\t{r['lock']}\t{r['contact']}\t"
                       f"console={r['console_mode']}\tagent={r['agent_actions']}\tssh={r['agent_ssh']}"
                       f"\tpolicy={agent_policy_mod.policy_name((r.get('agent') or {}).get('policy'))}")

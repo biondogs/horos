@@ -68,6 +68,8 @@ def _load(pins_dir) -> dict:
     path = Path(pins_dir) / "PINNED.json"
     try:
         pins = json.loads(path.read_text())
+    except FileNotFoundError as exc:
+        raise PinError(f"no helper to install yet: build it and copy its files to {path.parent} (install/INSTALL.md, Quick start)") from exc
     except (OSError, ValueError) as exc:
         raise PinError(f"no readable {path}: {exc}") from exc
     version = pins.get("version") if isinstance(pins, dict) else None

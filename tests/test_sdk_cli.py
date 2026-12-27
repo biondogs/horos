@@ -79,6 +79,7 @@ ROWS = [
      'box-b\tlab\tproduction\tnone\tnever\tconsole=confirm\tagent=observe\tssh=blocked\tpolicy=-\n'),
     ('list --board lab --type dev --watched no --contact on-request', 0,
      'box-a\tlab\tdev\tnone\ton-request\tconsole=confirm\tagent=propose\tssh=blocked\tpolicy=-\n'),
+    ('list --board nowhere', 0, '', 'hw: no machine matches\n'),
     ('list --watched yes', 0,
      'old\tattic\tproduction\tnone\twatched\tconsole=confirm\tagent=observe\tssh=blocked\tpolicy=-\n'),
     ('type box-b test', 0, 'ok\n'),
@@ -118,6 +119,8 @@ ROWS = [
      '[{"hardware_boards": ["lab"], "kanban_boards": ["k1", "k2"], "name": "ops", "profiles": ["coder", "writer"]}]\n'),
     ('team rm ops', 0, 'removed team ops\n'),
     ('team rm ops', 1, '', "hw: unknown team 'ops'\n"),
+    ('agent install box-a', 1, '', 'hw: not confirmed; nothing changed\n', 'n',
+     'install the agent on box-a? It is copied there over ssh and runs as that login. [y/N]: '),
     ('agent install box-a --yes --unit background', 0, 'installed box-a: 0.3.0 (background, run as u)\n'),
     ('agent install box-a', 1,
      ENDS,
@@ -325,6 +328,12 @@ class Commands(Base):
             if line.startswith("agent install") and rc == 0:  # what a real install leaves in the record
                 self.inv.set_agent("box-a", {"state": "installed", "version": "0.3.0"})
                 self.inv.set_contact("box-a", "connected", operator=True)
+
+    def test_an_empty_inventory_says_how_to_add_a_machine(self):
+        self.inv.save([])
+        rc, out, err = self.run_hw("list")
+        self.assertEqual((rc, out), (0, ""))
+        self.assertIn("hw add <machine> <board> ssh", err)
 
     def test_the_rows_use_every_command_and_every_option_shown_in_help(self):
         used = {}

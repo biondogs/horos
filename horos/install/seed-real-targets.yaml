@@ -1,24 +1,24 @@
-# Real-target seed for the R1 final proof. Machines are records only; contact is the only thing that lets anything be
-# checked. ssh_alias must be a literal Host in the gateway's $HOME/.ssh/config (see ssh-config.example).
+# Example of real machines to import with `hermes hw import`. Machines are records only; contact is the only thing that lets
+# anything be checked. ssh_alias must be a literal Host in the gateway's $HOME/.ssh/config (see ssh-config.example).
 records:
-  - machine: twin-horos-testbox        # disposable, running -> up
-    board: synthetic-board
+  - machine: web-01          # checked on a schedule
+    board: web
     access: ssh
-    type: test
+    type: production
     contact: watched
     console:
       kinds: [ssh]
-      ssh_alias: twin-horos-testbox
-  - machine: horos-stopped-box         # a STOPPED container -> down
-    board: synthetic-board
+      ssh_alias: web-01
+  - machine: build-01        # checked only when you click Check now
+    board: ci
     access: ssh
     type: test
-    contact: watched
+    contact: on-request
     console:
       kinds: [ssh]
-      ssh_alias: horos-stopped-box
-  - machine: horos-unmonitored         # never contacted -> not-monitored
-    board: synthetic-board
+      ssh_alias: build-01
+  - machine: nas-01          # never contacted
+    board: storage
     access: none
-    type: test
+    type: production
     contact: never

@@ -5,7 +5,39 @@ Plugin id `horos`, version from `plugin.yaml`. Placeholders: `GW` = the gateway 
 Plugin paths are relative to `horos/` in the checkout or `HH/plugins/horos/` after installation.
 Nothing here is required beyond step 1-3; steps 4-6 are optional.
 
-**Needs Hermes 1.1.1 or newer** (`hermes --version`): Horos 2.4.0 is built on the Python SDK that comes with it.
+**Needs Hermes 1.1.1 or newer** (`hermes --version`): Horos 2.4 is built on the Python SDK that comes with it.
+
+## Quick start: your first machine
+Everything here runs as the user that runs the gateway. `web-01` stands for your machine, `ops` for the login on it.
+1. **Install Horos** and restart the gateway: `hermes plugins install horos` (not in your catalog? See step 1 below).
+2. **Let the gateway reach the machine.** Add it to `~/.ssh/config` (more in `ssh-config.example`):
+   ```
+   Host web-01
+     HostName <address of the machine>
+     User ops
+     IdentityFile <absolute path of the key>
+   ```
+   Then run `ssh web-01 hostname` once and accept the machine's key. It must work without a password.
+3. **Build the helper** that runs on the machines, on any computer with Docker, and copy its three files to the gateway:
+   ```
+   git clone https://github.com/biondogs/horos && cd horos
+   e2e/build_agentd_linux.sh --test /tmp/horos-agentd
+   mkdir -p <HERMES_HOME>/plugin-data/horos/agentd
+   cp /tmp/horos-agentd/PINNED.json /tmp/horos-agentd/horos-agentd-*-musl <HERMES_HOME>/plugin-data/horos/agentd/
+   ```
+   The sha256 values in `PINNED.json` must be the ones the release names.
+4. **Add the machine and connect it.** The type decides what agents may do there: `dev` allows commands and changes,
+   `production` only reading.
+   ```
+   hermes hw add web-01 lab ssh --type dev
+   hermes hw console web-01 --kind ssh --ssh-alias web-01
+   hermes hw agent install web-01
+   hermes hw list
+   ```
+   `hw list` now shows `connected`. Ask an agent in a new chat: "Run hostname on web-01 with Horos."
+5. **Turn the page on** (optional): Hermes Market -> Installed -> the Horos switch, then **Horos** in the sidebar.
+
+`hermes hw agent uninstall web-01` takes the helper off the machine again.
 
 ## 0. Before you start
 Record the gateway's home split (the health check reads `$HOME/.ssh/config` of the gateway process, not the passwd home):
@@ -15,8 +47,9 @@ docker exec GW sh -c 'echo HOME=$HOME; echo HERMES_HOME=$HERMES_HOME; id -u; get
 (Without a container, run the same commands as the gateway user.)
 
 ## 1. Install the plugin files
-**With Hermes.** As the gateway user, with the full commit of the release you want (each
-[release](https://github.com/biondogs/horos/releases) names its commit):
+**With Hermes.** As the gateway user, from the Hermes plugin catalog: `hermes plugins install horos`. Later versions come with
+`hermes plugins update horos`. Outside the catalog, or for one exact release, with its full commit (each
+[release](https://github.com/biondogs/horos/releases) names it):
 ```
 hermes plugins install --force --ref <commit> --enable biondogs/horos/horos
 ```
@@ -58,7 +91,7 @@ and the `hw_*` tools, `hw` CLI and bundled skill load from this.
 
 **Desktop half (opt-in).** On the stock webapp the plugin's `desktop/` half is copied to
 `HH/desktop-plugins/horos/` and loads disabled (stock default). Enable it with ONE deliberate switch in
-Capabilities -> Plugins (the Horos row), then reload desktop plugins. Until then the sidebar entry and
+Hermes Market -> Installed (the Horos switch), then reload desktop plugins. Until then the sidebar entry and
 `/horos` route do not appear. The decision is stored per browser origin (localStorage), by Hermes design. No
 standalone copy of `desktop/plugin.js` is needed or supported.
 
@@ -350,13 +383,13 @@ single-use nonce) and the CLI above.
 - Process evidence the shipped runner was used: `ps -eo args | grep "[s]sh -F"` while a check runs.
 
 ## Upgrade
-Repeat step 1 with the new commit, then restart the gateway. With Hermes, the same `hermes plugins install --force --ref`
-command replaces the copy and leaves it enabled. Staged, 1a moves the running copy to `HH/plugin-backups/` and 1b-1c install and
+Repeat step 1, then restart the gateway. From the catalog that is `hermes plugins update horos`. Outside it, the same
+`hermes plugins install --force --ref` command with the new commit replaces the copy and leaves it enabled. Staged, 1a moves the running copy to `HH/plugin-backups/` and 1b-1c install and
 verify the new one. Inventory, `health.json` and `console-audit.jsonl` live in the plugin data dir
 and are untouched. The desktop-half switch persists in the browser; reload desktop plugins after the restart.
 
-**From 2.3.0 or older to 2.4.0:**
-- Update Hermes to 1.1.1 or newer first; Horos 2.4.0 does not load on an older one.
+**From 2.3.0 or older to 2.4:**
+- Update Hermes to 1.1.1 or newer first; Horos 2.4 does not load on an older one.
 - Machines on `horos-agentd` 0.3.0 need no update. `hermes hw agent status <machine>` shows the version.
 - Restart at a quiet moment: the finish message of a long command that still runs is lost (the command and its handle stay).
 - `hw agent` takes its options after the action: `hw agent status box-a --yes`, not `hw agent --yes status box-a`.
@@ -374,5 +407,5 @@ hermes plugins disable horos
 docker exec GW sh -c "rm -rf HH/plugins/horos && mv HH/plugin-backups/horos.bak-<tag> HH/plugins/horos"
 ```
 then restart the gateway. If 1a printed `NOTHING-TO-BACK` there is no backup: just remove `HH/plugins/horos`.
-To drop only the desktop half, disable it in Capabilities -> Plugins; the dashboard page and inventory are untouched.
+To drop only the desktop half, switch it off in Hermes Market -> Installed; the dashboard page and inventory are untouched.
 If you ran step 4, `docker compose -f deploy/monitoring/docker-compose.yml down` removes it (add `-v` to drop the data volumes).

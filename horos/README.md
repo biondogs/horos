@@ -37,6 +37,8 @@ source repository root, not part of the install.
   `hermes config set`. Background work: the health scheduler, one bridge per connected machine, ssh-cert auto-renewal.
 - **Secrets.** Horos stores vault reference names only, never values. The vault session (`BW_SESSION`) is its
   `bw_session` secret setting, read through Hermes' secret route.
+- **In your chats.** When a command that an agent started on a machine outlasts the call, Horos posts one message to that session
+  when it ends: machine, exit code, duration and handle, never output. Only if you set `allow_gateway_injection` (see *Long commands*).
 - **Agents.** Hermes agents act on machines only through the `hw_*` tools and the level's policy, or through a bound
   terminal; the ssh guard refuses an agent's own ssh to an inventory machine unless you allow it for that machine
   (`hw ssh <machine> allow`, default blocked). Every refusal is audited, and so is every call that setting lets through.
@@ -320,7 +322,7 @@ Reconnect timers use `ctx.setTimeout`, and every pane socket is closed in `ctx.o
   Console button with the reason beside it and a banner (`data-testid="horos-unsupported"`). A missing backend
   shows `horos-error` and no button.
 - **Opt-in:** a unified-package desktop half loads disabled (stock default); enable it deliberately in
-  Capabilities -> Plugins (the Horos row) before the sidebar entry and `/horos` route appear. The decision is
+  Hermes Market -> Installed (the Horos switch) before the sidebar entry and `/horos` route appear. The decision is
   stored per browser origin (localStorage), by Hermes design; see `PC-013-stock-surface-findings.md` and
   `upstream/plugins-tab-chain-desktop-half.patch` (the stock fix, not ours to ship). Steps: `install/INSTALL.md`.
 - Tests: `tests/test_desktop.py` (+ `tests/harness/desktop_probe.js`). Real-webapp proof is a separate step.
