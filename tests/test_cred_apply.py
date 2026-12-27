@@ -1045,6 +1045,27 @@ class CR49MutexCrashResume(LiveBase):
             self.recover("rollback")
         self.assertEqual(cm.exception.reason, "not_interrupted")
 
+    def test_a_rotation_over_an_unfinished_one_does_not_hide_it(self):
+        self.machine("m1")
+        self.cred()
+        with self.assertRaises(KeyboardInterrupt):
+            self.apply(hook=fail_at(5, exc=KeyboardInterrupt))
+        stale = self.view()
+        for state, reason in (("retired", "retired"), ("failed:rollback", "unfinished")):
+            self.inv.cred_edit("m1", "login-key", {"state": state})
+            with self.assertRaises(credentials.ApplyRefused) as cm:
+                self.apply()
+            self.assertEqual(cm.exception.reason, reason)
+            rec, cred, others = stale  # read while it still looked free to rotate
+            cred = {**cred, "state": "active"}
+            plan = credentials.issue_plan(rec, cred, OP, audit=self.audit, plans_dir=self.root / "data" / "plans", others=others)
+            with self.assertRaises(credentials.ApplyRefused) as cm:
+                credentials.apply(rec, cred, OP, plan, self.env(), others=others)
+            self.assertEqual(cm.exception.reason, reason)
+        self.assertEqual(len(self.events("cred_apply_start")), 1)
+        self.assertEqual(self.recover("rollback")["outcome"], "rolled_back")
+        self.assert_unchanged()
+
     def test_one_retired_during_an_interrupted_rotation_can_be_finished(self):
         self.machine("m1")
         self.cred()

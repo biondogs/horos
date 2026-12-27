@@ -617,7 +617,7 @@ async def cred_apply(entity_id: str, cid: str, body: CredApplyBody, request: Req
 # spec 6.3 refusal tokens (403); preflight findings and transport refusals are 409
 _GATE_TOKENS = frozenset(("not_operator", "not_bindable", "frozen", "contact_never", "restricted",
                           "preflight_not_green", "vault_locked", "vault_unreachable", "vault_not_configured",
-                          "vault_error", "plan_stale", "apply_running"))
+                          "vault_error", "plan_stale", "apply_running", "retired", "unfinished"))
 
 
 @router.post("/machines/{entity_id}/credentials/{cid}/issue")

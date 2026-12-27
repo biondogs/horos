@@ -661,7 +661,7 @@ class Levels(Base):
         self.inv.add("w3", "b", "ssh", type="dev")
         for state in ("installing", "installed"):  # installed: connected a moment later
             self.inv.set_agent("w3", {"state": state})
-            with self.assertRaisesRegex(HorosError, "being installed"):
+            with self.assertRaisesRegex(HorosError, "uninstall it before"):
                 self.inv.set_type("w3", "restricted", operator=True)
         self.assertEqual(self.inv.get("w3")["type"], "dev")
         self.inv.set_agent("w3", None)

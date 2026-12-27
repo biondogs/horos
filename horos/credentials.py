@@ -27,6 +27,7 @@ from .store import CONTACTS, HorosError
 
 KINDS = ("ssh-key", "ssh-cert", "password", "token")
 STATES = ("active", "rotating", "failed", "failed:revoke", "failed:rollback", "failed:finish", "retired")
+STATE_REFUSALS = {"rotating": "apply_running", "retired": "retired"}  # any other but active: "unfinished"
 FAILED_STATES = ("failed", "failed:revoke", "failed:rollback", "failed:finish")  # spec 8.4 matrix
 SSH_KINDS = ("ssh-key", "ssh-cert")
 CRED_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")  # spec 3.1
@@ -268,8 +269,9 @@ def gates(rec, cred, actor, *, others=(), vault="ready", plan=None, now=None, pr
     if plan is not None and ((time.time() if now is None else now) >= plan["expires_at"]
                              or plan["revision"] != revision(rec, cred)):
         return refuse("plan_stale")
-    if cred.get("state") == "rotating":  # the per-credential mutex
-        return refuse("apply_running")
+    state = cred.get("state", "active")
+    if state != "active":
+        return refuse(STATE_REFUSALS.get(state, "unfinished"))
     return {"allowed": True, "reason": None, "confirm": "typed_id" if gated else "yes"}
 
 
@@ -566,7 +568,12 @@ class _Run:
             self.pre[machine] = listing["sha256"]
 
     def start(self, expect_state):
-        """Step 1 tail: the fsynced cred_apply_start (fail closed), then the rotating mutex."""
+        """Step 1 tail: the fsynced cred_apply_start (fail closed), then the rotating mutex. Refused before that line when
+        the credential is in another state by now: an empty rotation in the trail would hide the unfinished one."""
+        stored = next((c for c in self.env.inventory.get(self.owner).get("credentials") or [] if c.get("id") == self.cid), {})
+        state = stored.get("state", "active")
+        if state not in expect_state:
+            self.refuse(STATE_REFUSALS.get(state, "unfinished"))
         try:
             self.env.audit.write("cred_apply_start", plan_id=self.plan_id, machine=self.owner, cred=self.cid,
                                  machines=[m["machine"] for m in self.machines], old_fp=self.old_fp,

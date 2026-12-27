@@ -45,7 +45,7 @@ the operator allows it for that machine (off by default; no agent tool can chang
   - `console.py:100` (`ssh_dir_access`): reads the gateway's ssh config to list Host aliases for the Console.
   - `skills/.../SKILL.md:76` (`ssh_dir_access`): the skill tells the agent those paths are refused.
 - Private core imports (rule 9): none. Everything comes from `hermes_sdk` or from modules listed in `plugin_api.json`.
-- Tests: 991 unit tests run, 10 skipped, none fails. 98 daemon tests pass on Linux. Real-Hermes e2e (smoke, parity),
+- Tests: 992 unit tests run, 10 skipped, none fails. 98 daemon tests pass on Linux. Real-Hermes e2e (smoke, parity),
   on Hermes 1.1.1: 25 pass, 0 fail, 0 skipped.
 
 ## Screenshots

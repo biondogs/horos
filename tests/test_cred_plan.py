@@ -137,6 +137,9 @@ class CR21Gates(Base):
         self.setup_cred(type="staging", contact="on-request")
         self.inv.cred_edit("m1", "login-key", {"state": "rotating"})
         self.assertEqual(self.gate()["reason"], "apply_running")
+        for state, reason in (("retired", "retired"), ("failed", "unfinished"), ("failed:rollback", "unfinished")):
+            self.inv.cred_edit("m1", "login-key", {"state": state})
+            self.assertEqual(self.gate()["reason"], reason)
 
     def test_non_operator_and_unbindable_plan_are_refused(self):
         self.setup_cred(type="staging", contact="on-request")

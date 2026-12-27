@@ -437,7 +437,7 @@ class Inventory:
             if effective_contact(rec) == CONNECTED:  # ...and must not silently leave connected (5.1)
                 raise HorosError("connected machine: decommission the agent before making it restricted")
             if (rec.get("agent") or {}).get("state") in ("installing", *AGENT_LIVE):  # it will be connected in a moment
-                raise HorosError("the agent is being installed: wait for it, or uninstall it, before making it restricted")
+                raise HorosError("the machine has an agent or is getting one: uninstall it before making it restricted")
             rec["contact"], rec["watched"] = "never", False
         old = agent_ssh_of(rec)
         if type == RESTRICTED:
