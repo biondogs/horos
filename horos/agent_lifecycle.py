@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Callable
 
 from . import agent_pins
-from .agent import GATEWAY, AgentError, RpcFailure, access_refusal, bridge_argv, handshake, spawn_bridge, ssh_argv
+from .agent import (GATEWAY, AgentError, BridgeEnv, Pool, RpcFailure, access_refusal, bridge_argv, handshake, spawn_bridge,
+                    ssh_argv)
 from .agent_policy import preset_for
 from .console import Audit, AuditError, spawn_env, ssh_config_aliases
 from .health import SshRunner
@@ -168,7 +169,8 @@ class Lifecycle:
         machine, alias = rec["machine"], rec["console"]["ssh_alias"]
         prior = rec.get("agent") or {}
         self.inv.set_agent(machine, {"state": "installing", "last_error": ""})
-        stage = {"dir": None, "installed": None, "linger_enabled": False, "unit": None, "kept": None}
+        stage = {"dir": None, "installed": None, "linger_enabled": False, "unit": None, "kept": None,
+                 "policy": prior.get("policy")}  # policy: what the machine's helper has
         try:
             fields = self._steps(rec, alias, unit, stage)
         except (AgentError, HorosError, OSError, KeyError) as exc:
@@ -178,9 +180,10 @@ class Lifecycle:
             raise LifecycleError(self._failed(event, rec, prior, stage, reason)) from exc
         if prior.get("bin"):
             self._quiet(alias, f"rm -rf {self._keep_dir(rec)}")
-        self.inv.set_agent(machine, fields)
+        self.inv.set_agent(machine, fields, keep=("policy",))
         if rec["contact"] != CONNECTED:
             self.inv.set_contact(machine, CONNECTED, operator=True)
+        self._settle(machine, stage)
         self._audit(event, rec, ok=True, version=fields["version"], unit=fields["unit"], run_as=fields["run_as"],
                     linger_enabled=stage["linger_enabled"])
         return {**self.inv.get(machine)["agent"], "linger_enabled": stage["linger_enabled"]}
@@ -211,11 +214,26 @@ class Lifecycle:
         stage["linger_enabled"] = bool(done.get("linger_enabled"))  # a 0.1.0 daemon does not say
         if done.get("sha256") != art.sha256:
             raise LifecycleError("install reported a different binary than the pinned one")
-        policy = (rec.get("agent") or {}).get("policy") or preset_for(rec)  # upgrades keep the operator's edits
+        policy = stage["policy"] = self._policy(rec["machine"])
         self._heartbeat(done["bin"], alias, art.sha256, policy)
         return {"state": "installed", "version": done["version"], "sha256": art.sha256, "target": art.target,
                 "bin": done["bin"], "unit": done["unit_kind"], "run_as": report["user"], "last_error": "",
                 "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "policy": policy}
+
+    def _policy(self, machine) -> dict:
+        """The machine's policy as it is now: the operator may save another one at any time."""
+        rec = self.inv.get(machine)
+        return (rec.get("agent") or {}).get("policy") or preset_for(rec)
+
+    def _settle(self, machine, stage):
+        """A policy saved while the helper was being replaced was only stored: put it in force."""
+        if self._policy(machine) == stage["policy"]:
+            return
+        env = BridgeEnv(self.env.cfg, self.env.aliases, spawn=self.env.spawn)
+        try:
+            Pool(env, self.inv.get).open(self.inv.get(machine), "upgrade").close()
+        except (AgentError, HorosError, OSError) as exc:
+            log.warning("horos agent: %s gets the policy saved meanwhile with its next connection: %s", machine, exc)
 
     def _keep_dir(self, rec):
         """Where an upgrade keeps the old binary until the new one has answered; per machine, as homes can be shared."""
@@ -240,6 +258,8 @@ class Lifecycle:
             script = f"rm -f {stage['dir']}/horos-agentd.part; rmdir {stage['dir']} {AGENTD_REL} .horos 2>/dev/null; true"
             self._quiet(alias, f"rm -rf {stage['kept']}; {script}" if stage["kept"] else script)
         self.inv.set_agent(rec["machine"], {"state": prior["state"] if live else "failed", "last_error": error, **fields})
+        if live:
+            self._settle(rec["machine"], stage)
         self._audit(event, rec, ok=False, error=error)
         return error
 
@@ -255,7 +275,8 @@ class Lifecycle:
             raise LifecycleError(_tail(moved.stderr))
         stage["installed"] = prior["bin"]
         self._json_step(alias, [part, "install", "--json", "--unit", prior["unit"]], INSTALL_S)
-        self._heartbeat(prior["bin"], alias, prior["sha256"], prior.get("policy") or preset_for(rec))
+        stage["policy"] = self._policy(rec["machine"])
+        self._heartbeat(prior["bin"], alias, prior["sha256"], stage["policy"])
 
     # -- uninstall / retire -----------------------------------------------------
     def uninstall(self, machine, force_forget=False):

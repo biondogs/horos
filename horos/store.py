@@ -538,9 +538,9 @@ class Inventory:
         return effective(rec)
 
     @_mutator
-    def set_agent(self, machine, fields):
-        """Horos-written agent block (5.2): merge ``fields`` (lifecycle, handshake failures, policy edits);
-        ``None`` removes the block. Frozen does not stop this bookkeeping; it stops the lifecycle that calls it."""
+    def set_agent(self, machine, fields, keep=()):
+        """Horos-written agent block (5.2): merge ``fields`` (lifecycle, handshake failures, policy edits), but leave those
+        named in ``keep`` as they are when the block has them; ``None`` removes the block. Frozen does not stop this bookkeeping; it stops the lifecycle that calls it."""
         records = self.load()
         rec = self._find(records, machine)
         if fields is None:
@@ -553,7 +553,8 @@ class Inventory:
                 _check(fields["state"], AGENT_STATES, "agent.state")
             if fields.get("bin") is not None and not (isinstance(fields["bin"], str) and BIN_RE.fullmatch(fields["bin"])):
                 raise HorosError(f"agent.bin must match {BIN_RE.pattern}")
-            rec["agent"] = {**{"state": "none"}, **(rec.get("agent") or {}), **fields}
+            old = rec.get("agent") or {}
+            rec["agent"] = {**{"state": "none"}, **old, **fields, **{k: old[k] for k in keep if old.get(k)}}
         self.save(records)
         return effective(rec)
 

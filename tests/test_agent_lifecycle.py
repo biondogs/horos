@@ -18,7 +18,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from horos import agent, agent_lifecycle as lc  # noqa: E402
+from horos import agent, agent_lifecycle as lc, cli  # noqa: E402
+from horos.agent_policy import policy_sha256  # noqa: E402
 from horos.console import Audit  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
 from tests import gated_app  # noqa: E402
@@ -35,6 +36,7 @@ def _free_port():
 # Per process, so parallel test runs (other checkouts, CI shards) never share or remove each other's fixture.
 NAME, PORT = "dev-horos-sshd-lc-%d" % os.getpid(), _free_port()
 FAKE = (FIX / "fake-agentd").read_bytes()
+SILENT = FAKE.replace(b'if os.path.exists(os.path.join(HOME, ".horos-fake-nohb")):', b"if True:")  # never answers
 OUT = None
 REAL_BIN = os.environ.get("HOROS_E2E_AGENTD_BIN", "")  # an x86_64-linux build (e2e/build_agentd_linux.sh)
 ALIASES = {"horos-tester": ("tester", ""), "horos-sudoer": ("sudoer", ""), "horos-plain": ("plain", ""),
@@ -424,9 +426,8 @@ class LateUpgradeFailure(Live):
         self.life.install("box")
         self.old = self.inv.get("box")["agent"]
         self.before = self.listing()
-        silent = FAKE.replace(b'if os.path.exists(os.path.join(HOME, ".horos-fake-nohb")):', b"if True:")
-        self.assertNotEqual(silent, FAKE)
-        self.pin(silent, "0.2.0")
+        self.assertNotEqual(SILENT, FAKE)
+        self.pin(SILENT, "0.2.0")
         self.env = dataclasses.replace(self.env, heartbeat_s=2)
         self.life = lc.Lifecycle(self.inv, self.env)
 
@@ -461,6 +462,100 @@ class LateUpgradeFailure(Live):
         self.pin(FAKE, "0.1.0")
         self.life.install("box")
         self.assertEqual(self.listing(), self.before)
+
+
+class PolicyEditedMeanwhile(Live):
+    """The operator saves another policy while a helper is installed or upgraded: that one is kept, and is in force."""
+
+    def setUp(self):
+        super().setUp()
+        self.machine()
+        self.linger()
+        self.edits, self.sent_since = [], []
+
+    def edit(self):
+        if not self.edits:
+            self.edits.append(cli.agent_policy_set(self.inv, "box", self.env, preset="observe")["policy"])
+
+    def life_edited_after(self, step):
+        """Edited right after the first ssh step whose argv has ``step``, or after the new helper's first answer."""
+        def ssh(argv, data=None, timeout=60):
+            out = self.ssh(argv, data, timeout)
+            if step in argv:
+                self.edit()
+            return out
+
+        def answered(argv):
+            conn = spawn(argv)
+            call = conn.call
+
+            def edited(method, *args, **kw):
+                if method == "sys.hello" and self.edits:
+                    self.sent_since.append(args[0]["policy_sha256"])
+                reply = call(method, *args, **kw)
+                if method == step:
+                    self.edit()
+                return reply
+            conn.call = edited
+            return conn
+        return lc.Lifecycle(self.inv, dataclasses.replace(self.env, ssh=ssh, spawn=answered))
+
+    def assertInForce(self):
+        block = self.inv.get("box")["agent"]
+        self.assertEqual(block["policy"]["preset"], "observe")
+        self.assertEqual(set(self.sent_since), {policy_sha256(self.edits[0])}, "the old policy was sent once more")
+        conn = spawn(agent.bridge_argv(self.env.cfg, "horos-tester", block["bin"]))
+        self.addCleanup(conn.close)
+        hello = {"protocol": agent.PROTOCOL, "client": "test", "want_sha256": block["sha256"], "policy_sha256": ""}
+        self.assertEqual(conn.call("sys.hello", hello, caller=agent.GATEWAY).result["policy_sha256"],
+                         policy_sha256(self.edits[0]), "the machine enforces another policy")
+
+    def test_during_an_upgrade(self):
+        for n, step in enumerate(("self-test", "install", "stats.current")):
+            with self.subTest(after=step):
+                self.edits.clear()
+                self.sent_since.clear()
+                reset_remote()
+                self.linger()
+                self.pin(FAKE, "0.1.0")
+                self.inv.set_agent("box", None) if n else None
+                self.life.install("box")
+                self.pin(FAKE + b"# v2\n", "0.2.0")
+                self.life_edited_after(step).upgrade("box")
+                self.assertInForce()
+
+    def test_during_the_first_install(self):
+        for step in ("uname", "stats.current"):
+            with self.subTest(after=step):
+                self.edits.clear()
+                self.sent_since.clear()
+                reset_remote()
+                self.linger()
+                self.inv.set_agent("box", None)
+                self.life_edited_after(step).install("box")
+                self.assertInForce()
+
+    def test_during_an_upgrade_that_fails(self):
+        for payload, step, said in ((FAKE + b"# v2\n", "uname", "upload failed"), (SILENT, "install", "previous helper is back")):
+            with self.subTest(said=said):
+                self.edits.clear()
+                self.sent_since.clear()
+                reset_remote()
+                self.linger()
+                self.pin(FAKE, "0.1.0")
+                self.inv.set_agent("box", None)
+                self.life.install("box")
+                self.pin(payload, "0.2.0")
+                life = self.life_edited_after(step)
+                if said == "upload failed":
+                    ssh = life.env.ssh
+                    life.env = dataclasses.replace(life.env, ssh=lambda argv, data=None, timeout=60: subprocess.CompletedProcess(
+                        argv, 1, b"", b"disk full") if data else ssh(argv, data, timeout))
+                else:
+                    life.env = dataclasses.replace(life.env, heartbeat_s=2)
+                with self.assertRaisesRegex(lc.LifecycleError, said):
+                    life.upgrade("box")
+                self.assertInForce()
 
 
 if __name__ == "__main__":
