@@ -143,14 +143,14 @@ def _env(**extra):
     return child_env(extra=extra)
 
 
-def read_subject(path):
+def read_subject(path, what="ca.pubkey"):
     """The public key to certify: one line, a plain public key (never a private key)."""
     try:
         line = Path(path).expanduser().read_text().strip()
     except OSError:
-        raise HorosError("ca.pubkey is not readable") from None
+        raise HorosError(f"{what} is not readable") from None
     if "\n" in line or not PUB_LINE_RE.match(line):
-        raise HorosError("ca.pubkey is not a single public key line")
+        raise HorosError(f"{what} is not a single public key line")
     return " ".join(line.split()[:2])
 
 
@@ -290,6 +290,20 @@ def _fingerprint(subject, proc):
     return found.group(0)
 
 
+def cert_path(certs_dir, rec, cred, host=False) -> Path:
+    """Named after the machine too: two machines may use one credential id."""
+    return Path(certs_dir) / f"{rec['id']}-{cred['id']}{'-host' if host else ''}.cert"
+
+
+def configured(rec, cred, new) -> dict:
+    """``new`` ca settings on top of the stored ones, refused when a certificate could not be issued with them."""
+    ca = {**(cred.get("ca") or {}), **new}
+    read_subject(ca_config(rec, {**cred, "ca": ca})["pubkey"])
+    if ca.get("host_certs") is True:
+        ca_config(rec, {**cred, "ca": ca}, host=True)
+    return ca
+
+
 def issue(rec, cred, actor, *, resolver, inv, audit, certs_dir, host=False, plan=None, clock=time.time, proc=subprocess):
     """Spec 7.3: gates, sign with the configured signer, verify the certificate, store it (0644), persist the serial
     and ``expires``, write ``cred_issue``. -> the public result. Raises ``Refused`` (gate) or ``HorosError``."""
@@ -317,7 +331,7 @@ def issue(rec, cred, actor, *, resolver, inv, audit, certs_dir, host=False, plan
         raise HorosError(f"{rec['machine']!r} was frozen while its certificate was signed")
     if now.get("state") != cred.get("state") or ca_config(rec_now, now, host) != cfg:
         raise HorosError("the credential was changed while its certificate was signed: issue it again")
-    path = Path(certs_dir) / (f"{cred['id']}-host.cert" if host else f"{cred['id']}.cert")
+    path = cert_path(certs_dir, rec, cred, host)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(info["line"] + "\n")
@@ -411,7 +425,7 @@ def ca_check(rec, cred, *, resolver, certs_dir, probe=None, proc=subprocess):
         pub = ca_public_line(cred, resolver, proc)
     except HorosError as exc:
         pub = f"(unavailable: {exc})"
-    path = Path(certs_dir) / f"{cred['id']}.cert"
+    path = cert_path(certs_dir, rec, cred)
     if probe is None:
         trust = "not run (no agent or ssh transport)"
     else:

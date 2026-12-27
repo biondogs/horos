@@ -305,6 +305,16 @@ class Tests(Base):
         cfg = horos.configure(self._hermes_ctx(wrong).get_config)
         self.assertEqual(cfg, horos._CFG)
 
+    def test_a_system_wide_service_is_off_until_the_operator_turns_it_on(self):
+        from horos import agent_lifecycle, settings
+        entry = lambda **s: {"plugins": {"entries": {"horos": {"settings": s}}}}  # noqa: E731
+        for config, want in (({}, False), (entry(), False), (entry(system_service="yes"), False),
+                             (entry(system_service=False), False), (entry(system_service=True), True)):
+            with self.subTest(config=config), mock.patch.object(settings.host, "config", return_value=config):
+                self.assertIs(agent_lifecycle.make_env({}, data=self.tmp, home=self.tmp).system_service, want)
+        with mock.patch.object(settings.host, "config", side_effect=OSError):
+            self.assertIs(settings.system_service(), False)
+
     def test_defaults_are_neutral(self):
         self.assertEqual(horos._CFG, {"inventory_path": "", "discovery": False, "notify_target": "", "ssh_guard": True,
                                           "terminal_machine": ""})  # the guard contacts nothing; no machine is bound

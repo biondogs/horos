@@ -103,6 +103,16 @@ for _action in ("resume", "rollback"):
 _command("hw cred issue", "issue a short-lived ssh certificate (ssh-cert, spec 7.3)",
          MACHINE, ID, Arg("--yes", flag=True),
          Arg("--host", "a host certificate (only when ca.host_certs is set)", flag=True))
+_command("hw cred ca", "turn on or change how an ssh-cert credential is signed (optional; changes nothing on the machine)",
+         MACHINE, ID, Arg("--signer", "vault: the CA key is the credential's vault note; command: your own signer",
+                          choices=("vault", "command")),
+         Arg("--pubkey", "public key file of the gateway identity to certify"),
+         Arg("--principal", "a login name the certificate is for (repeatable; default: the credential's login user)", repeat=True),
+         Arg("--validity", "how long a certificate lasts, 24h at most (default 8h)"),
+         Arg("--sign-with", "the signer command line (only with --signer command)"),
+         Arg("--ca-public-key", "public key file of the CA (only with --signer command)"),
+         Arg("--auto-renew", "renew it before it expires (never on production or restricted machines)", choices=("on", "off")),
+         Arg("--host-certs", "also allow host certificates (issue --host)", choices=("on", "off")))
 _command("hw cred ca-check", "print the operator CA checklist (read-only, spec 7.5)",
          MACHINE, Arg("--id", "one ssh-cert credential (default: all of the machine's)"))
 

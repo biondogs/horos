@@ -25,7 +25,8 @@ source repository root, not part of the install.
 - **On your machines.** `hw agent install` (and setting contact to connected on the page; you confirm first) copies the
   `horos-agentd` binary you pinned to `~/.horos/agentd/` on the machine and starts it: as a systemd unit where the login
   may set one up (it may turn linger on for that login, and says so), otherwise in the background, started again whenever
-  Horos connects and it is not running. Neither sudo nor linger is required. Uninstall removes all of it, except linger it
+  Horos connects and it is not running. Neither sudo nor linger is required, and sudo is used only for the optional
+  system-wide service. Uninstall removes all of it, except empty `~/.config/systemd/user` folders it had to create, linger it
   turned on and, on a shared home, the files other machines still need. Credential rotation (you confirm each plan) changes
   the login user's SSH key list and installs issued certificates on the machine, through that agent.
 - **On the gateway.** It reads the gateway's ssh config (Host aliases) and the keys ssh uses; it writes its own data
@@ -204,6 +205,7 @@ plugins:
 | `health_interval_s` | `300`; `0` turns the scheduler off; values below `30` are raised to `30` |
 | `notify_target` | empty — nothing is ever sent; when set, `hw report --notify` POSTs the report to this URL |
 | `ssh_guard` | `true` — Hermes' `terminal` and `execute_code` calls that would ssh, scp, sftp or rsync to an inventory machine are refused, unless the machine's `agent_ssh` is `allowed` (see *SSH guard* below); `false` turns the whole guard off |
+| `system_service` | `false` — an agent install never uses sudo by itself. `true` lets it set up a system-wide service where a login has passwordless sudo and cannot run its own service. For one machine only: `hw agent install <machine> --unit system` |
 | `terminal_machine` | empty — with `terminal.backend: horos` in this profile's config, the inventory machine its terminal lives on (see *Terminal backend* below) |
 | `console.idle_timeout_s` | `900`; config may only lower it |
 | `console.max_session_s` | `14400`; config may only lower it |
@@ -507,7 +509,7 @@ use a signed-in browser session for operator actions. The CLI examples omit the 
 | bound agents | `hw bindings`, `hw bind <profile> <machine>`, `hw unbind <profile>` | Bind a profile; Unbind beside each bound name (`GET /bindings`, `PUT`/`DELETE .../bindings/<profile>`) |
 | plugin settings | `hermes config set plugins.entries.horos.settings.<key> ...` | Hermes Desktop Settings -> Plugins |
 | interrupted rotation | `hw cred resume <machine> <id>`, `hw cred rollback <machine> <id>` | CLI-only |
-| CA checklist | `hw cred ca-check <machine>` | CLI-only |
+| ssh certificates (optional) | `hw cred ca <machine> <id> ...`, `hw cred ca-check <machine>` | CLI-only |
 | seed import | `hw import <file>` | CLI-only |
 | contact migration | `hw migrate-contact [--write]` | CLI-only |
 | discovery | `hw discover` | CLI-only |
@@ -521,8 +523,9 @@ sha pinning, bridge argv, access checks, connection pool, policy presets per lev
 pre-check. Both are stdlib only.
 
 How it runs on the machine (`--unit auto`, the first that really starts): a systemd **user** unit when linger is on or the
-login may turn it on, else a **system** unit when `sudo -n` works, else in the **background** without systemd. An upgrade
-keeps the way a machine runs now. In background mode:
+login may turn it on, else in the **background** without systemd. A **system** unit, which needs passwordless sudo, is
+optional: the setting `system_service`, or `--unit system` for one machine. An upgrade keeps the way a machine runs now. In
+background mode:
 - after a reboot or a crash the daemon starts at the next Horos connection, not at boot;
 - there are no stats for the time it was not running;
 - on a machine with `KillUserProcesses=yes` in `logind.conf` it is stopped at logout, along with any background jobs it

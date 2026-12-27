@@ -56,11 +56,14 @@ class LifecycleEnv:
     ssh: Callable = run_ssh
     spawn: Callable = spawn_bridge
     heartbeat_s: float = 30.0
+    system_service: bool = False  # may unit "auto" become a system-wide service?
 
 
 def make_env(who: dict, data=None, home=None, **over) -> LifecycleEnv:
     """The operator's ssh config (the one the health runner checks), the plugin data dir, the console audit."""
+    from . import settings
     data = Path(data) if data else data_dir()
+    over.setdefault("system_service", settings.system_service())
     cfg = SshRunner(home).config_file()
     aliases = frozenset(ssh_config_aliases(cfg.parent.parent))
     return LifecycleEnv(str(cfg), aliases, data / "agentd", Audit(data / "console-audit.jsonl"), who, **over)
@@ -173,7 +176,8 @@ class Lifecycle:
         machine, alias = rec["machine"], rec["console"]["ssh_alias"]
         prior = rec.get("agent") or {}
         self.inv.set_agent(machine, {"state": "installing", "last_error": ""})
-        stage = {"dir": None, "installed": None, "linger_enabled": False, "unit": None, "kept": None}
+        stage = {"dir": None, "installed": None, "linger_enabled": False, "unit": None, "kept": None,
+                 "could_be_system": False}
         try:
             fields = self._steps(rec, alias, unit, stage)
         except (AgentError, HorosError, OSError, KeyError) as exc:
@@ -189,7 +193,8 @@ class Lifecycle:
         self._audit(event, rec, ok=True, version=fields["version"], unit=fields["unit"], run_as=fields["run_as"],
                     linger_enabled=stage["linger_enabled"])
         self._settle(machine)
-        return {**(self.inv.get(machine).get("agent") or fields), "linger_enabled": stage["linger_enabled"]}
+        return {**(self.inv.get(machine).get("agent") or fields), "linger_enabled": stage["linger_enabled"],
+                "could_be_system": stage["could_be_system"]}
 
     def _steps(self, rec, alias, unit, stage) -> dict:
         uname = self._remote(alias, ["uname", "-sm"])  # 7.1 step 2
@@ -198,10 +203,7 @@ class Lifecycle:
         art = agent_pins.load_artifact(self.env.pins_dir, agent_pins.target_for(uname.stdout.decode(errors="replace")))
         place = f"{HOME_AGENTD}/{_tok(art.dirname)}"
         stage["dir"] = f"{AGENTD_REL}/{art.dirname}"
-        script = f"umask 077; mkdir -p {place} && cat > {place}/horos-agentd.part && chmod 700 {place}/horos-agentd.part"
-        up = self._remote(alias, ["sh", "-c", f"'{script}'"], art.data, UPLOAD_S)  # step 3: bytes on stdin only
-        if up.returncode != 0:
-            raise LifecycleError(f"upload failed: {_tail(up.stderr)}")
+        self._upload(alias, place, art)  # step 3
         part = f"{place}/horos-agentd.part"
         report = self._json_step(alias, [part, "self-test", "--expect-sha256", art.sha256])  # step 4
         prior = rec.get("agent") or {}
@@ -210,8 +212,19 @@ class Lifecycle:
             script = f"umask 077; mkdir -p {keep} && cp {_tok(prior['bin'])} {keep}/horos-agentd"
             if self._remote(alias, ["sh", "-c", f"'{script}'"]).returncode == 0:
                 stage["kept"] = keep
+        ways = [unit] if unit != "auto" or self.env.system_service else self._ways_without_sudo(alias, report, prior, stage)
         try:
-            done = self._json_step(alias, [part, "install", "--json", "--unit", unit], INSTALL_S)  # step 5
+            for way in ways:  # step 5
+                unit = way
+                try:
+                    done = self._json_step(alias, [part, "install", "--json", "--unit", way], INSTALL_S)
+                    break
+                except NoAnswer:
+                    raise
+                except LifecycleError:
+                    if way == ways[-1]:
+                        raise
+                    self._upload(alias, place, art)  # the failed one may have used it up
         except NoAnswer:
             if not self._never_ran(alias, part):  # the new helper may be in place, and the old one gone
                 home = prior["bin"].rpartition(f"/{AGENTD_REL}/")[0] if prior.get("bin") else "~"
@@ -220,7 +233,8 @@ class Lifecycle:
         if not BIN_RE.fullmatch(done["bin"]):
             raise LifecycleError(f"install reported a bin outside {BIN_RE.pattern}")
         stage["installed"], stage["unit"] = done["bin"], done["unit_kind"]
-        stage["linger_enabled"] = bool(done.get("linger_enabled"))  # a 0.1.0 daemon does not say
+        stage["linger_enabled"] |= bool(done.get("linger_enabled"))  # a 0.1.0 daemon does not say
+        stage["could_be_system"] = done["unit_kind"] == "background" and bool(report.get("sudo_n"))
         if done.get("sha256") != art.sha256:
             raise LifecycleError("install reported a different binary than the pinned one")
         policy = self._policy(rec["machine"])
@@ -228,6 +242,25 @@ class Lifecycle:
         return {"state": "installed", "version": done["version"], "sha256": art.sha256, "target": art.target,
                 "bin": done["bin"], "unit": done["unit_kind"], "run_as": report["user"], "last_error": "",
                 "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "policy": policy}
+
+    def _upload(self, alias, place, art):
+        """The binary's bytes go over stdin only."""
+        script = f"umask 077; mkdir -p {place} && cat > {place}/horos-agentd.part && chmod 700 {place}/horos-agentd.part"
+        up = self._remote(alias, ["sh", "-c", f"'{script}'"], art.data, UPLOAD_S)
+        if up.returncode != 0:
+            raise LifecycleError(f"upload failed: {_tail(up.stderr)}")
+
+    def _ways_without_sudo(self, alias, report, prior, stage) -> list:
+        """What "auto" may try while a system-wide service is not allowed. The installer's own auto would take sudo when it
+        works without a password, so for such a login the ways are named one by one. A machine that runs as one stays."""
+        if not report.get("sudo_n"):
+            return ["auto"]
+        if prior.get("unit") == "system":
+            return ["system"]
+        linger = (report.get("systemd") or {}).get("linger")
+        if not linger and self._remote(alias, ["loginctl", "enable-linger"]).returncode == 0:
+            linger = stage["linger_enabled"] = True
+        return ["user", "background"] if linger else ["background"]
 
     def _never_ran(self, alias, part) -> bool:
         """An installer renames its own file before it changes anything: if that can still be removed, it did not run and no

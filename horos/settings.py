@@ -8,7 +8,8 @@ from . import host, terminal_backend
 from .store import PLUGIN_ID, Inventory, default_path
 
 # Neutral defaults: inventory under the plugin data dir, discovery off, nothing notified.
-# (probe_runner and health_interval_s are read by the dashboard half from the same settings; see plugin.yaml.)
+# (probe_runner and health_interval_s are read by the dashboard half from the same settings, system_service by each install;
+# see plugin.yaml.)
 _CFG = {"inventory_path": "", "discovery": False, "notify_target": "", "ssh_guard": True, "terminal_machine": ""}
 _KIND = {"inventory_path": str, "discovery": bool, "notify_target": str, "ssh_guard": bool, "terminal_machine": str}
 
@@ -62,6 +63,14 @@ def _terminal_binding(get) -> str:
 
 def _read_plugin_entries():
     return (host.config().get("plugins") or {}).get("entries") or {}
+
+
+def system_service() -> bool:
+    """May an install set up a system-wide service through sudo by itself? Read as it is now, by the CLI and the page alike."""
+    try:
+        return ((_read_plugin_entries().get(PLUGIN_ID) or {}).get("settings") or {}).get("system_service") is True
+    except Exception:  # noqa: BLE001 - unreadable config: the operator has not said yes
+        return False
 
 
 def check_legacy_config(entries=None):

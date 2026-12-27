@@ -62,6 +62,10 @@ config_schema:
     type: bool
     label: Refuse Hermes terminal/code calls that ssh, scp or rsync to an inventory machine, unless the machine's agent ssh is allowed (they are pointed at hw_exec/hw_script)
     default: true
+  system_service:
+    type: bool
+    label: Let an agent install set up a system-wide service through sudo when a login has it without a password and cannot run its own service (off = never by itself; `hw agent install <machine> --unit system` still asks for it on one machine)
+    default: false
   terminal_machine:
     type: str
     label: Inventory machine this agent profile's terminal lives on when terminal.backend is horos (empty = none)

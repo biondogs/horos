@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import getpass
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -194,6 +195,9 @@ def _agent_cli(args, inv) -> int:
         print(f"{'installed' if args.action == 'install' else 'upgraded'} {args.machine}: {done['version']} ({way}, run as {done['run_as']})")
         if done.get("linger_enabled"):
             print(f"note: the install turned linger on for {done['run_as']} on {args.machine} (undo: loginctl disable-linger {done['run_as']})")
+        if done.get("could_be_system"):
+            print(f"note: it runs in the background and starts with Horos' next connection after a reboot. To run it as a system-wide "
+                  f"service through sudo: hw agent upgrade {args.machine} --unit system")
     return 0
 
 
@@ -342,7 +346,7 @@ def _cred_issue(args, inv) -> int:
     if not args.yes and not _says_y(args.ui, "Issue it?"):
         return 3
     try:
-        res = cred_ca_mod.issue(rec, cred, actor, resolver=_state.get("cred_vault") or cred_vault_mod.BackendNotConfigured(),
+        res = cred_ca_mod.issue(rec, cred, actor, resolver=_cred_vault(),
                                 inv=inv, audit=audit, certs_dir=data / "certs", host=args.host)
     except cred_ca_mod.Refused as exc:
         credentials_mod.audit_denied(audit, rec, cred, exc.reason, actor)
@@ -350,6 +354,30 @@ def _cred_issue(args, inv) -> int:
         return 3
     print(f"issued {args.machine}/{args.id} serial={res['serial']} principals={','.join(res['principals'])} "
           f"not_after={res['not_after']}")
+    return 0
+
+
+def _cred_ca(args, inv) -> int:
+    """Turn an ssh-cert credential's signing on or change it: names, paths and limits only, never a key."""
+    rec, cred = _cred_of(inv, args.machine, args.id)
+    if cred.get("kind") != "ssh-cert":
+        raise HorosError(f"{args.id!r} is a {cred.get('kind')} credential; certificates need --kind ssh-cert")
+    new = {key: value for key, value in (
+        ("signer", args.signer), ("pubkey", args.pubkey), ("principals", args.principal), ("validity", args.validity),
+        ("command", shlex.split(args.sign_with) if args.sign_with else None),
+        ("public_key", cred_ca_mod.read_subject(args.ca_public_key, "the CA public key") if args.ca_public_key else None),
+        ("host_certs", args.host_certs == "on" if args.host_certs else None)) if value}
+    if args.host_certs == "off":
+        new["host_certs"] = False
+    fields = {"rotation": {"auto": args.auto_renew == "on"}} if args.auto_renew else {}
+    ca = cred_ca_mod.configured(rec, cred, new)
+    if new or fields:
+        inv.cred_edit(args.machine, args.id, fields, ca=new)
+        cred = _cred_of(inv, args.machine, args.id)[1]
+    d = cred_ca_mod.describe(rec, {**cred, "ca": ca})
+    print(f"{args.machine}/{args.id}: signer {d['signer']}, principals {', '.join(d['principals'])}, validity {d['validity']}, "
+          f"automatic renewal {'on' if (cred.get('rotation') or {}).get('auto') else 'off'}")
+    print(f"next: hw cred ca-check {args.machine} prints what to set up on the machine; Horos does not change it")
     return 0
 
 
@@ -362,7 +390,7 @@ def _cred_ca_check(args, inv) -> int:
         raise HorosError(f"no ssh-cert credential on {args.machine!r}")
     for cred in creds:
         print(f"== {args.machine}/{cred['id']}")
-        print("\n".join(cred_ca_mod.ca_check(rec, cred, resolver=_state.get("cred_vault") or cred_vault_mod.BackendNotConfigured(),
+        print("\n".join(cred_ca_mod.ca_check(rec, cred, resolver=_cred_vault(),
                                               certs_dir=data_dir() / "certs", probe=_state.get("cred_ca_probe"))))
     return 0
 
@@ -528,10 +556,12 @@ def _cred_cli(args, inv) -> int:
             return _cred_apply(args, inv)
         elif cmd == "issue":
             return _cred_issue(args, inv)
+        elif cmd == "ca":
+            return _cred_ca(args, inv)
         elif cmd == "ca-check":
             return _cred_ca_check(args, inv)
         else:
-            print("hw cred: list|due|add|adopt|edit|retire|mark-rotated|plan|rotate|resume|rollback|issue|ca-check", file=sys.stderr)
+            print("hw cred: list|due|add|adopt|edit|retire|mark-rotated|plan|rotate|resume|rollback|issue|ca|ca-check", file=sys.stderr)
             return 2
         return 0
     except (HorosError, OSError) as exc:  # OSError: the cred_plan audit line could not be written

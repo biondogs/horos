@@ -136,11 +136,21 @@ the record and pushes it to the running daemon; a frozen or no-access machine st
 actions are routes: `GET /api/plugins/horos/machines/<id>/agent/policy` (current policy, the level's default and
 whether they differ) and `PUT .../agent/policy` with `{policy | preset, confirm: true}`, signed-in session only.
 
-**How it runs.** `--unit auto` tries three ways in this order and keeps the first that really starts:
+**How it runs.** `--unit auto` tries these ways in this order and keeps the first that really starts:
 1. `user`: a systemd user unit, when linger is on for the ssh user (`loginctl show-user <user> -p Linger` reads
    `Linger=yes`) or the login may turn it on itself. If the install turned it on, it says so.
-2. `system`: the unit `horos-agentd-<user>.service` with `User=<user>`, when that user has passwordless sudo.
-3. `background`: no unit. The install starts the daemon, and after that each Horos connection starts it if it is not running.
+2. `background`: no unit. The install starts the daemon, and after that each Horos connection starts it if it is not running.
+
+**Optional: a system-wide service.** It starts at boot without linger, as the unit `horos-agentd-<user>.service` with
+`User=<user>`, but it needs passwordless sudo for that user and writes to `/etc/systemd/system`. Horos never sets one up by
+itself unless you say so:
+- for one machine: `hermes hw agent install <machine> --unit system` (or `upgrade`, when it already has an agent);
+- for every machine whose login has passwordless sudo and cannot run its own service: turn the setting on with
+  `hermes config set plugins.entries.horos.settings.system_service true`. `auto` then tries it before `background`.
+
+To check whether a login has passwordless sudo: `ssh <host> sudo -n true`. To go back:
+`hermes hw agent upgrade <machine> --unit user` (or `background`) removes the system unit. A machine that runs as a system
+service keeps doing so when it is upgraded, whatever the setting says.
 
 `--unit user|system|background` forces one: it does not fall back, and fails with its own error. An upgrade with `auto`
 keeps the way the machine runs now. To change it, name the new one: `hermes hw agent upgrade <machine> --unit background`.
@@ -233,6 +243,8 @@ hw cred mark-rotated <machine> <id> [--date D]     password/token: record that y
 hw cred plan <machine> <id> [--offline]            print the rotation plan
 hw cred rotate <machine> <id> [--yes] [--confirm-id MACHINE] [--dry-run]
 hw cred resume|rollback <machine> <id> [--yes] [--confirm-id MACHINE]
+hw cred ca <machine> <id> [--signer vault|command] [--pubkey FILE] [--principal NAME ...] [--validity 8h]
+        [--auto-renew on|off] [--sign-with "ARGV"] [--ca-public-key FILE] [--host-certs on|off]   how it is signed
 hw cred issue <machine> <id> [--yes] [--host]      issue a short-lived ssh certificate (ssh-cert)
 hw cred ca-check <machine> [--id ID]               print the operator CA checklist (read-only)
 ```
@@ -253,8 +265,35 @@ is kept beside it as `<path>.horos-prev` and removed only after the old key's re
 by the credential's ref) or behind an operator signer command; Horos never writes it to disk and never creates it.
 `hw cred issue` is additive (nothing is revoked; production's extra gates do not apply). The machine-side trust is the
 operator's: `hw cred ca-check <machine>` prints the checklist — the CA public key line for the sshd `TrustedUserCAKeys`
-file, an `AuthorizedPrincipalsFile` example, the ssh-config `CertificateFile` line for the gateway identity, and a
-read-only probe of whether the remote sshd already trusts the CA. Horos changes nothing on the machine.
+file, an `AuthorizedPrincipalsFile` example and the ssh-config `CertificateFile` line for the gateway identity. Horos
+changes nothing on the machine.
+
+**Optional: set up SSH certificates.** Skip this unless you want them; ssh keys work without it. It needs root on each machine
+once, to make its sshd trust your CA. Keep an open root session on the machine until step 6 works.
+1. Make a CA key, on a trusted computer: `ssh-keygen -t ed25519 -N '' -C horos-ca -f horos_ca`. Store the whole text of
+   `horos_ca` in the notes of a secure note in your vault, named for example `horos/ssh-ca`, then delete that file. Keep
+   `horos_ca.pub`.
+2. Register it for a machine (`<user>` is the login the gateway uses there), and say how to sign. `--pubkey` is the public
+   half of the key the gateway logs in with:
+   ```
+   hermes hw cred add <machine> login-cert --kind ssh-cert --ref horos/ssh-ca --login-user <user>
+   hermes hw cred ca <machine> login-cert --signer vault --pubkey ~/.ssh/id_ed25519.pub
+   hermes hw cred ca-check <machine>
+   ```
+3. On the machine, as root: put the CA public key line that `ca-check` printed into `/etc/ssh/horos_ca.pub`, and add the file
+   `/etc/ssh/sshd_config.d/60-horos-ca.conf` with the one line `TrustedUserCAKeys /etc/ssh/horos_ca.pub`. If
+   `sshd -T | grep -i trustedusercakeys` already names another file, add the line to that file instead: sshd reads only one.
+4. Check and reload: `sshd -t && systemctl reload ssh` (the service is `sshd` on Fedora, RHEL and Arch).
+5. Issue one: `hermes hw cred issue <machine> login-cert`. Add the `CertificateFile` line that `ca-check` printed to the
+   machine's `Host` block in the gateway's ssh config, below its `IdentityFile`.
+6. Try it: `ssh -v <host> true 2>&1 | grep -i certificate` shows that the server accepted it.
+
+A certificate is good for its login name only, and for 8 hours by default (24 at most). `hw cred ca <machine> login-cert
+--auto-renew on` renews it before it expires, except on production and restricted machines. The machine's
+`authorized_keys` is not changed: remove the plain key there yourself once certificates work, if you want certificates only.
+
+To turn it off: `hermes hw cred retire <machine> login-cert`, remove the `CertificateFile` line, and on the machine delete
+`/etc/ssh/sshd_config.d/60-horos-ca.conf` and `/etc/ssh/horos_ca.pub` and reload sshd.
 
 **Due and overdue** are computed on read: `expired`, `expiring`, `overdue`, `due`, `ok`, `unscheduled` (retired hidden).
 `/metrics` exports `horos_credential_days_remaining{machine,credential,kind}` (names only, negative when past);

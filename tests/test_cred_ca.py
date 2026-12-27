@@ -5,7 +5,9 @@ legs (CR68, the CR72 probe) log in to the docker sshd fixture, which trusts the 
 Run: TMPDIR=$(mktemp -d /tmp/horos.XXXXXX) python3 -m unittest discover -s tests -t .
 """
 
+import contextlib
 import datetime
+import io
 import json
 import logging
 import os
@@ -22,13 +24,13 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import horos  # noqa: E402
-from horos import cred_ca, credentials  # noqa: E402
+from horos import cli, cred_ca, credentials  # noqa: E402
 from horos.console import Audit  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
 from tests.fake_vault import FakeVault, assert_no_secret, canary  # noqa: E402
 from tests.test_cred_model import Base as ModelBase  # noqa: E402
 from tests.test_cred_routes import CredEnv, assert_no_secret_shape  # noqa: E402
-from tests.test_sdk_cli import terminal  # noqa: E402
+from tests.test_sdk_cli import hw, terminal  # noqa: E402
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "sshd"
 TOOLS = all(shutil.which(t) for t in ("ssh", "ssh-keygen", "ssh-agent", "ssh-add"))
@@ -163,7 +165,7 @@ class CA(ModelBase):
         kw.setdefault("resolver", self.vault)
         return cred_ca.issue(rec, cred, actor, inv=self.inv, audit=self.audit, certs_dir=self.certs, **kw)
 
-    def info(self, name="cert1.cert"):
+    def info(self, name="box-ca-cert1.cert"):
         return cred_ca.inspect_cert((self.certs / name).read_text())
 
     def audit_lines(self):
@@ -376,7 +378,7 @@ class Live(CA):
         self.add()
         self.issue()
         self.assertNotEqual(self.login("tester").returncode, 0, "the subject key alone is not authorized")
-        done = self.login("tester", self.certs / "cert1.cert")
+        done = self.login("tester", self.certs / "box-ca-cert1.cert")
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_an_expired_back_dated_cert_is_rejected(self):
@@ -389,7 +391,7 @@ class Live(CA):
     def test_a_wrong_principal_cert_is_rejected(self):
         self.add(principals=["sudoer"])
         self.issue()
-        cert = self.certs / "cert1.cert"
+        cert = self.certs / "box-ca-cert1.cert"
         self.assertEqual(self.login("sudoer", cert).returncode, 0, "the cert is good for its own principal")
         self.assertNotEqual(self.login("tester", cert).returncode, 0)
 
@@ -430,6 +432,52 @@ class CR69Additive(CA):
             self.issue("a-ok")
         self.assertEqual(self.vault.calls, [])
         self.assertFalse(self.certs.exists())
+
+    def test_the_operator_turns_signing_on_from_the_command_line(self):
+        self.inv.add("box-cli", "board-a", "ssh", "dev", contact="on-request", operator=True)
+        self.assertEqual(self.cli("cred", "add", "box-cli", "cert1", "--kind", "ssh-cert", "--ref", CA_REF, "--login-user", "tester")[0], 0)
+        self.assertIn("no ca configuration", self.cli("cred", "issue", "box-cli", "cert1", "--yes")[1], "off until it is set up")
+        rc, out = self.cli("cred", "ca", "box-cli", "cert1", "--signer", "vault", "--pubkey", f"{self.subject}.pub")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("signer vault, principals tester, validity 8h, automatic renewal off", out)
+        rc, out = self.cli("cred", "ca", "box-cli", "cert1", "--validity", "1h", "--auto-renew", "on")
+        self.assertIn("validity 1h, automatic renewal on", out)
+        rc, out = self.cli("cred", "issue", "box-cli", "cert1", "--yes")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.info("box-cli-cert1.cert")["principals"], ["tester"])
+        self.assertIn("automatic renewal off", self.cli("cred", "ca", "box-cli", "cert1", "--auto-renew", "off")[1])
+
+    def test_a_setup_that_could_not_sign_is_refused_and_not_stored(self):
+        self.add()
+        before = self.view()[1]["ca"]
+        for args, text in ((("--validity", "48h"), "maximum"), (("--principal", "*"), "principals"),
+                           (("--pubkey", "/nowhere.pub"), "not readable"), (("--pubkey", str(self.subject)), "single public key"),
+                           (("--signer", "command"), "argv")):
+            rc, out = self.cli("cred", "ca", "box-ca", "cert1", *args)
+            self.assertEqual((rc, text in out), (1, True), out)
+        self.assertEqual(self.view()[1]["ca"], before)
+        self.inv.cred_add("box-ca", {"id": "key1", "kind": "ssh-key", "vault_ref": "horos/k"})
+        self.assertIn("--kind ssh-cert", self.cli("cred", "ca", "box-ca", "key1", "--signer", "vault")[1])
+
+    def test_the_command_line_signs_with_the_vault_the_operator_configured(self):
+        self.add()
+        self.cli("cred", "list")  # loads the plugin
+        injected = cli._state.pop("cred_vault", None)
+        self.addCleanup(lambda: cli._state.update(cred_vault=injected))
+        with mock.patch.object(cli.cred_vault_mod, "from_settings", return_value=self.vault):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                self.assertEqual(hw("cred", "issue", "box-ca", "cert1", "--yes"), 0, out.getvalue())
+                self.assertEqual(hw("cred", "ca-check", "box-ca"), 0)
+        self.assertNotIn("unavailable", out.getvalue())
+
+    def test_two_machines_may_use_one_credential_id(self):
+        self.add()
+        self.add("box-two")
+        self.issue()
+        self.issue("box-two")
+        self.assertEqual(self.info("box-ca-cert1.cert")["key_id"], "horos:box-ca:cert1:1")
+        self.assertEqual(self.info("box-two-cert1.cert")["key_id"], "horos:box-two:cert1:1")
 
     def test_cli_issue_confirms_prints_and_refuses_with_exit_3(self):
         self.add()
@@ -493,7 +541,7 @@ class CR70Renewal(CA):
         rt.inventory_path, rt.data_dir, rt.cred_vault = self.path, self.data, self.vault
         rt.clock = lambda: self.t0
         self.assertEqual(rt.pump_renewals(), [("dev-auto", "cert1", "issued")])
-        self.assertTrue((self.data / "certs" / "cert1.cert").exists())
+        self.assertEqual(len(list((self.data / "certs").glob("*-cert1.cert"))), 1)
 
 
 class CR71Expires(CA):
@@ -509,7 +557,7 @@ class CR71Expires(CA):
         self.assertEqual(cred["last_rotated"], datetime.datetime.now(datetime.timezone.utc).date().isoformat())
         self.assertTrue(cred["fingerprint"].startswith("SHA256:"))
         self.assertNotEqual(credentials.status(cred, cred_ca.datetime.date.fromisoformat(cred["expires"])), "expired")
-        self.assertEqual(oct((self.certs / "cert1.cert").stat().st_mode & 0o777), "0o644")
+        self.assertEqual(oct((self.certs / "box-ca-cert1.cert").stat().st_mode & 0o777), "0o644")
 
 
 class CR72CaCheck(CA):
@@ -527,7 +575,7 @@ class CR72CaCheck(CA):
         self.assertIn(CA_LINE, lines)
         self.assertIn("AuthorizedPrincipalsFile", text)
         self.assertIn("holding: tester", text)
-        self.assertIn(f"CertificateFile {self.certs / 'cert1.cert'}", text)
+        self.assertIn(f"CertificateFile {self.certs / 'box-ca-cert1.cert'}", text)
         self.assertEqual(asked, [("sshd", "-T")] * 3)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual({c[0] for c in self.vault.calls}, {"get"})
@@ -559,7 +607,7 @@ class CR73HostCerts(CA):
             self.issue(host=True)
         self.inv.cred_edit("box-ca", "cert1", {"ca": self.ca(host_certs=True)})
         res = self.issue(host=True)
-        info = self.info("cert1-host.cert")
+        info = self.info("box-ca-cert1-host.cert")
         self.assertEqual((info["type"], info["principals"], res["type"]), ("host", ["box-ca"], "host"))
         self.assertEqual((info["not_after"] - info["not_before"]).total_seconds(), 90 * 86400 + 300)
         self.assertEqual(self.view()[1]["expires"], "2020-01-01", "a host cert does not touch the user cert's expiry")
@@ -632,7 +680,7 @@ class CR69CR71Routes(CredEnv):
         body = r.json()
         self.assertEqual((body["principals"], body["serial"], body["type"]), (["u"], 1, "user"))
         assert_no_secret_shape(self, r.text)
-        cert = self.rt.data_dir / "certs" / "cert1.cert"
+        cert = self.rt.data_dir / "certs" / "box-a-cert1.cert"
         self.assertEqual(oct(cert.stat().st_mode & 0o777), "0o644")
         row = next(x for x in c.get("/api/plugins/horos/credentials").json()["credentials"] if x["id"] == "cert1")
         self.assertEqual(row["expires"], body["not_after"][:10])

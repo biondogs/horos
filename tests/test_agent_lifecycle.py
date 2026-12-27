@@ -170,9 +170,39 @@ class RA23InstallUserUnit(Live):
 
 
 class RA24SystemUnitFallback(Live):
-    def test_sudo_n_user_gets_a_system_unit(self):
+    def test_sudo_is_not_used_unless_the_operator_allows_it(self):
         self.machine(alias="horos-sudoer")
         got = self.life.install("box")
+        self.assertEqual((got["unit"], got["could_be_system"]), ("background", True))
+        self.assertEqual([c[0][-1] for c in self.calls if "install" in c[0]], ["background"])
+        self.assertEqual(remote("sudoer", "ls /tmp/horos-stub-sudoer/system 2>/dev/null").stdout, "")
+        self.assertEqual(self.life.upgrade("box", "system")["unit"], "system", "asked for on this one machine")
+        self.pin(FAKE + b"# v2\n", "0.2.0")
+        self.assertEqual(self.life.upgrade("box")["unit"], "system", "and it stays that way")
+        self.inv.set_agent("box", {"state": "failed"})
+        self.assertEqual(self.life.install("box")["unit"], "system", "a repair keeps it too")
+
+    def test_a_login_with_sudo_and_linger_gets_its_own_service(self):
+        self.machine(alias="horos-sudoer")
+        self.linger("sudoer")
+        got = self.life.install("box")
+        self.assertEqual((got["unit"], got["could_be_system"]), ("user", False))
+
+    def test_when_its_own_service_does_not_start_it_runs_in_the_background(self):
+        self.machine(alias="horos-sudoer")
+        self.linger("sudoer")
+
+        def ssh(argv, data=None, timeout=60):
+            if argv[-2:] == ["--unit", "user"]:
+                self.assertEqual(self.ssh([*argv[:-5], "rm", argv[-5]]).returncode, 0)  # an installer renames its own file first
+                return subprocess.CompletedProcess(argv, 0, b'{"ok": false, "error": "it did not start"}', b"")
+            return self.ssh(argv, data, timeout)
+        got = lc.Lifecycle(self.inv, dataclasses.replace(self.env, ssh=ssh)).install("box")
+        self.assertEqual(got["unit"], "background")
+
+    def test_with_the_setting_a_sudo_n_user_gets_a_system_unit(self):
+        self.machine(alias="horos-sudoer")
+        got = lc.Lifecycle(self.inv, dataclasses.replace(self.env, system_service=True)).install("box")
         self.assertEqual(got["unit"], "system")
         self.assertIn("horos-agentd-sudoer.service", remote("sudoer", "ls /tmp/horos-stub-sudoer/system").stdout)
 
