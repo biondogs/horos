@@ -38,6 +38,10 @@ class LifecycleError(AgentError):
     """An install / upgrade / uninstall step failed or was refused; the message is what the operator sees."""
 
 
+class NoAnswer(LifecycleError):
+    """The connection or the reply was lost: the step may have run."""
+
+
 def run_ssh(argv, data=None, timeout=STEP_S):
     return subprocess.run(argv, input=data, capture_output=True, env=spawn_env(), timeout=timeout)
 
@@ -105,14 +109,14 @@ class Lifecycle:
         try:
             return self.env.ssh(ssh_argv(self.env.cfg, alias, *argv), data, timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise LifecycleError(f"ssh {argv[0]}: {exc}") from exc
+            raise NoAnswer(f"ssh {argv[0]}: {exc}") from exc
 
     def _json_step(self, alias, tokens, timeout=STEP_S) -> dict:
         proc = self._remote(alias, [_tok(t) for t in tokens], timeout=timeout)
         try:
             out = json.loads(proc.stdout)
         except ValueError:
-            raise LifecycleError(f"{tokens[1]} printed no JSON (exit {proc.returncode}): {_tail(proc.stderr)}") from None
+            raise NoAnswer(f"{tokens[1]} printed no JSON (exit {proc.returncode}): {_tail(proc.stderr)}") from None
         if proc.returncode != 0 or not out.get("ok"):
             reasons = out.get("failures") or [out.get("error") or f"exit {proc.returncode}"]
             raise LifecycleError(f"{tokens[1]} failed: {'; '.join(map(str, reasons))}")
@@ -169,8 +173,7 @@ class Lifecycle:
         machine, alias = rec["machine"], rec["console"]["ssh_alias"]
         prior = rec.get("agent") or {}
         self.inv.set_agent(machine, {"state": "installing", "last_error": ""})
-        stage = {"dir": None, "installed": None, "linger_enabled": False, "unit": None, "kept": None,
-                 "policy": prior.get("policy")}  # policy: what the machine's helper has
+        stage = {"dir": None, "installed": None, "linger_enabled": False, "unit": None, "kept": None}
         try:
             fields = self._steps(rec, alias, unit, stage)
         except (AgentError, HorosError, OSError, KeyError) as exc:
@@ -183,10 +186,10 @@ class Lifecycle:
         self.inv.set_agent(machine, fields, keep=("policy",))
         if rec["contact"] != CONNECTED:
             self.inv.set_contact(machine, CONNECTED, operator=True)
-        self._settle(machine, stage)
         self._audit(event, rec, ok=True, version=fields["version"], unit=fields["unit"], run_as=fields["run_as"],
                     linger_enabled=stage["linger_enabled"])
-        return {**self.inv.get(machine)["agent"], "linger_enabled": stage["linger_enabled"]}
+        self._settle(machine)
+        return {**(self.inv.get(machine).get("agent") or fields), "linger_enabled": stage["linger_enabled"]}
 
     def _steps(self, rec, alias, unit, stage) -> dict:
         uname = self._remote(alias, ["uname", "-sm"])  # 7.1 step 2
@@ -207,14 +210,19 @@ class Lifecycle:
             script = f"umask 077; mkdir -p {keep} && cp {_tok(prior['bin'])} {keep}/horos-agentd"
             if self._remote(alias, ["sh", "-c", f"'{script}'"]).returncode == 0:
                 stage["kept"] = keep
-        done = self._json_step(alias, [part, "install", "--json", "--unit", unit], INSTALL_S)  # step 5
+        try:
+            done = self._json_step(alias, [part, "install", "--json", "--unit", unit], INSTALL_S)  # step 5
+        except NoAnswer:  # the new helper may be in place, and the old one gone
+            home = prior["bin"].rpartition(f"/{AGENTD_REL}/")[0] if prior.get("bin") else "~"
+            stage["installed"], stage["unit"] = f"{home}/{AGENTD_REL}/{art.dirname}/horos-agentd", unit
+            raise
         if not BIN_RE.fullmatch(done["bin"]):
             raise LifecycleError(f"install reported a bin outside {BIN_RE.pattern}")
         stage["installed"], stage["unit"] = done["bin"], done["unit_kind"]
         stage["linger_enabled"] = bool(done.get("linger_enabled"))  # a 0.1.0 daemon does not say
         if done.get("sha256") != art.sha256:
             raise LifecycleError("install reported a different binary than the pinned one")
-        policy = stage["policy"] = self._policy(rec["machine"])
+        policy = self._policy(rec["machine"])
         self._heartbeat(done["bin"], alias, art.sha256, policy)
         return {"state": "installed", "version": done["version"], "sha256": art.sha256, "target": art.target,
                 "bin": done["bin"], "unit": done["unit_kind"], "run_as": report["user"], "last_error": "",
@@ -225,14 +233,12 @@ class Lifecycle:
         rec = self.inv.get(machine)
         return (rec.get("agent") or {}).get("policy") or preset_for(rec)
 
-    def _settle(self, machine, stage):
-        """A policy saved while the helper was being replaced was only stored: put it in force."""
-        if self._policy(machine) == stage["policy"]:
-            return
+    def _settle(self, machine):
+        """A policy saved while the helper was being replaced was only stored: opening a bridge puts it in force."""
         env = BridgeEnv(self.env.cfg, self.env.aliases, spawn=self.env.spawn)
         try:
             Pool(env, self.inv.get).open(self.inv.get(machine), "upgrade").close()
-        except (AgentError, HorosError, OSError) as exc:
+        except (AgentError, HorosError, OSError, KeyError) as exc:  # KeyError: uninstalled meanwhile
             log.warning("horos agent: %s gets the policy saved meanwhile with its next connection: %s", machine, exc)
 
     def _keep_dir(self, rec):
@@ -253,15 +259,20 @@ class Lifecycle:
                 fields = {"bin": stage["installed"]}  # what an uninstall must run
                 error += f"; putting the previous helper back failed: {exc}. Run `hw agent install` for this machine"
         elif stage["installed"]:
-            self._quiet(alias, f"{stage['installed']} uninstall --json")
+            self._quiet(alias, f"{stage['installed']} uninstall --json; {self._sweep(stage)}")
         elif stage["dir"]:
-            script = f"rm -f {stage['dir']}/horos-agentd.part; rmdir {stage['dir']} {AGENTD_REL} .horos 2>/dev/null; true"
+            script = self._sweep(stage)
             self._quiet(alias, f"rm -rf {stage['kept']}; {script}" if stage["kept"] else script)
         self.inv.set_agent(rec["machine"], {"state": prior["state"] if live else "failed", "last_error": error, **fields})
-        if live:
-            self._settle(rec["machine"], stage)
         self._audit(event, rec, ok=False, error=error)
+        if live:
+            self._settle(rec["machine"])
         return error
+
+    @staticmethod
+    def _sweep(stage):
+        """What an upload leaves behind when nothing was installed from it."""
+        return f"rm -f {stage['dir']}/horos-agentd.part; rmdir {stage['dir']} {AGENTD_REL} .horos 2>/dev/null; true"
 
     def _restore(self, rec, alias, prior, stage):
         """Back to the daemon an upgrade replaced: its own installer takes the machine over again, in its old way."""
@@ -275,8 +286,7 @@ class Lifecycle:
             raise LifecycleError(_tail(moved.stderr))
         stage["installed"] = prior["bin"]
         self._json_step(alias, [part, "install", "--json", "--unit", prior["unit"]], INSTALL_S)
-        stage["policy"] = self._policy(rec["machine"])
-        self._heartbeat(prior["bin"], alias, prior["sha256"], stage["policy"])
+        self._heartbeat(prior["bin"], alias, prior["sha256"], self._policy(rec["machine"]))
 
     # -- uninstall / retire -----------------------------------------------------
     def uninstall(self, machine, force_forget=False):
@@ -320,5 +330,6 @@ class Lifecycle:
             except agent_pins.PinError:
                 pass
         if agent["state"] == "installed" and pinned and pinned != agent.get("sha256"):
-            agent = self.inv.set_agent(machine, {"state": "update-available"})["agent"]
+            agent = self.inv.set_agent(machine, {"state": "update-available"}, expect={
+                "state": "installed", "sha256": agent.get("sha256")}).get("agent") or {"state": "none"}
         return {"machine": machine, "contact": rec["contact"], "agent": agent, "pinned_sha256": pinned}

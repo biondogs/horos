@@ -150,6 +150,16 @@ class Model(Base):
         self.assertEqual([p.name for p in self.tmp.rglob("*") if p.is_file() and not p.name.endswith(".lock")],
                          ["inventory.yaml"])
 
+    def test_a_credential_retired_while_it_is_rotated_stays_retired(self):
+        self.machine(vault=["horos/login-key"])
+        self.inv.cred_add("m1", self.cred())
+        self.inv.cred_set_runtime("m1", "login-key", expect_state=("active",), state="rotating")
+        self.inv.cred_retire("m1", "login-key")
+        done = self.inv.cred_set_runtime("m1", "login-key", state="active", last_rotated="2026-12-01")["credential"]
+        self.assertEqual((done["state"], done["last_rotated"]), ("retired", "2026-12-01"))
+        with self.assertRaisesRegex(HorosError, "apply_running"):
+            self.inv.cred_set_runtime("m1", "login-key", expect_state=("active",), state="rotating")
+
     def test_cr8_adopt_promotes_and_keeps_the_r1_name(self):
         self.machine(vault=["horos/login-key"])
         res = self.inv.cred_adopt("m1", "horos/login-key", "ssh-key")

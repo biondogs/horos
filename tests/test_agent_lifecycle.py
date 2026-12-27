@@ -15,11 +15,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from horos import agent, agent_lifecycle as lc, cli  # noqa: E402
-from horos.agent_policy import policy_sha256  # noqa: E402
+from horos.agent_policy import policy_sha256, preset_policy  # noqa: E402
 from horos.console import Audit  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
 from tests import gated_app  # noqa: E402
@@ -464,6 +465,59 @@ class LateUpgradeFailure(Live):
         self.assertEqual(self.listing(), self.before)
 
 
+class ConnectionLostDuringTheSwap(Live):
+    """The installer's answer never came; it may have done its work."""
+
+    def life_losing(self, down=False, ran=True):
+        lost = []
+
+        def ssh(argv, data=None, timeout=60):
+            if lost and down:
+                raise OSError("no route to host")
+            out = self.ssh(argv, data, timeout) if ran or "install" not in argv else None
+            if "install" in argv and not lost:
+                lost.append(1)
+                raise OSError("connection lost")
+            return out
+        return lc.Lifecycle(self.inv, dataclasses.replace(self.env, ssh=ssh))
+
+    def setUp(self):
+        super().setUp()
+        self.machine()
+        self.linger()
+
+    def test_an_upgrade_goes_back_to_the_previous_helper(self):
+        self.life.install("box")
+        old, before = self.inv.get("box")["agent"], self.listing()
+        self.pin(FAKE + b"# v2\n", "0.2.0")
+        with self.assertRaisesRegex(lc.LifecycleError, "connection lost.*previous helper is back"):
+            self.life_losing().upgrade("box")
+        now = self.inv.get("box")["agent"]
+        self.assertEqual([now[k] for k in ("state", "bin", "sha256")], [old[k] for k in ("state", "bin", "sha256")])
+        self.assertEqual(self.listing(), before)
+        with self.session() as s:
+            self.assertEqual(s.hello["sha256"], old["sha256"])
+
+    def test_when_the_machine_stays_away_the_record_says_so_and_install_repairs_it(self):
+        self.life.install("box")
+        sha2 = self.pin(FAKE + b"# v2\n", "0.2.0")
+        with self.assertRaisesRegex(lc.LifecycleError, "Run `hw agent install`"):
+            self.life_losing(down=True).upgrade("box")
+        self.assertEqual(self.inv.get("box")["agent"]["state"], "failed", "not a helper that is gone")
+        self.life.install("box")
+        with self.session() as s:
+            self.assertEqual(s.hello["sha256"], sha2)
+        self.assertNotIn("previous-", self.listing())
+        self.life.uninstall("box")
+
+    def test_a_first_install_leaves_nothing_behind(self):
+        before = self.listing()
+        for ran in (True, False):
+            with self.subTest(ran=ran), self.assertRaisesRegex(lc.LifecycleError, "connection lost"):
+                self.life_losing(ran=ran).install("box")
+            self.assertCleanFailure("box", before)
+
+
 class PolicyEditedMeanwhile(Live):
     """The operator saves another policy while a helper is installed or upgraded: that one is kept, and is in force."""
 
@@ -509,6 +563,47 @@ class PolicyEditedMeanwhile(Live):
         hello = {"protocol": agent.PROTOCOL, "client": "test", "want_sha256": block["sha256"], "policy_sha256": ""}
         self.assertEqual(conn.call("sys.hello", hello, caller=agent.GATEWAY).result["policy_sha256"],
                          policy_sha256(self.edits[0]), "the machine enforces another policy")
+
+    def test_one_stored_but_never_sent_is_sent_after_a_failed_upgrade(self):
+        self.life.install("box")
+        self.edits.append(preset_policy("restricted"))
+        self.sent_since.append(policy_sha256(self.edits[0]))
+        self.inv.set_agent("box", {"policy": self.edits[0]})  # its push did not reach the machine
+        self.pin(FAKE + b"# v2\n", "0.2.0")
+        ssh = self.env.ssh
+        env = dataclasses.replace(self.env, ssh=lambda argv, data=None, timeout=60: subprocess.CompletedProcess(
+            argv, 1, b"", b"disk full") if data else ssh(argv, data, timeout))
+        with self.assertRaisesRegex(lc.LifecycleError, "upload failed"):
+            lc.Lifecycle(self.inv, env).upgrade("box")
+        self.assertInForce()
+
+    def test_what_settles_the_policy_takes_nothing_else_down(self):
+        self.life.install("box")
+        self.pin(FAKE + b"# v2\n", "0.2.0")
+        with mock.patch.object(lc.Lifecycle, "_settle", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.life.upgrade("box")
+        self.assertEqual([x["ok"] for x in self.audit_lines() if x["event"] == "agent_upgrade"], [True])
+
+        def away(argv):
+            raise OSError("no route to host")
+        life = lc.Lifecycle(self.inv, dataclasses.replace(self.env, spawn=away))
+        with self.assertLogs("horos.agent", "WARNING"):
+            life._settle("box")
+        self.inv.set_contact("box", "never", operator=True, force_forget=True)  # uninstalled meanwhile
+        with self.assertLogs("horos.agent", "WARNING"):
+            self.life._settle("box")
+
+    def test_a_status_check_does_not_overwrite_an_upgrade_that_began(self):
+        self.life.install("box")
+        self.pin(FAKE + b"# v2\n", "0.2.0")
+        pinned = lc.agent_pins.pinned_sha256
+
+        def meanwhile(*a):
+            self.inv.set_agent("box", {"state": "installing"})
+            return pinned(*a)
+        with mock.patch.object(lc.agent_pins, "pinned_sha256", meanwhile):
+            self.assertEqual(self.life.status("box")["agent"]["state"], "installing")
+        self.assertEqual(self.inv.get("box")["agent"]["state"], "installing")
 
     def test_during_an_upgrade(self):
         for n, step in enumerate(("self-test", "install", "stats.current")):

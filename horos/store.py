@@ -436,6 +436,8 @@ class Inventory:
         if type == RESTRICTED:  # entering restricted never keeps a raised contact
             if effective_contact(rec) == CONNECTED:  # ...and must not silently leave connected (5.1)
                 raise HorosError("connected machine: decommission the agent before making it restricted")
+            if (rec.get("agent") or {}).get("state") == "installing":  # it will be connected in a moment
+                raise HorosError("the agent is being installed: wait for it, or uninstall it, before making it restricted")
             rec["contact"], rec["watched"] = "never", False
         old = agent_ssh_of(rec)
         if type == RESTRICTED:
@@ -520,9 +522,12 @@ class Inventory:
 
     @_mutator
     def set_contact(self, machine, contact, operator=False, force_forget=False):
-        _check(contact, CONTACTS, "contact")
+        """``contact``: the new one, or a function that names it from the one the machine has now."""
         records = self.load()
         rec = self._find(records, machine)
+        if callable(contact):
+            contact = contact(effective_contact(rec))
+        _check(contact, CONTACTS, "contact")
         if rec.get("lock") == "frozen":
             raise HorosError(f"{machine!r} is frozen; contact change refused")
         _refuse_restricted_raise(level_of(rec), contact, operator)
@@ -538,11 +543,16 @@ class Inventory:
         return effective(rec)
 
     @_mutator
-    def set_agent(self, machine, fields, keep=()):
+    def set_agent(self, machine, fields, keep=(), expect=None):
         """Horos-written agent block (5.2): merge ``fields`` (lifecycle, handshake failures, policy edits), but leave those
-        named in ``keep`` as they are when the block has them; ``None`` removes the block. Frozen does not stop this bookkeeping; it stops the lifecycle that calls it."""
+        named in ``keep`` as they are when the block has them; ``None`` removes the block. With ``expect``, nothing changes
+        unless the block still holds those values. Frozen does not stop this bookkeeping; it stops the lifecycle that calls
+        it."""
         records = self.load()
         rec = self._find(records, machine)
+        old = rec.get("agent") or {}
+        if expect and any(old.get(k) != v for k, v in expect.items()):
+            return effective(rec)
         if fields is None:
             rec.pop("agent", None)
         else:
@@ -553,7 +563,6 @@ class Inventory:
                 _check(fields["state"], AGENT_STATES, "agent.state")
             if fields.get("bin") is not None and not (isinstance(fields["bin"], str) and BIN_RE.fullmatch(fields["bin"])):
                 raise HorosError(f"agent.bin must match {BIN_RE.pattern}")
-            old = rec.get("agent") or {}
             rec["agent"] = {**{"state": "none"}, **old, **fields, **{k: old[k] for k in keep if old.get(k)}}
         self.save(records)
         return effective(rec)
@@ -600,7 +609,8 @@ class Inventory:
         return {"credential": cred, "warnings": warnings}
 
     @_mutator
-    def cred_edit(self, machine, cid, fields):
+    def cred_edit(self, machine, cid, fields, ca=None):
+        """``ca``: certificate fields to merge into the ones stored now; ``fields["ca"]`` replaces them all."""
         from . import credentials
         records = self.load()
         rec = self._find(records, machine)
@@ -611,6 +621,8 @@ class Inventory:
         # R2-04 P1: both editors send only the rotation fields the operator changed.
         if isinstance(fields.get("rotation"), dict) and isinstance(cred.get("rotation"), dict):
             fields = {**fields, "rotation": {**cred["rotation"], **fields["rotation"]}}
+        if ca:
+            fields = {**fields, "ca": {**(cred.get("ca") or {}), **ca}}
         if fields.get("expires") == "":
             fields = {**fields, "expires": None}
         cred, warnings = credentials.normalize({**cred, **fields})
@@ -648,6 +660,8 @@ class Inventory:
         rec, cred = self._cred_rec(records, machine)
         if expect_state is not None and cred.get("state", "active") not in expect_state:
             raise HorosError("apply_running")
+        if cred.get("state") == "retired":  # retired while the apply ran: that stands
+            fields.pop("state", None)
         new = {**cred, **fields}
         probs = credentials.credential_problems(new, owner_id=record_id(rec))
         if probs:
@@ -697,12 +711,13 @@ class Inventory:
         """watch on -> contact watched. off -> never (an on-request machine stays on-request).
 
         A connected record is already scheduled: watch refuses it in both directions (5.1)."""
-        if self.get(machine)["contact"] == CONNECTED:
-            raise HorosError(f"{machine!r} is connected: watch cannot change it (the operator manages the agent)")
-        if on:
-            return self.set_contact(machine, "watched", operator)
-        cur = self.get(machine)["contact"]
-        return self.set_contact(machine, "on-request" if cur == "on-request" else "never")
+        def wanted(cur):
+            if cur == CONNECTED:
+                raise HorosError(f"{machine!r} is connected: watch cannot change it (the operator manages the agent)")
+            if on:
+                return "watched"
+            return "on-request" if cur == "on-request" else "never"
+        return self.set_contact(machine, wanted, operator=on and operator)
 
     @_mutator
     def propose_type(self, machine, proposed):

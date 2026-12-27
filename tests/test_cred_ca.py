@@ -221,6 +221,39 @@ class CR64CommandSigner(CA):
             self.issue()
         self.assertFalse(self.certs.exists() and any(self.certs.iterdir()))
 
+    def issue_edited(self, edit):
+        """An issue during which the operator's ``edit`` lands, right after the signer has answered."""
+        test = self
+
+        class Editing(Watch):
+            def run(self, argv, **kw):
+                done = super().run(argv, **kw)
+                if list(argv) == test.command():
+                    edit()
+                return done
+        return self.issue(proc=Editing(self.scan))
+
+    def test_a_setting_changed_while_signing_is_kept(self):
+        self.add(signer="command", command=self.command())
+        ca = self.view()[1]["ca"]
+        self.issue_edited(lambda: self.inv.cred_edit("box-ca", "cert1", {"ca": {**ca, "host_principals": ["box-ca.lan"]}}))
+        now = self.view()[1]["ca"]
+        self.assertEqual(now["host_principals"], ["box-ca.lan"])
+        self.assertIn("not_after", now)
+
+    def test_a_certificate_for_withdrawn_access_is_not_kept(self):
+        self.add(signer="command", command=self.command(), principals=["tester", "admin"])
+        ca = {**self.view()[1]["ca"], "principals": ["tester"], "validity": "1h"}
+        for edit in (lambda: self.inv.cred_edit("box-ca", "cert1", {"ca": ca}), lambda: self.inv.cred_retire("box-ca", "cert1")):
+            with self.assertRaisesRegex(HorosError, "was changed while"):
+                self.issue_edited(edit)
+            self.assertFalse(self.certs.exists() and any(self.certs.iterdir()))
+            self.assertEqual({k: self.view()[1]["ca"][k] for k in ("principals", "validity")},
+                             {"principals": ["tester"], "validity": "1h"})
+            if self.view()[1].get("state") != "retired":
+                self.assertEqual(self.issue()["principals"], ["tester"])
+                next(self.certs.iterdir()).unlink()
+
     def test_a_failing_command_and_garbage_output_are_refused_with_fixed_text(self):
         for argv, text in ((["false"], "exit 1"), (["echo", "not a cert"], "one certificate line")):
             self.add(f"box-{text[:4].strip()}", signer="command", command=argv)

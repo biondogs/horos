@@ -649,6 +649,23 @@ class Levels(Base):
         self.assertEqual(self.inv.get("w1")["contact"], "never")
         self.assertFalse(self.inv.get("w1")["watched"])
 
+    def test_watch_off_does_not_undo_a_never_set_at_the_same_moment(self):
+        self.inv.add("w2", "b", "ssh", type="dev", contact="on-request", operator=True)
+        class Meanwhile(Inventory):
+            def set_contact(self, *a, **kw):
+                Inventory(self.path).set_contact("w2", "never", operator=True)
+                return super().set_contact(*a, **kw)
+        self.assertEqual(Meanwhile(self.inv.path).set_watch("w2", False)["contact"], "never")
+
+    def test_restricted_is_refused_while_the_agent_is_being_installed(self):
+        self.inv.add("w3", "b", "ssh", type="dev")
+        self.inv.set_agent("w3", {"state": "installing"})
+        with self.assertRaisesRegex(HorosError, "being installed"):
+            self.inv.set_type("w3", "restricted", operator=True)
+        self.assertEqual(self.inv.get("w3")["type"], "dev")
+        self.inv.set_agent("w3", None)
+        self.assertEqual(self.inv.set_type("w3", "restricted", operator=True)["type"], "restricted")
+
     def test_restricted_has_no_console_buttons_even_with_an_explicit_contact(self):
         con = {"kinds": ["ssh"], "ssh_alias": "box"}
         self.inv.add("rbox", "b", "ssh", type="restricted", contact="on-request", console=con, operator=True)
