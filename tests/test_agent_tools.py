@@ -150,6 +150,12 @@ class ToolsCase(unittest.TestCase):
                 said = json.loads(agent_tools.hw_exec({"machine": "m1", "argv": ["true"]}))["error"]
             self.assertIn("may have run", said)
 
+    def test_a_command_too_large_to_send_is_not_called_started(self):
+        self.make("m1")
+        said = self.call("hw_script", {"machine": "m1", "body": "#" * (agent.MAX_PAYLOAD + 1)})["error"]
+        self.assertIn("nothing was sent", said)
+        self.assertNotIn("may have run", said)
+
     def test_ra34_hw_exec(self):
         self.make("m1")
         out = self.call("hw_exec", {"machine": "m1", "argv": ["ls", "-la", "a b"], "cwd": "/tmp",

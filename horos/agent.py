@@ -80,7 +80,7 @@ class Reply(NamedTuple):
 
 def encode_frame(kind: int, stream: int, payload: bytes = b"") -> bytes:
     if kind not in (JSON, DATA, END) or len(payload) > MAX_PAYLOAD:
-        raise FrameError(f"cannot send kind {kind} with {len(payload)} payload bytes")
+        raise RpcFailure("too_large", "a message to the daemon may be 1 MiB at most; nothing was sent")
     return struct.pack(">IBI", len(payload) + HEADER, kind, stream) + payload
 
 

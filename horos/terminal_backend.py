@@ -84,6 +84,10 @@ def refused_text(machine, exc):
             "operator.]")
 
 
+def timed_out_text(machine, exc):
+    return f"[{machine} ended this command at its time limit: {exc}]"
+
+
 def lost_text(machine, exc):
     state = ("its helper no longer knows it, and a restart or upgrade of the helper ends what runs"
              if getattr(exc, "code", None) == "not_found" else "it may run on until its time limit")
@@ -192,6 +196,10 @@ def provider(machine_of):
                         params["background_after_s"] = HAND_OVER_S
                     try:
                         r = session.call("exec.script", params, caller=caller).result
+                    except RpcFailure as exc:
+                        if exc.code != "timeout":
+                            raise
+                        return timed_out_text(self.machine, exc), TIMED_OUT_EXIT
                     except (agent.FrameError, OSError) as exc:  # it was sent
                         return lost_text(self.machine, exc), UNKNOWN_EXIT
                     if r.get("running"):
@@ -199,7 +207,7 @@ def provider(machine_of):
                             r = _finish(session, r["handle"], caller, cancel)
                         except Exception as exc:  # noqa: BLE001 - whatever it is, the command was started
                             if getattr(exc, "code", None) == "timeout":
-                                return f"[{self.machine} ended this command at its time limit: {exc}]", TIMED_OUT_EXIT
+                                return timed_out_text(self.machine, exc), TIMED_OUT_EXIT
                             return lost_text(self.machine, exc), UNKNOWN_EXIT
                 except (AgentError, HorosError) as exc:
                     return refused_text(self.machine, exc), NOT_RUN_EXIT

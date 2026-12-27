@@ -194,7 +194,7 @@ class ModelCase(unittest.TestCase):
                           b"\x00\x00\x00\x05\x09\x00\x00\x00\x00"):
             with self.assertRaises(agent.FrameError):
                 agent.read_frame(__import__("io").BytesIO(bad_frame))
-        with self.assertRaises(agent.FrameError):
+        with self.assertRaisesRegex(agent.RpcFailure, "nothing was sent"):  # not a lost connection
             agent.encode_frame(agent.DATA, 1, bytes(agent.MAX_PAYLOAD + 1))
 
     def test_ra18_sha_mismatch_refuses_tools(self):

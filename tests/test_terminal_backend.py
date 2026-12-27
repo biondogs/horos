@@ -141,16 +141,19 @@ class TerminalBoundary(unittest.TestCase):
                 return self
 
         def call(method, params, **kwargs):
-            if method == "exec.script" and not isinstance(ended, FrameError):
+            if method == "exec.script" and not at_once:
                 return Reply({"running": True, "handle": "exec-abc"}, {})
             raise ended
 
         lost = terminal_backend.UNKNOWN_EXIT
-        for ended, code, words in ((AgentRefused("machine is frozen"), lost, "may run on until its time limit"),
-                                   (RpcFailure("not_found", "no such proc"), lost, "restart or upgrade of the helper"),
-                                   (KeyError("running"), lost, "It was started"),
-                                   (FrameError("connection closed before the reply"), lost, "It was started"),
-                                   (RpcFailure("timeout", "killed"), terminal_backend.TIMED_OUT_EXIT, "at its time limit")):
+        limit = terminal_backend.TIMED_OUT_EXIT
+        for ended, at_once, code, words in (
+                (AgentRefused("machine is frozen"), False, lost, "may run on until its time limit"),
+                (RpcFailure("not_found", "no such proc"), False, lost, "restart or upgrade of the helper"),
+                (KeyError("running"), False, lost, "It was started"),
+                (FrameError("connection closed before the reply"), True, lost, "It was started"),
+                (RpcFailure("timeout", "killed"), False, limit, "at its time limit"),
+                (RpcFailure("timeout", "killed"), True, limit, "at its time limit")):
             sdk = SimpleNamespace(ScriptBackend=Backend, TerminalEnvironmentProvider=object)
             with self.subTest(ended=ended), mock.patch.dict(sys.modules, {"hermes_sdk.terminal": sdk}):
                 session = mock.Mock(hello={"caps": ["exec.background"]})
