@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import pathlib
 import re
 import subprocess
 import sys
@@ -24,7 +25,7 @@ from hermes_sdk.commands import CliCommand  # noqa: E402
 from hermes_sdk.testing import TestHost  # noqa: E402
 
 import horos  # noqa: E402
-from horos import agent_lifecycle, agent_policy, bindings, cred_ca, credentials, probe, report  # noqa: E402
+from horos import agent_lifecycle, agent_policy, bindings, cred_ca, credentials, oob_tools, probe, report  # noqa: E402
 from horos.sdk_cli import group  # noqa: E402
 from horos.store import Inventory  # noqa: E402
 
@@ -64,7 +65,7 @@ ENDS = ("ends on box-a:\n  job exec-1: make, running 61 s\n"
 # (hw ..., exit code, stdout[, stderr[, what is typed at the prompt, the prompt]])
 ROWS = [
     ('', 0,
-     'hw: list|add|retire|type|lock|watch|contact|ssh|agent|report|import|migrate-contact|console|notes|team|discover|probe\n'),
+     'hw: list|add|retire|type|lock|watch|contact|ssh|agent|report|import|migrate-contact|console|notes|team|perm|oob|discover|probe\n'),
     ('migrate-contact', 0,
      'would set old: contact watched\nskipped old-frozen: frozen (unlock, then migrate)\ndry run; nothing written (use --write)\n'),
     ('migrate-contact --write', 0,
@@ -94,6 +95,28 @@ ROWS = [
     ('ssh box-b allow', 0, 'box-b: agent ssh allowed\n'),
     ('ssh box-b block', 0, 'box-b: agent ssh blocked\n'),
     ('console box-a --kind ssh --kind url --ssh-alias box-a --url https://box-a.example.test/', 0, 'ok\n'),
+    ('oob', 2, '', 'hw oob: show|set|rm|status|sensors|log|screen|power|boot\n'),
+    ('oob set box-a bmc --kind redfish --url https://bmc.example.test --user root --ref bmc-a --cert-sha256 ' + 'ab' * 32
+     + ' --serial idrac --serial-alias box-a', 0, 'ok\n'),
+    ('oob show box-a', 0,
+     '{"bmc": {"cert_sha256": "' + 'ab' * 32 + '", "kind": "redfish", "ref": "bmc-a", "serial": "idrac", "serial_alias": "box-a", '
+     '"url": "https://bmc.example.test", "user": "root"}}\n'),
+    ('oob status box-a', 0, '{"did": "status", "value": null}\n'),
+    ('oob sensors box-a', 0, '{"did": "sensors", "value": null}\n'),
+    ('oob log box-a', 0, '{"did": "log", "value": null}\n'),
+    ('oob screen box-a shot.png', 0, 'saved shot.png (png)\n'),
+    ('oob boot box-a bios', 0, '{"did": "boot", "value": "bios"}\n'),
+    ('oob power box-a reset', 1, '', 'hw: not confirmed; nothing changed\n', 'n', 'reset box-a? What runs on it ends. [y/N]: '),
+    ('oob power box-a reset --yes', 0, '{"did": "power", "value": "reset"}\n'),
+    ('oob rm box-a bmc', 0, 'ok\n'),
+    ('perm', 2, '', 'hw perm: list|set|rm\n'),
+    ('perm set coder --machine box-a --allow oob_power --deny exec --clear sudo', 0,
+     'saved the permissions of coder on box-a\n'),
+    ('perm rm coder --machine box-a', 0, 'removed the permissions set for coder on box-a\n'),
+    ('perm list', 0,
+     '{"agents": {}, "defaults": {"exec": true, "fs_read": true, "fs_write": true, '
+     '"oob_console": false, "oob_power": false, "oob_read": true, "proc": true, "pty": true, "script": true, "stats": true, '
+     '"sudo": true}}\n'),
     ('notes box-a rack-4', 0, 'ok\n'),
     ('notes box-a', 0, 'rack-4\n'),
     ('notes box-a --clear', 0, 'ok\n'),
@@ -297,6 +320,9 @@ class Base(unittest.TestCase):
                         "policy": policy and policy["preset"], "preset": preset}),
                 mock.patch.multiple(report, render=lambda _inv, fmt, _health: f"report as {fmt}",
                                     notify=lambda _text, target: bool(target)),
+                mock.patch.object(oob_tools, "operate", lambda _rec, op, value=None, **_kw: (
+                    ("redfish", b"\x89PNG", "") if op == "screen" else {"did": op, "value": value})),
+                mock.patch.object(pathlib.Path, "write_bytes", lambda _path, data: len(data)),
                 mock.patch.object(probe, "run", lambda inv, only=None: {"probed": [inv.get(only)["machine"]]}),
                 mock.patch.object(bindings, "list_bindings", lambda _root=None: [
                     {"profile": "coder", "backend": "horos", "machine": "box-a", "bound": True}]),

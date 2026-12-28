@@ -18,6 +18,9 @@ from . import cred_ca as cred_ca_mod
 from . import cred_vault as cred_vault_mod
 from . import credentials as credentials_mod
 from . import host
+from . import oob as oob_mod
+from . import oob_tools
+from . import permissions as permissions_mod
 from . import probe as probe_mod
 from . import report as report_mod
 from . import teams as teams_mod
@@ -259,6 +262,7 @@ def cli(args) -> int:
                 print("hw: not confirmed; nothing changed", file=sys.stderr)
                 return 1
             res = life.retire(args.machine, args.force_forget); _health().forget(args.machine)
+            permissions_mod.Permissions().forget(args.machine)
             if warning := (res.get("uninstall") or {}).get("warning"):
                 print(warning)
             print(f"retired {args.machine}")
@@ -307,6 +311,10 @@ def cli(args) -> int:
                 print(inv.get(args.machine)["notes"])
         elif cmd == "team":
             return _team_cli(args)
+        elif cmd == "perm":
+            return _perm_cli(args, inv)
+        elif cmd == "oob":
+            return _oob_cli(args, inv)
         elif cmd == "cred":
             return _cred_cli(args, inv)
         elif cmd == "agent":
@@ -332,7 +340,7 @@ def cli(args) -> int:
             res = probe_mod.run(inv, only=args.machine)
             print(json.dumps(res, default=str))
         else:
-            print("hw: list|add|retire|type|lock|watch|contact|ssh|agent|report|import|migrate-contact|console|notes|team|discover|probe")
+            print("hw: list|add|retire|type|lock|watch|contact|ssh|agent|report|import|migrate-contact|console|notes|team|perm|oob|discover|probe")
         return 0
     except (HorosError, AgentError, agent_policy_mod.PolicyError, ValueError) as exc:  # R2-04 P1: policy/log inputs
         print(f"hw: {exc}", file=sys.stderr)
@@ -354,6 +362,68 @@ def _team_cli(args) -> int:
     else:
         print("hw team: list|add|set|rm", file=sys.stderr)
         return 2
+    return 0
+
+
+def _oob_cli(args, inv) -> int:
+    """A machine's BMC and IP-KVM: what is recorded, and the operator's own use of them."""
+    op = args.action
+    if op is None:
+        print("hw oob: show|set|rm|status|sensors|log|screen|power|boot", file=sys.stderr)
+        return 2
+    rec, (audit, who) = inv.get(args.machine), _operator()
+    if op == "show":
+        print(json.dumps(rec.get("oob") or {}, sort_keys=True))
+    elif op in ("set", "rm"):
+        entry = {k: getattr(args, k) for k in oob_mod.FIELDS} if op == "set" else None
+        rec = inv.set_oob(args.machine, args.slot, entry)
+        audit.write("oob_changed", machine=args.machine, slot=args.slot, entry=(rec.get("oob") or {}).get(args.slot), who=who)
+        print("ok")
+        if entry and args.url.startswith("http:"):
+            print("hw: over http the token crosses the network unencrypted; turn on HTTPS on the device if you can", file=sys.stderr)
+        if entry and rec["contact"] == "never":
+            print(f"hw: contact is never, which covers this too; allow it with: hw contact {args.machine} on-request", file=sys.stderr)
+    elif op == "screen":
+        _via, image, _text = oob_tools.operate(rec, op, audit=audit, who=who)
+        Path(args.out).write_bytes(image)
+        print(f"saved {args.out} ({oob_tools.image_type(image)})")
+    else:
+        value = {"power": getattr(args, "what", None), "boot": getattr(args, "device", None)}.get(op)
+        if op == "power" and value != "on" and not (args.yes or _says_y(args.ui, f"{value} {args.machine}? What runs on it ends.")):
+            print("hw: not confirmed; nothing changed", file=sys.stderr)
+            return 1
+        print(json.dumps(oob_tools.operate(rec, op, value, audit=audit, who=who), sort_keys=True))
+    return 0
+
+
+def _perm_cli(args, inv) -> int:
+    """The operator edits per-agent permissions here (and on the page); no agent tool can."""
+    store, cmd = permissions_mod.Permissions(), args.action
+    if cmd == "list":
+        print(json.dumps({"agents": store.load(), "defaults": permissions_mod.DEFAULTS}, sort_keys=True))
+        return 0
+    if cmd not in ("set", "rm"):
+        print("hw perm: list|set|rm", file=sys.stderr)
+        return 2
+    where = f"{args.agent} on {args.machine}" if args.machine else args.agent
+    if cmd == "rm":
+        store.remove(args.agent, args.machine)
+        changes, said = {}, f"removed the permissions set for {where}"
+    else:
+        named = [*(args.allow or []), *(args.deny or []), *(args.clear or [])]
+        if not named or len(named) != len(set(named)):
+            raise HorosError("give each right once, with --allow, --deny or --clear")
+        if args.machine:
+            inv.get(args.machine)
+        if args.agent not in [b["profile"] for b in bindings_mod.list_bindings(_state.get("hermes_root"))]:
+            raise HorosError(f"unknown hermes profile {args.agent!r}")
+        changes = {**dict.fromkeys(args.allow or [], True), **dict.fromkeys(args.deny or [], False),
+                   **dict.fromkeys(args.clear or [])}
+        store.change(args.agent, changes, args.machine)
+        said = f"saved the permissions of {where}"
+    audit, who = _operator()
+    audit.write("permissions_changed", agent=args.agent, machine=args.machine, operation=cmd, changes=changes, who=who)
+    print(said)
     return 0
 
 

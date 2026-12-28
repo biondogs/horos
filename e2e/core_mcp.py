@@ -8,7 +8,8 @@ from e2e.lib import PLUGIN_DIR, PLUGIN_SRC, PYTHON
 
 # every plugin tool, exactly: R1 inventory tools, R2-01 M4/M5 agent tools, R2-03 C8 credential reads
 HW_TOOLS = ["hw_add", "hw_board", "hw_contact", "hw_cred_due", "hw_cred_list", "hw_cred_plan", "hw_exec", "hw_list", "hw_lock",
-            "hw_ls", "hw_patch", "hw_proc_kill", "hw_proc_poll", "hw_proc_read", "hw_proc_start", "hw_pty_close",
+            "hw_ls", "hw_oob_boot", "hw_oob_keys", "hw_oob_log", "hw_oob_power", "hw_oob_screen", "hw_oob_sensors",
+            "hw_oob_serial", "hw_oob_status", "hw_patch", "hw_proc_kill", "hw_proc_poll", "hw_proc_read", "hw_proc_start", "hw_pty_close",
             "hw_pty_open", "hw_pty_run", "hw_pty_screen", "hw_pty_send", "hw_read", "hw_report", "hw_retire",
             "hw_script", "hw_search", "hw_stats", "hw_type", "hw_watch", "hw_write"]
 
@@ -35,7 +36,7 @@ def mcp_server(k):
                       ("hw_add", {"machine": "mcp-prod", "board": BOARD, "access": "none"}))
     assert out[1]["serverInfo"]["name"] == "horos" and out[1]["protocolVersion"] == "2025-06-18", out[1]
     names = sorted(t["name"] for t in out[2]["tools"])
-    assert names == HW_TOOLS and len(names) == 29, names
+    assert names == HW_TOOLS and len(names) == 37, names
     listed = out[10]
     assert listed["isError"] is False and any(m["machine"] == REMOTE for m in json.loads(listed["content"][0]["text"])["machines"]), listed
     refused = [out[i] for i in (11, 12, 13, 14)]
@@ -78,5 +79,5 @@ def skill(k):
 
 
 def steps(k):
-    return [("mcp", "MCP server in the container: initialize, 29 tools, hw_list, restricted write refused, bytes unchanged", mcp_server),
+    return [("mcp", "MCP server in the container: initialize, 37 tools, hw_list, restricted write refused, bytes unchanged", mcp_server),
             ("skill", "horos:horos loads through Hermes and is the repo's SKILL.md", skill)]

@@ -59,8 +59,8 @@ URLs. Without it every container is always removed, even when a check or the sta
 
 ## Suites
 
-- **smoke** (`checks_smoke.py`): plugin enable/list/validate, `hermes hw list`, the 29 `hw_*` tools (nine inventory and three
-  credential tools, the eight M4 agent tools and the nine M5 `hw_proc_*`/`hw_pty_*` tools) and the `horos:horos` skill registered in Hermes'
+- **smoke** (`checks_smoke.py`): plugin enable/list/validate, `hermes hw list`, the 37 `hw_*` tools (nine inventory and three
+  credential tools, the eight `hw_oob_*`, the eight M4 agent tools and the nine M5 `hw_proc_*`/`hw_pty_*` tools) and the `horos:horos` skill registered in Hermes'
   plugin manager, `ssh e2e-remote true` from inside the container,
   webapp login, `GET /api/plugins/horos/entities` = 200 with the session and 401 without.
 - **core** (`checks_core.py`, helpers `core_support.py`, `core_health.py`, `core_mcp.py`): every server-side feature,
@@ -77,7 +77,7 @@ URLs. Without it every container is always removed, even when a check or the sta
     `/entities` history) touches only watched machines; `GET .../metrics` (200 `text/plain; version=0.0.4`, `up` 1/0, 401
     anonymous), `/entities` JSON, `hw report` md + json with health.
   - *mcp / skill*: `python3 -m horos.mcp_server --inventory <container inventory>` run inside the container (initialize,
-    29 tools, `hw_list`, restricted writes and, at dev level, the operator-only changes refused with `isError` and the inventory
+    37 tools, `hw_list`, restricted writes and, at dev level, the operator-only changes refused with `isError` and the inventory
     bytes unchanged, freezing allowed and undone); `horos:horos` through `skill_view` is the repo's `horos/skills/horos/SKILL.md`.
   - *no ssh to a never box*: a wrapper at `/usr/local/bin/ssh` inside the container logs every spawned ssh; checks count
     calls per alias (`ssh -G`, a local config lookup, is no contact and counts only for the never alias, which must have none; `e2e-down` exactly the one click). It is removed at the end.
@@ -144,7 +144,7 @@ URLs. Without it every container is always removed, even when a check or the sta
   ssh. Checks a-c run inside the container through Hermes' own plugin manager, prompt builder and tool registry and need
   no remote: (a) the skill file `find_plugin_skill('horos:horos')` resolves is byte-identical (sha256, size) to the
   repo's `horos/skills/horos/SKILL.md`; (b) `agent.prompt_builder.build_skills_system_prompt()` has an `<available_skills>`
-  block with the `horos:horos` row carrying the skill's description; (c) all 29 `hw_*` tools: the registry entry's
+  block with the `horos:horos` row carrying the skill's description; (c) all 37 `hw_*` tools: the registry entry's
   schema and description and the `get_definitions()` payload the model receives carry `horos.SCHEMAS` as their `parameters`, and
   `horos.agent_tools.SCHEMAS` is unchanged inside it. (d) "live model uses hw_* not ssh" is opt-in
   (`HOROS_E2E_LLM_ENV`, else SKIP with that reason): it installs the pinned agent on a test machine as the tools
@@ -256,6 +256,12 @@ URLs. Without it every container is always removed, even when a check or the sta
   retires both machines, recording cleanup failures in the report.
   Command: `python3 -m e2e.run --suite teams`.
 
+- **oob** (`checks_oob.py`): per-agent permissions and BMC / IP-KVM control, local only with no remote. The devices are
+  `tests/fake_oob.py` inside the Hermes container (one simulated machine behind an iDRAC-like BMC, a JetKVM and a PiKVM on real HTTPS
+  ports), their secret is in a real Vaultwarden. Two profiles share the inventory: the one without grants reads and is refused the
+  rest; the granted one finds a kernel panic on the screen, resets, repairs at the rescue prompt, reboots and reads the login prompt,
+  and its grant stops at a production machine. Then the page in Chromium (permissions, status, sensors, power confirm, form) at two
+  widths and themes, the secret in no file or log, and retiring. Simulated devices do not prove a vendor's firmware: check a real one.
 - **parity** (`checks_parity.py`): R2-04 P1 operations through a real signed-in dashboard session and `hermes hw`,
   local-only except for agent policy/log. When no remote is configured, the suite installs and restores disposable
   `e2e-remote` and `e2e-down` aliases in the container's SSH config. The route lists the container's literal SSH Host aliases; route add/edit

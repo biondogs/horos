@@ -6,7 +6,7 @@
 // add / adopt / edit, bound agents) and the reviewed Console button. Consoles dock in a
 // resizable panel beside the inventory (one pane per open session, hidden with none open); Pop out re-opens one machine
 // on #/horos/console?machine=<id> in a new tab.
-// Backend: /api/plugins/horos/{entities,machines,teams,ssh-hosts,bindings,health/<id>/check,console/<id>/nonce,console/ws}.
+// Backend: /api/plugins/horos/{entities,machines,teams,permissions,ssh-hosts,bindings,health/<id>/check,console/<id>/nonce,console/ws}.
 //
 // Rules this file keeps (same as the reviewed dashboard page):
 //  - credentials stay in the browser cookie: plain same-origin fetch, never ctx.rest (the webapp bridge
@@ -67,6 +67,16 @@ const CRED_LEVELS = ['restricted', 'production', 'staging', 'test', 'dev', 'prot
 // (mirrors store.NOTES_MAX; the server is the authority).
 const TEAM_COLUMNS = ['Team', 'Hardware boards', 'Kanban boards', 'Agent profiles', 'Actions']
 const NOTES_MAX = 4096
+// Per-agent permissions: what each right is called here (keys mirror permissions.RIGHTS; one this page does not know shows its key).
+// BMC and IP-KVM: the kinds per slot with what their url looks like, and what each kind can do (mirrors oob.KINDS and the classes' can).
+const OOB_SLOTS = [['bmc', 'BMC'], ['kvm', 'IP-KVM']]
+const OOB_KINDS = { bmc: [['redfish', 'Redfish (iDRAC, iLO, Supermicro)'], ['ipmi', 'IPMI (needs ipmitool on the gateway)']], kvm: [['jetkvm', 'JetKVM (firmware 0.5.12 or later)'], ['pikvm', 'PiKVM']] }
+const OOB_URLS = { redfish: 'https://', ipmi: 'ipmi://', jetkvm: 'https://', pikvm: 'https://' }
+const OOB_CAN = { redfish: ['sensors', 'log', 'power', 'boot', 'screen'], ipmi: ['sensors', 'log', 'power', 'boot'], jetkvm: ['power', 'screen'], pikvm: ['power', 'screen'] }
+const OOB_POWER = [['on', 'Power on'], ['off', 'Shut down (asks the system)'], ['reset', 'Reset'], ['cycle', 'Power cycle'], ['force_off', 'Force off']]
+const OOB_BOOT = [['bios', 'Firmware setup'], ['pxe', 'Network (PXE)'], ['disk', 'Disk'], ['cd', 'CD'], ['usb', 'USB'], ['none', 'As usual']]
+const PERM_COLUMNS = ['Agent', 'On every machine', 'Exceptions', 'Actions']
+const PERM_LABELS = { stats: 'Read stats', fs_read: 'Read files', fs_write: 'Write files', exec: 'Run commands', script: 'Run scripts', proc: 'Background jobs', pty: 'Terminals', sudo: 'Use sudo', oob_read: 'See power, sensors and screen (BMC / KVM)', oob_power: 'Control power and boot (BMC / KVM)', oob_console: 'Type on the remote console (BMC / KVM)' }
 // Recent checks in the details: the newest 5 of the 20 health.json keeps (health.HISTORY_MAX).
 const HISTORY_SHOWN = 5
 // R2-04 P1: the edit form's "leave the ssh alias as it is" choice. No Host of an ssh config can equal it: a Host token
@@ -682,7 +692,7 @@ function agentStats(d, up) {
 // ---- the page ------------------------------------------------------------------------------------------
 async function start(list, dock, g, ctx) {
   const f = g.fetch.bind(g)
-  const state = { data: { entities: [] }, q: '', board: '', type: '', selected: null, surface: { supported: true }, msg: null, busy: {}, form: null, retiring: null, limit: null, dead: false, timer: null, policy: null, agentStats: null, agentTimer: null, agentBox: null, creds: null, credStatus: '', credKind: '', credLevel: '', credPlan: {}, credRows: {}, credBoxes: {}, credVault: {}, vault: null, teams: null, teamsErr: null, teamsOpen: false, teamForm: null, hosts: null, bindings: null, sub: null }
+  const state = { data: { entities: [] }, q: '', board: '', type: '', selected: null, surface: { supported: true }, msg: null, busy: {}, form: null, retiring: null, limit: null, dead: false, timer: null, policy: null, agentStats: null, agentTimer: null, agentBox: null, creds: null, credStatus: '', credKind: '', credLevel: '', credPlan: {}, credRows: {}, credBoxes: {}, credVault: {}, vault: null, teams: null, teamsErr: null, teamsOpen: false, teamForm: null, perms: null, permsErr: null, permsOpen: false, permEdit: null, oob: {}, oobBusy: {}, hosts: null, bindings: null, sub: null }
   const json = { 'Content-Type': 'application/json' }
 
   async function call(method, path, body) {
@@ -706,7 +716,8 @@ async function start(list, dock, g, ctx) {
   const unsupported = el('div'), toolbar = st('div', S.bar), msgBox = el('div'), formBox = el('div'), tableBox = el('div')
   const credBox = el('div')
   const teamBox = st('div', 'display:none', null, { 'data-testid': 'horos-teams-box' }) // R2-04 T1: closed, it takes no room (not even a gap)
-  ;[unsupported, toolbar, msgBox, formBox, teamBox, tableBox, credBox].forEach(n => list.appendChild(n))
+  const permBox = st('div', 'display:none', null, { 'data-testid': 'horos-perms-box' })
+  ;[unsupported, toolbar, msgBox, formBox, teamBox, permBox, tableBox, credBox].forEach(n => list.appendChild(n))
   const consoles = createConsoles(dock)
   const prompts = createPrompts()
   const live = new Set() // teardown of every open pane's socket; ctx.onDispose (via dispose) closes them all
@@ -729,6 +740,8 @@ async function start(list, dock, g, ctx) {
   const teamsBtn = button('Teams', S.btnGhost, 'horos-teams-toggle', () => { state.teamsOpen = !state.teamsOpen; state.teamForm = null; renderTeams() })
   teamsBtn.setAttribute('aria-expanded', 'false')
   toolbar.appendChild(addBtn); toolbar.appendChild(refreshBtn); toolbar.appendChild(teamsBtn)
+  const permsBtn = toolbar.appendChild(button('Agent permissions', S.btnGhost, 'horos-perms-toggle', () => { state.permsOpen = !state.permsOpen; state.permEdit = null; renderPerms(); if (state.permsOpen) fetchPerms() }))
+  permsBtn.setAttribute('aria-expanded', 'false')
   search.addEventListener('input', () => { state.q = search.value || ''; renderTable() })
 
   // The message line sits under the toolbar, so an error is brought into view: a click whose confirm has gone leaves nothing
@@ -930,6 +943,7 @@ async function start(list, dock, g, ctx) {
       p.appendChild(g2)
     }
     if (ent.contact === 'connected') { renderAgent(p, ent); renderPolicy(p, ent) }
+    renderOob(p, ent)
     renderCreds(p, ent, dl)
     const act = st('div', S.actions)
     const cb = checkButton(ent); if (cb) act.appendChild(cb)
@@ -2056,6 +2070,238 @@ async function start(list, dock, g, ctx) {
     return pad
   }
 
+  // ---- BMC and IP-KVM: what is recorded, and one operation per click. Rendering contacts nothing. ----
+  function oobPath(ent, slot) { return '/machines/' + encodeURIComponent(ent.id) + '/oob' + (slot ? '/' + slot : '') }
+
+  function renderOob(panel, ent) {
+    const block = ent.oob || {}, have = OOB_SLOTS.filter(s => block[s[0]]), frozen = ent.lock === 'frozen'
+    const box = panel.appendChild(st('div', CRED_BOX_STYLE, null, { 'data-testid': 'horos-oob' }))
+    const head = box.appendChild(st('div', S.panelHead)), tools = st('div', S.actions)
+    head.appendChild(st('h3', S.h3 + ';font-size:0.875rem', 'BMC and IP-KVM')); head.appendChild(tools)
+    OOB_SLOTS.filter(s => !block[s[0]]).forEach(s => { subOpeners['oob-' + s[0]] = tools.appendChild(button('Add ' + s[1], S.btnGhost, 'horos-oob-add-' + s[0], () => oobForm(ent, s), frozen ? 'Frozen: unlock it first' : null)) })
+    if (!have.length) { box.appendChild(st('p', S.why, 'None recorded. With a BMC (iDRAC, iLO, IPMI) or an IP-KVM you can see the screen, read the hardware log and switch the power while the system is down.')); return }
+    const dl = box.appendChild(st('dl', S.dl))
+    have.forEach(s => {
+      const e = block[s[0]], row = st('span', S.actions)
+      row.appendChild(el('span', {}, e.kind + ' at ' + e.url + (e.user ? ' as ' + e.user : '') + ', vault ref ' + e.ref + (e.serial ? ', serial console through ' + e.serial_alias : '')))
+      if (/^https?:/.test(e.url)) row.appendChild(st('a', S.link, 'Open its web page', { href: e.url, target: '_blank', rel: 'noopener noreferrer', 'data-testid': 'horos-oob-open' }))
+      subOpeners['oob-' + s[0]] = row.appendChild(button('Change', S.btnGhost, 'horos-oob-edit-' + s[0], () => oobForm(ent, s), frozen ? 'Frozen: unlock it first' : null))
+      dlRow(dl, s[1], row).setAttribute('style', S.dt + ';align-self:baseline')
+      row.setAttribute('style', S.actions + ';align-items:baseline')
+      row.parentNode.setAttribute('style', S.dd + ';align-self:baseline')
+    })
+    const can = op => have.some(s => OOB_CAN[block[s[0]].kind].indexOf(op) >= 0), busy = state.oobBusy[ent.id]
+    const off = busy ? 'Waiting for the device' : frozen ? 'Frozen: unlock it first' : ent.contact === 'never' ? 'Contact is never: set it to on-request first' : null
+    const act = box.appendChild(st('div', S.actions))
+    ;[['status', 'Status'], ['screen', 'Screenshot'], ['sensors', 'Sensors'], ['log', 'Event log']].forEach(o => {
+      if (o[0] === 'status' || can(o[0])) act.appendChild(button(o[1], S.btnGhost, 'horos-oob-' + o[0], () => oobRun(ent, o[0]), off))
+    })
+    if (can('power')) act.appendChild(button('Power\u2026', S.btnDanger, 'horos-oob-power', () => oobAsk(ent, 'power'), off))
+    if (can('boot')) act.appendChild(button('Next boot\u2026', S.btnGhost, 'horos-oob-boot', () => oobAsk(ent, 'boot'), off))
+    if (off && !busy) box.appendChild(st('p', S.why, off))
+    const out = box.appendChild(st('div', S.stack, null, { role: 'status', 'data-testid': 'horos-oob-result' }))
+    if (busy) out.appendChild(st('p', S.why, 'Asking the device\u2026'))
+    else if (state.oob[ent.id]) oobResult(out, ent, state.oob[ent.id])
+  }
+
+  function oobResult(out, ent, r) {
+    out.appendChild(st('p', S.why, r.title + ', ' + when(r.at)))
+    if (r.error) { out.appendChild(st('p', S.refused, r.error)); return }
+    const b = r.body, dl = st('dl', S.dl)
+    if (r.op === 'status') {
+      OOB_SLOTS.filter(s => b[s[0]]).forEach(s => {
+        const x = b[s[0]], next = x.next_boot && x.next_boot.enabled && x.next_boot.enabled !== 'Disabled' ? 'next boot: ' + x.next_boot.device : ''
+        dlRow(dl, s[1], x.error || ['power ' + x.power, x.health && 'health ' + x.health, x.model, x.serial_number && 'serial ' + x.serial_number, x.bios && 'BIOS ' + x.bios, (x.faults || []).join(', '), next].filter(Boolean).join('; '))
+      })
+      out.appendChild(dl)
+    } else if (r.op === 'screen') out.appendChild(st('img', 'display:block;max-width:100%;border:1px solid var(--color-border, var(--dt-border));border-radius:8px', null, { src: b.image, alt: 'Screen of ' + ent.machine + (b.text ? ': ' + b.text : ''), 'data-testid': 'horos-oob-image' }))
+    else if (r.op === 'sensors') { b.sensors.forEach(x => dlRow(dl, x.name, [x.value == null ? 'no reading' : x.value + (x.unit ? ' ' + x.unit : ''), x.health && x.health !== 'OK' ? x.health : ''].filter(Boolean).join('; '))); out.appendChild(b.sensors.length ? dl : st('p', S.why, 'The BMC reports no sensors.')) }
+    else if (r.op === 'log') { b.entries.forEach(x => dlRow(dl, x.at || '\u2014', (x.severity && x.severity !== 'OK' ? x.severity + ': ' : '') + x.message)); out.appendChild(b.entries.length ? dl : st('p', S.why, 'The event log is empty.')) }
+    else out.appendChild(st('p', '', r.op === 'power' ? 'Sent. Ask for the status in a moment: a system takes from seconds to minutes.' : 'Set for the next boot only. It applies when the machine restarts.'))
+  }
+
+  async function oobRun(ent, op, value, title) {
+    state.oobBusy[ent.id] = true; renderDetail()
+    let r = null
+    try { r = await call('POST', oobPath(ent), Object.assign({ confirm: true, op: op }, value ? { value: value } : {})) } catch (e) { /* network: said below */ }
+    delete state.oobBusy[ent.id]
+    state.oob[ent.id] = { op: op, at: Date.now() / 1000, title: title || { status: 'Status', screen: 'Screenshot', sensors: 'Sensors', log: 'Event log, newest first' }[op], body: r && r.ok ? r.body : null, error: r ? (r.ok ? null : refusal(r)) : 'Could not reach the Horos backend (network error)' }
+    renderDetail()
+  }
+
+  function oobAsk(ent, op) {
+    const power = op === 'power', list = power ? OOB_POWER : OOB_BOOT
+    const p = st('form', S.panel, null, { 'data-testid': 'horos-oob-ask', 'aria-label': (power ? 'Power of ' : 'Next boot of ') + ent.machine })
+    p.appendChild(st('h3', S.h3, (power ? 'Power of ' : 'Next boot of ') + ent.machine))
+    const pick = select(list, list[0][0], 'horos-oob-pick', power ? 'Power action' : 'Boot from')
+    p.appendChild(field(power ? 'Action' : 'Boot from, the next time only', pick))
+    if (power) p.appendChild(st('p', S.notice, 'Everything but Power on ends what runs on the machine. Reset, power cycle and force off cut it off without a shutdown and can lose data.'))
+    const act = p.appendChild(st('div', S.actions))
+    act.appendChild(st('button', power ? S.btnDanger : S.btn, power ? 'Confirm' : 'Set', { type: 'submit', 'data-testid': 'horos-oob-ok' }))
+    act.appendChild(button('Cancel', S.btnGhost, 'horos-oob-cancel', () => closeSub(true)))
+    p.addEventListener('submit', ev => {
+      if (ev && ev.preventDefault) ev.preventDefault()
+      const value = pick.value, name = list.filter(x => x[0] === value)[0][1]
+      closeSub()
+      oobRun(ent, op, value, (power ? 'Power: ' : 'Next boot: ') + name)
+    })
+    openSub(ent, 'acts', 'bind', p, pick)
+  }
+
+  function oobForm(ent, s) {
+    const slot = s[0], now = (ent.oob || {})[slot], f = {}, title = (now ? 'Change the ' : 'Add a ') + s[1]
+    const p = st('form', S.panel, null, { 'data-testid': 'horos-oob-form', 'aria-label': title + ' of ' + ent.machine })
+    p.appendChild(st('h3', S.h3, title))
+    const grid = p.appendChild(st('div', S.formGrid)), rows = {}
+    const put = (key, label, node) => { f[key] = node; rows[key] = grid.appendChild(field(label, node)) }
+    const text = (key, label, attrs) => { put(key, label, st('input', S.field, null, Object.assign({ type: 'text', 'aria-label': label, 'data-testid': 'horos-oob-f-' + key }, attrs))); f[key].value = (now && now[key]) || '' }
+    put('kind', 'Kind', select(OOB_KINDS[slot], now ? now.kind : OOB_KINDS[slot][0][0], 'horos-oob-f-kind', 'Kind'))
+    text('url', 'Address', { required: 'required' })
+    text('user', 'Login user')
+    text('ref', 'Vault ref (a name, never a value)', { required: 'required', placeholder: 'item-name#' + CRED_PW })
+    text('cert_sha256', 'Certificate to trust (sha256, for a self-signed one)')
+    if (slot === 'bmc') {
+      put('serial', 'Serial console', select([['', 'none'], ['idrac', 'iDRAC'], ['ilo', 'iLO'], ['supermicro', 'Supermicro']], (now && now.serial) || '', 'horos-oob-f-serial', 'Serial console'))
+      text('serial_alias', 'Its ssh config Host (key login to the BMC)')
+    }
+    const styles = {}
+    Object.keys(rows).forEach(x => { styles[x] = rows[x].getAttribute('style') || '' })
+    const hint = p.appendChild(st('p', S.why, ''))
+    function fit() { // only the fields the kind uses; the rest is neither shown nor sent
+      const k = f.kind.value, show = { user: k !== 'jetkvm', cert_sha256: k !== 'ipmi', serial: k === 'redfish', serial_alias: k === 'redfish' }
+      Object.keys(show).forEach(x => { if (rows[x]) rows[x].setAttribute('style', show[x] ? styles[x] : 'display:none') })
+      if (!f.url.value || /^(https|ipmi):\/\/$/.test(f.url.value)) f.url.value = OOB_URLS[k]
+      hint.textContent = k === 'jetkvm' ? 'On the JetKVM turn on Settings > Access > Agents and API, make a token with the Control role (not Admin) and store it in your vault.'
+        : 'The ' + CRED_PW + ' stays in your vault; Horos reads it for each use. Saving contacts nothing: use Status afterwards. If the device signed its own certificate, Status shows the sha256 to compare and enter here.'
+      return show
+    }
+    f.kind.addEventListener('change', fit); fit()
+    const said = p.appendChild(refusedLine('horos-oob-refused')), act = p.appendChild(st('div', S.actions))
+    act.appendChild(st('button', S.btn, 'Save', { type: 'submit', 'data-testid': 'horos-oob-save' }))
+    if (now) act.appendChild(button('Remove', S.btnDanger, 'horos-oob-remove', () => mutate('DELETE', oobPath(ent, slot), undefined, 'Removed the ' + s[1] + ' of ' + ent.machine, () => { delete state.oob[ent.id]; return subSaved(p, reload) }).then(ok => { if (!ok) refuse(said, state.msg.text) })))
+    act.appendChild(button('Cancel', S.btnGhost, 'horos-oob-f-cancel', () => closeSub(true)))
+    p.addEventListener('submit', ev => {
+      if (ev && ev.preventDefault) ev.preventDefault()
+      const show = fit(), body = {}
+      Object.keys(f).forEach(k => { const v = (f[k].value || '').trim(); if (v && show[k] !== false) body[k] = v })
+      mutate('PUT', oobPath(ent, slot), body, 'Saved the ' + s[1] + ' of ' + ent.machine, () => { delete state.oob[ent.id]; return subSaved(p, reload) }).then(ok => { if (!ok) refuse(said, state.msg.text) })
+    })
+    openSub(ent, 'acts', 'oob-' + slot, p, f.kind)
+  }
+
+  // Per-agent permissions: every Hermes profile, what is set for it, and one open form. They only narrow; the server checks them.
+  let permOpeners = {}, permsDrawn = null
+
+  function permLabel(right) { return PERM_LABELS[right] || right }
+  function permsNow() { return JSON.stringify([state.permsOpen, state.perms, state.permsErr]) }
+
+  async function fetchPerms() {
+    let r = null
+    try { r = await call('GET', '/permissions') } catch (e) { /* network: said below */ }
+    state.perms = r && r.ok ? r.body : null
+    state.permsErr = state.perms ? null : 'Agent permissions could not be loaded' + (r ? ': ' + refusal(r) : ' (network error)')
+    if (!state.permEdit && permsNow() !== permsDrawn) renderPerms()
+  }
+
+  function closePermForm() {
+    const back = state.permEdit
+    state.permEdit = null
+    renderPerms()
+    if (permOpeners[back]) permOpeners[back].focus()
+  }
+  async function permSaved() { await fetchPerms(); if (state.permEdit) closePermForm() }
+
+  function rightsText(rights) {
+    return state.perms.rights.filter(k => k in rights).map(k => (rights[k] ? 'Allow: ' : 'Deny: ') + permLabel(k))
+  }
+
+  function renderPerms() {
+    permBox.textContent = ''
+    permOpeners = {}; permsDrawn = permsNow()
+    permsBtn.setAttribute('aria-expanded', String(state.permsOpen))
+    permBox.setAttribute('style', state.permsOpen ? '' : 'display:none')
+    if (!state.permsOpen) return
+    const box = permBox.appendChild(st('section', S.panel, null, { 'data-testid': 'horos-perms', 'aria-label': 'Agent permissions' }))
+    box.appendChild(st('h3', S.h3, 'Agent permissions'))
+    box.appendChild(st('p', S.why, 'What each agent (a Hermes profile) may do. A machine\'s type and policy stay the limit: allowing a right here never goes past them.'))
+    if (!state.perms) {
+      box.appendChild(state.permsErr ? st('p', S.notice, state.permsErr, { role: 'status', 'data-testid': 'horos-perms-error' }) : st('p', S.why, 'Loading agent permissions\u2026'))
+      return
+    }
+    const p = state.perms, off = p.rights.filter(k => !p.defaults[k]).map(permLabel)
+    box.appendChild(st('p', S.why, 'Without a setting, everything is allowed except: ' + off.join('; ') + '.'))
+    const gone = Object.keys(p.agents).filter(a => p.profiles.indexOf(a) < 0)
+    const wrap = box.appendChild(st('div', S.tableWrap)), table = wrap.appendChild(st('table', S.table, null, { 'data-testid': 'horos-perm-table' }))
+    const hr = table.appendChild(el('thead')).appendChild(el('tr')), tb = table.appendChild(el('tbody'))
+    PERM_COLUMNS.forEach(h => hr.appendChild(st('th', S.th, h, { scope: 'col' })))
+    p.profiles.concat(gone).forEach(agent => {
+      const entry = p.agents[agent], tr = tb.appendChild(el('tr', { 'data-agent': agent })), own = entry ? rightsText(entry.rights) : []
+      tr.appendChild(st('td', S.tdMain, agent + (gone.indexOf(agent) >= 0 ? ' (no such profile)' : '')))
+      if (own.length) tr.appendChild(chipCell(own))
+      else tr.appendChild(st('td', S.td, 'Defaults'))
+      tr.appendChild(chipCell(entry ? Object.keys(entry.machines).sort().map(m => m + ' \u2014 ' + rightsText(entry.machines[m]).join(', ')) : []))
+      const act = tr.appendChild(st('td', S.td)).appendChild(st('div', S.actions))
+      const edit = act.appendChild(button('Edit', S.btnGhost, 'horos-perm-edit', () => { state.permEdit = agent; renderPerms() }))
+      edit.setAttribute('aria-label', 'Edit permissions of ' + agent)
+      permOpeners[agent] = edit
+      if (state.permEdit === agent) {
+        const cell = st('td', S.inlineCell, null, { colspan: String(PERM_COLUMNS.length) }), row = tb.appendChild(el('tr', { 'data-testid': 'horos-perm-inline' }))
+        cell.appendChild(permForm(agent, entry || { rights: {}, machines: {} })); row.appendChild(cell)
+      }
+    })
+  }
+
+  // One Default / Allow / Deny choice per right, for every machine and for each machine with exceptions. Save replaces the entry.
+  function permForm(agent, entry) {
+    const p = state.perms, form = st('form', S.panelIn, null, { 'data-testid': 'horos-perm-form', 'aria-label': 'Permissions of ' + agent })
+    const read = [] // [machine or null, () => rights]
+    form.appendChild(st('h3', S.h3, 'Permissions of ' + agent))
+    function choices(at, machine, rights) {
+      const grid = at.appendChild(st('div', S.formGrid)), picks = p.rights.map(k => {
+        const unset = machine ? 'Same as every machine' : 'Default (' + (p.defaults[k] ? 'allowed' : 'denied') + ')'
+        const s = select([['', unset], ['allow', 'Allow'], ['deny', 'Deny']], k in rights ? (rights[k] ? 'allow' : 'deny') : '', 'horos-perm-right', permLabel(k) + (machine ? ' on ' + machine : ' on every machine'))
+        s.setAttribute('data-right', k); s.setAttribute('data-machine', machine || '')
+        grid.appendChild(field(permLabel(k), s))
+        return [k, s]
+      })
+      const row = [machine, () => { const out = {}; picks.forEach(x => { if (x[1].value) out[x[0]] = x[1].value === 'allow' }); return out }]
+      read.push(row)
+      return row
+    }
+    form.appendChild(st('strong', '', 'On every machine'))
+    choices(form, null, entry.rights)
+    const extra = form.appendChild(st('div', S.stack)), adder = form.appendChild(st('div', S.actions))
+    function fillAdder() {
+      adder.textContent = ''
+      const left = uniq('machine').filter(m => !read.some(r => r[0] === m))
+      if (!left.length) return
+      const pick = adder.appendChild(select([['', 'Choose a machine']].concat(left.map(m => [m, m])), '', 'horos-perm-machine', 'Machine for an exception'))
+      adder.appendChild(button('Add exception', S.btnGhost, 'horos-perm-add', () => { if (pick.value) { addMachine(pick.value, {}); fillAdder() } }))
+    }
+    function addMachine(m, rights) {
+      const box = extra.appendChild(st('div', TEAM_ADD_STYLE, null, { role: 'group', 'aria-label': 'Exceptions on ' + m, 'data-testid': 'horos-perm-exception' }))
+      const top = box.appendChild(st('div', S.panelHead))
+      top.appendChild(st('strong', '', 'Only on ' + m))
+      const row = choices(box, m, rights)
+      top.appendChild(button('Remove exception', S.btnGhost, 'horos-perm-drop', () => { read.splice(read.indexOf(row), 1); box.remove(); fillAdder() }))
+    }
+    Object.keys(entry.machines).sort().forEach(m => addMachine(m, entry.machines[m]))
+    fillAdder()
+    const said = form.appendChild(refusedLine('horos-perm-refused')), act = form.appendChild(st('div', S.actions))
+    act.appendChild(st('button', S.btn, 'Save', { type: 'submit', 'data-testid': 'horos-perm-save' }))
+    act.appendChild(button('Cancel', S.btnGhost, 'horos-perm-cancel', closePermForm))
+    form.addEventListener('keydown', ev => { if (ev.key === 'Escape') closePermForm() })
+    form.addEventListener('submit', ev => {
+      if (ev && ev.preventDefault) ev.preventDefault()
+      const body = { rights: {}, machines: {} }, path = '/permissions/' + encodeURIComponent(agent)
+      read.forEach(r => { const got = r[1](); if (!r[0]) body.rights = got; else if (Object.keys(got).length) body.machines[r[0]] = got })
+      const empty = !Object.keys(body.rights).length && !Object.keys(body.machines).length
+      if (empty && !p.agents[agent]) { closePermForm(); return }
+      mutate(empty ? 'DELETE' : 'PUT', path, empty ? undefined : body, 'Saved permissions of ' + agent, permSaved).then(ok => { if (!ok) refuse(said, state.msg.text) })
+    })
+    return form
+  }
+
   async function checkNow(ent) {
     state.busy[ent.id] = true; renderTable(); renderDetail()
     try {
@@ -2103,6 +2349,7 @@ async function start(list, dock, g, ctx) {
     renderFilters(); renderTable()
     if (!state.form) { renderForm(); renderDetail() }
     fetchCreds(); fetchTeams()
+    if (state.permsOpen) fetchPerms()
     // R2-04 P1: what the forms pick from; a picker that is open takes the new list in place
     fetchPicks('hosts', '/ssh-hosts', () => { if (state.form && state.form.fill) state.form.fill() })
     fetchPicks('bindings', '/bindings', () => { if (state.sub && state.sub.fill) state.sub.fill() })

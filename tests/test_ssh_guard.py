@@ -240,6 +240,18 @@ class AgentSsh(Base):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hook(cmd), cmd)
 
+    def test_a_bmc_is_never_opened_by_the_machines_agent_ssh(self):
+        self.inv.set_agent_ssh("box-a", "allowed")
+        self.inv.set_oob("box-a", "bmc", {"kind": "redfish", "url": "https://192.0.2.9", "user": "u", "ref": "r", "serial": "idrac",
+                                          "serial_alias": "a-idrac"})
+        self.inv.set_oob("box-a", "kvm", {"kind": "jetkvm", "url": "https://kvm.example.test", "ref": "r"})
+        self.ssh_config("Host a-idrac other-name\n  HostName 192.0.2.9\n")
+        for cmd in ("ssh a-idrac racadm serveraction powercycle", "ssh root@192.0.2.9", "ssh other-name", "ssh root@kvm.example.test"):
+            with self.subTest(cmd=cmd):
+                self.assertIn("hw_oob_", self.refused(cmd))
+        self.assertIsNone(self.hook("ssh box-a id"))
+        self.assertEqual({m for x in self.audit() if x["event"] == "ssh_guard_refused" for m in x["machines"]}, {"box-a"})
+
     def test_a_malformed_agent_block_still_refuses(self):
         self.edit("box-b", contact="connected", agent="bad")
         self.refused("ssh box-b id")

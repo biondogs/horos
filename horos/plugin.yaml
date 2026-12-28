@@ -20,6 +20,14 @@ provides_tools:
   - hw_list
   - hw_lock
   - hw_ls
+  - hw_oob_boot
+  - hw_oob_keys
+  - hw_oob_log
+  - hw_oob_power
+  - hw_oob_screen
+  - hw_oob_sensors
+  - hw_oob_serial
+  - hw_oob_status
   - hw_patch
   - hw_proc_kill
   - hw_proc_poll

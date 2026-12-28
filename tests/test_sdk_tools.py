@@ -1,4 +1,4 @@
-"""The hermes_sdk declarations of the 29 hw_* tools: names, required inputs, what a handler gets and what comes back."""
+"""The hermes_sdk declarations of the 37 hw_* tools: names, required inputs, what a handler gets and what comes back."""
 
 import json
 import queue
@@ -30,6 +30,9 @@ REQUIRED = {
     "hw_proc_kill": ["machine", "handle"],
     "hw_pty_open": ["machine"], "hw_pty_run": ["machine", "sid", "command"], "hw_pty_send": ["machine", "sid", "data"],
     "hw_pty_screen": ["machine", "sid"], "hw_pty_close": ["machine", "sid"],
+    "hw_oob_status": ["machine"], "hw_oob_sensors": ["machine"], "hw_oob_log": ["machine"], "hw_oob_screen": ["machine"],
+    "hw_oob_power": ["machine", "action"], "hw_oob_boot": ["machine", "device"], "hw_oob_keys": ["machine"],
+    "hw_oob_serial": ["machine"],
     "hw_cred_list": [], "hw_cred_due": [], "hw_cred_plan": ["machine", "id"],
 }
 

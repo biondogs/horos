@@ -44,6 +44,7 @@ If `hermes plugins enable` hangs in every container, a released version included
 
 - `agent.py`, `health.py`, `console.py`: always `core`, plus `health_connected` and `lifecycle`. `core` caught a health check that had lost
   the gateway's `PATH` while every unit test passed.
+- `oob.py`, `oob_tools.py`, `permissions.py`: `oob` (needs no remote). Every agent call passes `permissions.py`, so also `core` and `tools`.
 - Credentials: `credentials`, which runs a real vault. Page: `ui` and `creds_ui`. Profiles and teams: `teams`, `parity`, `backend`.
 - Before a release: all suites on the exact commit, an upgrade from the last release with data in it, and the tools, terminal, upgrade and
   key rotation against real machines. Run the scripts against throwaway machines first.

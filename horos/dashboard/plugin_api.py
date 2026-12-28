@@ -11,6 +11,7 @@ nonce record and the inventory. This module is not an agent tool and registers n
 # No `from __future__ import annotations`: pydantic must resolve NonceBody's annotations even when
 # this file is loaded by path (not registered in sys.modules).
 import asyncio
+import base64
 import datetime
 import importlib.util
 import json
@@ -103,6 +104,17 @@ def _cred_vault_mod():
 def _teams_mod():
     _pkg()
     return sys.modules[f"{_PKG}.teams"]
+
+
+def _oob_mods():
+    """(oob, oob_tools)"""
+    _pkg()
+    return sys.modules[f"{_PKG}.oob"], sys.modules[f"{_PKG}.oob_tools"]
+
+
+def _permissions_mod():
+    _pkg()
+    return sys.modules[f"{_PKG}.permissions"]
 
 
 def _bindings_mod():
@@ -240,6 +252,11 @@ class Runtime:
         """R2-04 T1: the teams file the agent paths scope by (teams.default_path); a test data_dir moves it."""
         tm = _teams_mod()
         return tm.Teams(Path(self.data_dir) / tm.default_path().name) if self.data_dir else tm.Teams()
+
+    def permissions(self):
+        """The permissions file the agent paths check; a test data_dir moves it."""
+        pm = _permissions_mod()
+        return pm.Permissions(Path(self.data_dir) / pm.default_path().name) if self.data_dir else pm.Permissions()
 
     def pump_renewals(self):
         """Spec 7.4: one scheduler pass of ssh-cert renewals (auto: true only); actor ``scheduler``."""
@@ -380,6 +397,7 @@ async def entities(request: Request):
         for rec in RT.inventory().list():
             out.append({"bound_agents": bound.get(rec["machine"], []),
                 "ssh_alias": con.validate_console(rec.get("console"))[1] if operator else None,
+                "oob": rec.get("oob") if operator and rec["valid"] else None,  # addresses and reference names, never a value
                 "id": rec["id"], "machine": rec["machine"], "board": rec["board"], "type": rec["type"],
                 "lock": rec["lock"], "contact": rec["contact"], "valid": rec["valid"],
                 "console_mode": rec["console_mode"], "agent_actions": rec["agent_actions"],
@@ -737,6 +755,30 @@ class TeamBody(BaseModel):  # R2-04 T1: the three lists replace the team's; team
     profiles: List[str] = []
 
 
+class OobEntryBody(BaseModel):  # oob.py validates the fields
+    model_config = ConfigDict(extra="forbid")
+    kind: str
+    url: str
+    ref: str
+    user: Optional[str] = None
+    cert_sha256: Optional[str] = None
+    serial: Optional[str] = None
+    serial_alias: Optional[str] = None
+
+
+class OobBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: Literal[True]
+    op: Literal["status", "sensors", "log", "screen", "power", "boot"]
+    value: Optional[str] = None
+
+
+class PermissionsBody(BaseModel):  # replaces the agent's entry; permissions.py validates the rights
+    model_config = ConfigDict(extra="forbid")
+    rights: dict
+    machines: dict = {}
+
+
 class RetireBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: Literal[True]
@@ -882,6 +924,7 @@ async def retire_machine(entity_id: str, body: RetireBody, request: Request):
         name = _machine_of(entity_id)
         out = _lifecycle(request, body.destination or "").retire(name, body.force_forget)
         RT.health_store().forget(name)
+        RT.permissions().forget(name)
         return out
     return await asyncio.to_thread(_guarded, request, go)
 
@@ -911,6 +954,79 @@ async def put_team(name: str, body: TeamBody, request: Request):
 async def delete_team(name: str, request: Request):
     """Remove the team: a member that is in no other team is then not limited by teams."""
     return _guarded(request, lambda: RT.teams().remove(name))
+
+
+# -- BMC and IP-KVM (operator clicks only) --
+def _oob_set(request, entity_id, slot, entry):
+    rec = RT.inventory().set_oob(_machine_of(entity_id), slot, entry)
+    block = rec.get("oob") or {}
+    RT.audit().write("oob_changed", machine=rec["machine"], slot=slot, entry=block.get(slot),
+                     who=_who(getattr(request.state, "session", None)), client_ip=_ip(request))
+    return {"oob": block}
+
+
+@router.put("/machines/{entity_id}/oob/{slot}")
+async def put_oob(entity_id: str, slot: str, body: OobEntryBody, request: Request):
+    return _guarded(request, lambda: _oob_set(request, entity_id, slot, body.model_dump(exclude_none=True)))
+
+
+@router.delete("/machines/{entity_id}/oob/{slot}")
+async def delete_oob(entity_id: str, slot: str, request: Request):
+    return _guarded(request, lambda: _oob_set(request, entity_id, slot, None))
+
+
+@router.post("/machines/{entity_id}/oob")
+async def use_oob(entity_id: str, body: OobBody, request: Request):
+    """One operation on the machine's BMC or IP-KVM. This contacts the device, so it is a POST and only ever a click."""
+    def go():
+        oob, oob_tools = _oob_mods()
+        rec = RT.inventory().get(_machine_of(entity_id))
+        out = oob_tools.operate(rec, body.op, body.value if body.op in ("power", "boot") else None, audit=RT.audit(),
+                                who={**_who(getattr(request.state, "session", None)), "client_ip": _ip(request)},
+                                made=oob.Controllers(rec, RT.cred_resolver()))
+        if body.op == "screen":
+            via, image, text = out
+            data = base64.b64encode(image).decode()
+            return {"via": via, "text": text, "image": f"data:image/{oob_tools.image_type(image)};base64,{data}"}
+        return out
+    return await asyncio.to_thread(_guarded, request, go)
+
+
+# -- per-agent permissions (operator clicks only; the agent paths read the same file and never write it) --
+@router.get("/permissions")
+async def list_permissions(request: Request):
+    """What is set per agent, what applies without it, and the Hermes profiles it can be set for."""
+    def go():
+        pm = _permissions_mod()
+        return {"agents": RT.permissions().load(), "rights": list(pm.RIGHTS), "defaults": pm.DEFAULTS,
+                "profiles": [b["profile"] for b in _bindings_mod().list_bindings(RT.hermes_root)]}
+    try:
+        return _guarded(request, go)
+    except Exception as e:  # noqa: BLE001 - dashboard rule: JSON errors, never a bare 500 (a hand-edited file that does not parse)
+        return JSONResponse(status_code=500, content={"detail": str(e)})
+
+
+def _permissions_audit(request, agent, operation, **fields):
+    RT.audit().write("permissions_changed", agent=agent, operation=operation, **fields,
+                     who=_who(getattr(request.state, "session", None)), client_ip=_ip(request))
+
+
+@router.put("/permissions/{agent}")
+async def put_permissions(agent: str, body: PermissionsBody, request: Request):
+    def go():
+        entry = RT.permissions().put(agent, body.rights, body.machines)
+        _permissions_audit(request, agent, "set", changes=entry)
+        return {"agent": agent, **entry}
+    return _guarded(request, go)
+
+
+@router.delete("/permissions/{agent}")
+async def delete_permissions(agent: str, request: Request):
+    def go():
+        RT.permissions().remove(agent)
+        _permissions_audit(request, agent, "rm")
+        return {"removed": agent}
+    return _guarded(request, go)
 
 
 def _lifecycle(request: Request, confirmed=None):

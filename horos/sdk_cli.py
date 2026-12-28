@@ -11,6 +11,8 @@ from hermes_sdk import CliResult, Plugin
 from . import cli
 from .console import KINDS as CONSOLE_KINDS
 from .credentials import KINDS as CRED_KINDS
+from .oob import BOOT, KINDS as OOB_KINDS, POWER, SERIAL, SLOTS
+from .permissions import RIGHTS
 from .store import CONTACTS
 
 group = Plugin()
@@ -129,6 +131,33 @@ for _action, _description in (("add", "add a team"), ("set", "replace the given 
              Arg("--kanban", "a Hermes kanban board (repeatable)", repeat=True),
              Arg("--agent", "an agent profile name (repeatable)", repeat=True))  # --profile is Hermes' own flag
 _command("hw team rm", "remove a team", Arg("name"))
+
+_command("hw perm", "what each agent (Hermes profile) may do, within a machine's level and policy (operator path)")
+_command("hw perm list", "list the permissions set per agent, and the defaults (json)")
+_command("hw perm set", "allow or deny an agent rights, on every machine or on one",
+         Arg("agent", "a Hermes profile name"), Arg("--machine", "only on this machine; it wins over the agent's own setting"),
+         Arg("--allow", "repeatable", choices=RIGHTS, repeat=True), Arg("--deny", "repeatable", choices=RIGHTS, repeat=True),
+         Arg("--clear", "back to the agent's own setting or the default (repeatable)", choices=RIGHTS, repeat=True))
+_command("hw perm rm", "remove an agent's permissions: the defaults apply again",
+         Arg("agent"), Arg("--machine", "only what is set for this machine"))
+
+_command("hw oob", "a machine's BMC (iDRAC, iLO, IPMI) and IP-KVM: they answer while its system is down (operator path)")
+_command("hw oob show", "print what is recorded (json); contacts nothing", MACHINE)
+_command("hw oob set", "record or replace a machine's BMC or IP-KVM; contacts nothing",
+         MACHINE, Arg("slot", choices=SLOTS), Arg("--kind", "required", choices=tuple(OOB_KINDS)),
+         Arg("--url", "required: https://host, ipmi://host, or http://host for a JetKVM"),
+         Arg("--user", "the login name (not for a JetKVM)"),
+         Arg("--ref", "required: vault reference NAME of the password or API token, never a value; add #password for the item's password field"),
+         Arg("--cert-sha256", "the certificate to trust, when the device signed its own"),
+         Arg("--serial", "the serial console in the BMC's ssh shell", choices=tuple(SERIAL)),
+         Arg("--serial-alias", "the ssh config Host that logs in to the BMC with a key"))
+_command("hw oob rm", "forget a machine's BMC or IP-KVM", MACHINE, Arg("slot", choices=SLOTS))
+_command("hw oob status", "ask both: power, health, what they can do (json)", MACHINE)
+_command("hw oob sensors", "temperatures, fans and power from the BMC (json)", MACHINE)
+_command("hw oob log", "the newest hardware event log entries from the BMC (json)", MACHINE)
+_command("hw oob screen", "save a screenshot of the machine's display", MACHINE, Arg("out", "file to write"))
+_command("hw oob power", "switch the machine's power", MACHINE, Arg("what", choices=POWER), Arg("--yes", "skip the confirmation prompt", flag=True))
+_command("hw oob boot", "choose what the machine boots from the next time only", MACHINE, Arg("device", choices=BOOT))
 
 _command("hw bindings", "list every Hermes profile and the machine its terminal is bound to (json)")
 _command("hw bind", "run a Hermes profile's terminal on a machine (terminal.backend horos)", Arg("profile"), MACHINE)

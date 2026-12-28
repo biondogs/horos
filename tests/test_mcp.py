@@ -65,7 +65,8 @@ class McpServerTest(unittest.TestCase):
                                       "hw_contact", "hw_report", "hw_cred_list", "hw_cred_due", "hw_cred_plan",
                                       "hw_stats", "hw_exec", "hw_script", "hw_read",
                                       "hw_write", "hw_patch", "hw_ls", "hw_search", "hw_proc_start", "hw_proc_poll",
-                                      "hw_proc_read", "hw_proc_kill", "hw_pty_open", "hw_pty_run", "hw_pty_send",
+                                      "hw_proc_read", "hw_proc_kill", "hw_oob_boot", "hw_oob_keys", "hw_oob_log", "hw_oob_power", "hw_oob_screen", "hw_oob_sensors",
+                                  "hw_oob_serial", "hw_oob_status", "hw_pty_open", "hw_pty_run", "hw_pty_send",
                                       "hw_pty_screen", "hw_pty_close"})
         for t in tools.values():
             self.assertEqual(t["inputSchema"]["type"], "object")

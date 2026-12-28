@@ -214,6 +214,9 @@ def record_problems(rec: dict) -> list:
     rid = rec.get("id", rec.get("machine"))
     if not isinstance(rid, str) or not ID_RE.match(rid):
         problems.append("id must match ^[a-z0-9][a-z0-9-]{0,62}$ (set 'id' explicitly)")
+    if rec.get("oob") is not None:
+        from . import oob  # lazy: it imports this module
+        problems += oob.problems(rec)
     creds = rec.get("credentials")  # R2-03 spec 3.1: validated like the rest of the record
     if creds is not None:
         from . import credentials
@@ -365,9 +368,44 @@ def _mutator(fn):
     return wrapper
 
 
-class Inventory:
+class YamlFile:
+    """One operator-owned YAML file: changes hold <file>.lock, and every write is atomic and 0600."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    @contextlib.contextmanager
+    def _locked(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path.with_name(self.path.name + ".lock"), "a") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def _write(self, data, prefix) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        text = _dump(data)
+        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=prefix, suffix=".tmp")
+        try:
+            os.fchmod(fd, FILE_MODE)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+
+class Inventory(YamlFile):
     def __init__(self, path=None):
-        self.path = Path(path) if path else default_path()
+        super().__init__(path or default_path())
 
     def upgrade_hint(self) -> str | None:
         """2.4 used the process home, even for calls served for another profile. Check paths only."""
@@ -385,17 +423,6 @@ class Inventory:
         return None
 
     # -- file io -----------------------------------------------------
-    @contextlib.contextmanager
-    def _locked(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.path.with_name(self.path.name + ".lock")
-        with open(lock_path, "a") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
     def load(self) -> list:
         if not self.path.exists():
             return []
@@ -406,22 +433,7 @@ class Inventory:
         return records
 
     def save(self, records: list) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        text = _dump({"records": records})
-        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".inv-", suffix=".tmp")
-        try:
-            os.fchmod(fd, FILE_MODE)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(text)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        self._write({"records": records}, ".inv-")
 
     def _find(self, records, machine):
         for rec in records:
@@ -530,6 +542,27 @@ class Inventory:
             rec["notes"] = notes
         else:
             rec.pop("notes", None)
+        self.save(records)
+        return effective(rec)
+
+    @_mutator
+    def set_oob(self, machine, slot, entry):
+        """Operator path only: record the machine's BMC or IP-KVM (``slot``), or drop it with None."""
+        from . import oob  # lazy: it imports this module
+        _check(slot, oob.SLOTS, "slot")
+        records = self.load()
+        rec = self._find(records, machine)
+        if rec.get("lock") == "frozen":
+            raise HorosError(f"{machine!r} is frozen; BMC and IP-KVM changes refused")
+        block = dict(rec.get("oob") or {})
+        if entry is not None:
+            block[slot] = oob.check_entry(slot, entry)
+        elif block.pop(slot, None) is None:
+            raise HorosError(f"{machine!r} has no {slot} recorded")
+        if block:
+            rec["oob"] = block
+        else:
+            rec.pop("oob", None)
         self.save(records)
         return effective(rec)
 

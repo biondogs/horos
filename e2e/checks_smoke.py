@@ -2,6 +2,7 @@
 import json
 import time
 
+from e2e.core_mcp import HW_TOOLS
 from e2e.lib import PLUGIN_DIR, PYTHON
 
 INTROSPECT = (
@@ -9,10 +10,6 @@ INTROSPECT = (
     "pm=get_plugin_manager();pm.discover_and_load();"
     "print(json.dumps({'tools':[n for n in registry.get_all_tool_names() if n.startswith('hw_')],"
     "'skills':pm.list_plugin_skills('horos'),'skill_path':str(pm.find_plugin_skill('horos:horos'))}))")
-HW_TOOLS = ["hw_add", "hw_board", "hw_contact", "hw_cred_due", "hw_cred_list", "hw_cred_plan", "hw_exec", "hw_list", "hw_lock", "hw_ls", "hw_patch", "hw_proc_kill",
-            "hw_proc_poll", "hw_proc_read", "hw_proc_start", "hw_pty_close", "hw_pty_open", "hw_pty_run",
-            "hw_pty_screen", "hw_pty_send", "hw_read", "hw_report", "hw_retire", "hw_script", "hw_search",
-            "hw_stats", "hw_type", "hw_watch", "hw_write"]
 
 
 def run(ctx):
@@ -126,7 +123,7 @@ def run(ctx):
                      ("no dependency warnings (list, validate, discovery)", no_dependency_warnings), ("plugin.yaml loads without skipped entries", manifest_loads_clean),
                      ("plugins validate passes", validate),
                      ("hw CLI works (hermes hw list)", hw_cli),
-                     ("29 hw_* tools and horos:horos skill registered", registered),
+                     ("37 hw_* tools and horos:horos skill registered", registered),
                      ("remote reachable (ssh e2e-remote true)", remote_reachable),
                      ("e2e-down alias is unreachable", down_unreachable),
                      ("webapp login works", login),

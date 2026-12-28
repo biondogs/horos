@@ -1,4 +1,4 @@
-"""The 29 hw_* tools as Hermes sees them: names, descriptions and inputs, declared once with hermes_sdk.
+"""The 37 hw_* tools as Hermes sees them: names, descriptions and inputs, declared once with hermes_sdk.
 
 ``group`` is included by the plugin; ``SCHEMAS`` is what the MCP server lists, read back from the same declarations. The
 work is done by the handlers in tools.py and agent_tools.py, which take the arguments as a dict and return JSON text.
@@ -218,6 +218,38 @@ _tool("hw_pty_screen",
 _tool("hw_pty_close",
       "Close a PTY session started with hw_pty_open (pty.close).",
       machine=_AGENT_MACHINE, sid=_SID)
+
+# A machine's BMC (Redfish, IPMI) and IP-KVM: they answer while its own system does not.
+_GRANT = " Needs the operator's {} grant for you (hw_oob_status: you_may), and is refused where the machine's level only lets agents read."
+_tool("hw_oob_status",
+      "Ask the machine's BMC (iDRAC, iLO, IPMI) and IP-KVM, which answer while its system is down or hung: power state, health, "
+      "boot progress, what they can do (can) and what you may do (you_may). Start here when a machine does not answer.",
+      machine=_MACHINE)
+_tool("hw_oob_sensors", "Read temperatures, fans, power and voltages from the machine's BMC. Read-only.", machine=_MACHINE)
+_tool("hw_oob_log", "Read the newest entries of the hardware event log in the machine's BMC. Read-only.", machine=_MACHINE)
+_tool("hw_oob_screen",
+      "Take a screenshot of the machine's display through its IP-KVM or iDRAC: BIOS, boot menu, kernel panic, login prompt. "
+      "Returns the path of an image: open it with vision_analyze. Read-only.",
+      machine=_MACHINE, region=_optional("array", "[x, y, width, height] in screenshot pixels, for more detail (JetKVM only)"))
+_tool("hw_oob_power",
+      "Switch the machine's power through its BMC or IP-KVM. Prefer a clean reboot from the system itself (hw_exec) while it "
+      "still answers; reset, cycle and force_off cut it off and can lose data." + _GRANT.format("oob_power"),
+      machine=_MACHINE, action=_required("string", "on|off (asks the system to shut down)|force_off|reset|cycle"))
+_tool("hw_oob_boot",
+      "Choose what the machine boots from the next time only, through its BMC. It does not restart it." + _GRANT.format("oob_power"),
+      machine=_MACHINE, device=_required("string", "pxe|disk|cd|usb|bios (enter setup)|none (as usual)"))
+_tool("hw_oob_keys",
+      "Type on the machine's keyboard through its IP-KVM: text first, then keys one after another. Look with hw_oob_screen "
+      "before and after. Whatever has the focus gets the input." + _GRANT.format("oob_console"),
+      machine=_MACHINE, text=_optional("string", "Text to type, 2000 characters at most; \\n is Enter"),
+      keys=_optional("array", 'Keys or combinations to press in turn, e.g. ["f2"], ["down", "enter"], ["ctrl+alt+delete"]'))
+_tool("hw_oob_serial",
+      "Use the machine's serial console through its BMC or JetKVM: boot messages, GRUB, a login prompt, as text. The first call "
+      "opens it; it stays open between calls and closes after 10 idle minutes. Returns the output since your last call; open it "
+      "before a reset to catch the whole boot." + _GRANT.format("oob_console"),
+      machine=_MACHINE, input=_optional("string", "Text to send as it is; \\r is Enter. Omit to only read"),
+      wait_s=_optional("number", "Longest wait for output, default 8, at most 60"),
+      close=_optional("boolean", "Close the console"))
 
 # Spec 13, C8: reads and an offline plan, never a value or an apply path.
 _tool("hw_cred_list",

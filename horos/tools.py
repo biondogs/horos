@@ -11,7 +11,7 @@ import getpass
 import json
 import logging
 
-from . import agent_tools
+from . import agent_tools, oob_tools
 from . import console as console_mod
 from . import credentials as credentials_mod
 from . import report as report_mod
@@ -24,8 +24,11 @@ logger = logging.getLogger(__name__)
 
 
 def _shown(out):
-    """Agents see a credential's names and dates. How a certificate is signed stays out: a signer command may hold anything."""
+    """Agents see a credential's names and dates. How a certificate is signed stays out: a signer command may hold anything.
+    Of a BMC or IP-KVM they see the kind, not the address: they reach it through hw_oob_* alone."""
     for rec in out.get("machines") or [out] if isinstance(out, dict) else ():
+        if isinstance(rec, dict) and isinstance(rec.get("oob"), dict):
+            rec["oob"] = {slot: e.get("kind") if isinstance(e, dict) else None for slot, e in rec["oob"].items()}
         if isinstance(rec, dict) and isinstance(rec.get("credentials"), list):
             rec["credentials"] = [{k: v for k, v in c.items() if k != "ca"} for c in rec["credentials"]]
     return out
@@ -165,6 +168,7 @@ def hw_report(a):
 HANDLERS = {"hw_list": hw_list, "hw_add": hw_add, "hw_retire": hw_retire, "hw_type": hw_type, "hw_board": hw_board,
             "hw_lock": hw_lock, "hw_watch": hw_watch, "hw_contact": hw_contact, "hw_report": hw_report}
 HANDLERS.update(agent_tools.HANDLERS)
+HANDLERS.update(oob_tools.HANDLERS)
 
 
 def _cred_rows(inv, machine=None, status=None, kind=None):

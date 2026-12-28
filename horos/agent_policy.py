@@ -29,7 +29,8 @@ LEVEL_PRESET = {"restricted": "observe", "production": "observe", "staging": "ob
 # hw_cred_* trio reads the inventory view and plans offline (spec 13). Everything else is a write, a bound terminal included.
 READ_TOOLS = frozenset({"hw_list", "hw_report", "hw_stats", "hw_read", "hw_ls", "hw_search",
                         "hw_proc_poll", "hw_proc_read", "hw_pty_screen",
-                        "hw_cred_list", "hw_cred_due", "hw_cred_plan"})
+                        "hw_cred_list", "hw_cred_due", "hw_cred_plan",
+                        "hw_oob_status", "hw_oob_sensors", "hw_oob_log", "hw_oob_screen"})
 DEFAULT_DENY = ["~/.ssh", "~/.horos", "~/.gnupg"]
 BUILTIN_DENY = "~/.horos"  # the daemon always denies it, whatever the file says
 METHOD_GROUP = {
@@ -192,9 +193,12 @@ def _fs_paths(method, params):
     return [(params.get("path"), a) for a in access]
 
 
-def _check_sudo(policy, program, profile):
-    if PurePosixPath(program).name == "sudo":
-        _group_on(policy, "sudo", profile)
+def needed_groups(method: str, params=None) -> list:
+    """The policy groups a call needs, in the order the daemon checks them."""
+    params, group = params or {}, METHOD_GROUP.get(method)
+    argv = {"exec.run": params.get("argv"), "exec.script": params.get("interpreter") or ["bash", "-l"]}.get(method)
+    sudo = bool(argv) and PurePosixPath(argv[0]).name == "sudo"
+    return ([group] if group else []) + (["sudo"] if sudo else [])
 
 
 def check_policy(policy: dict, method: str, params=None, caller=None, home=None) -> None:
@@ -204,14 +208,10 @@ def check_policy(policy: dict, method: str, params=None, caller=None, home=None)
     if method == "sys.hello":
         return
     group = METHOD_GROUP.get(method)
-    if group:
-        _group_on(policy, group, profile)
+    for needed in needed_groups(method, params):
+        _group_on(policy, needed, profile)
     if method in ("sys.set_policy", "sys.log_tail") and kind not in OPERATOR_CALLERS:
         raise PolicyDenied(f"caller:{method}")
-    if method == "exec.run" and params.get("argv"):
-        _check_sudo(policy, params["argv"][0], profile)
-    if method == "exec.script":
-        _check_sudo(policy, (params.get("interpreter") or ["bash", "-l"])[0], profile)
     if group in ("fs_read", "fs_write"):
         for raw, access in _fs_paths(method, params):
             _check_path(policy.get("paths") or {}, raw, access, home)

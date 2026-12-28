@@ -10,7 +10,7 @@ type (restricted|production|staging|test|dev|prototype), lock (none|frozen), con
 (never|on-request|watched|connected), watched, agent_ssh (blocked|allowed), vault refs, proposed_type`. Tools
 `hw_list hw_add hw_retire hw_type hw_board hw_lock hw_watch hw_contact hw_report` and an `hw` CLI
 (`list add retire type board lock watch contact ssh notes report import migrate-contact console discover probe`) change that file only;
-`agent`, `cred`, `team` and `bind` are described below.
+`agent`, `cred`, `team`, `perm`, `oob` and `bind` are described below.
 The plugin id is `horos`; the `hw` command name is unchanged.
 
 **Needs Hermes 1.1.1 or newer.** Install and upgrade: [install/INSTALL.md](install/INSTALL.md).
@@ -23,7 +23,8 @@ source repository root, not part of the install.
 - **Network.** Only ssh from the Hermes gateway to machines in your inventory, and only as each machine's `contact`
   allows: `never` (the default) is never contacted; `on-request` only when you click Check now; `watched` on the health
   schedule; `connected` keeps one ssh bridge open to the machine's agent. The Console opens ssh only when you click it
-  and confirm. With a vault configured, the `bw` CLI talks to your Bitwarden/Vaultwarden server. `hw report --notify`
+  and confirm. A BMC or IP-KVM you record (`hw oob set`) is contacted over HTTPS, IPMI or its own ssh only for a click, a command or an
+  agent's `hw_oob_*` call, never on a schedule. With a vault configured, the `bw` CLI talks to your Bitwarden/Vaultwarden server. `hw report --notify`
   POSTs the report to `notify_target` only when that is set and you pass `--notify`. No telemetry, no other calls.
 - **On your machines.** `hw agent install` (and setting contact to connected on the page; you confirm first) copies the
   `horos-agentd` binary you pinned to `~/.horos/agentd/` on the machine and starts it: as a systemd unit where the login
@@ -504,6 +505,69 @@ notes, so agents read them. Notes are model-visible, so keep secrets out of them
 The page has a Teams panel and a Notes field in Edit. The terminal backend includes the first 300 characters
 of the machine's notes in `env_description`.
 
+## Agent permissions
+Each agent (a Hermes profile) can have its own permissions, for every machine and with exceptions per machine. They only
+narrow: a machine's type and policy stay the limit, and allowing a right never goes past them. A machine's exception wins over
+the agent's own setting, which wins over the default.
+
+| right | default | what it covers |
+|---|---|---|
+| `stats`, `fs_read`, `fs_write`, `exec`, `script`, `proc`, `pty`, `sudo` | allowed | the policy groups of the machine's agent, also through a bound terminal |
+| `oob_read` | allowed | power state, sensors, hardware log and screen through a BMC or IP-KVM |
+| `oob_power` | denied | switching the power and choosing the next boot through them |
+| `oob_console` | denied | typing on the machine's keyboard or serial console through them |
+
+```
+hermes hw perm list
+hermes hw perm set <agent> [--machine M] [--allow RIGHT ...] [--deny RIGHT ...] [--clear RIGHT ...]
+hermes hw perm rm <agent> [--machine M]
+```
+The page has the same under **Agent permissions**. Changes apply on the next call. A refusal names the right and is audited as
+`permission_refused`; a change is audited as `permissions_changed`. The gateway enforces them (`permissions.py`, the file is
+`permissions.yaml` in the data directory, mode 0600); a file that cannot be read refuses every agent call instead of lifting the
+limits. An agent that is denied any right on a machine may not ssh to it either, even where agent ssh is allowed. Retiring a
+machine drops its exceptions. No agent tool can change permissions.
+
+## BMC and IP-KVM
+A machine's BMC or IP-KVM answers while its own system is down or hung. Record one of each and the operator (CLI, page) and
+agents (`hw_oob_*`) can see the power state and the screen, read the hardware log, restart the machine, enter its firmware setup
+and work at its console, without the Horos agent on the machine.
+
+| kind | devices | status | sensors, log | power | next boot | screen | keyboard | serial console |
+|---|---|---|---|---|---|---|---|---|
+| `redfish` | iDRAC, iLO, Supermicro and other Redfish BMCs | yes | yes | yes | yes | iDRAC only | - | through the BMC's ssh, see below |
+| `ipmi` | older boards; needs `ipmitool` on the gateway | yes | yes | yes | yes | - | - | yes (serial-over-LAN) |
+| `jetkvm` | JetKVM, firmware 0.5.12 or later | yes | - | with its ATX or DC extension | - | yes | yes | with its serial extension |
+| `pikvm` | PiKVM | yes | - | with ATX wired | - | yes, also as text | yes | - |
+
+**Set one up.** The password or API token stays in your vault (see *Credentials*): Horos stores the item's name and reads the value
+for each use.
+```
+hermes hw oob set <machine> bmc --kind redfish --url https://bmc.example.test --user horos --ref my-bmc#password
+hermes hw oob set <machine> kvm --kind jetkvm --url https://kvm.example.test --ref my-jetkvm#password
+hermes hw oob status <machine>
+```
+- The machine's contact must be `on-request` or higher: `never` covers its BMC and IP-KVM too. A frozen machine refuses.
+- **Certificate:** most of these devices sign their own. The first `status` then sends nothing and prints the certificate's sha256.
+  Compare it on the device and record it with `--cert-sha256`; from then on only that certificate is accepted.
+- **Vault, per profile:** the secret is read by the profile whose agent asks. A profile that shares this inventory (`shared_with`)
+  still needs the `vault` settings in its own `config.yaml` and `BW_SESSION` in its own `.env`; without them its `hw_oob_*` calls say
+  that the vault is not configured or locked.
+- **BMC account:** give Horos its own, with the operator role (sensors, power, virtual console), not administrator.
+- **JetKVM:** turn on Settings > Access > Agents and API and create a token with the **Control** role. Not Admin: that role gives a
+  root shell on the JetKVM. Over `http://` the token crosses the network unencrypted.
+- **Serial console of a Redfish BMC:** add an ssh config `Host` on the gateway that logs in to the BMC with a key, then
+  `--serial idrac|ilo|supermicro --serial-alias <Host>`. Console redirection must be on in the machine's firmware setup.
+
+**Agents.** Reading is open to every agent the machine's level lets read. Power and console input need the `oob_power` and
+`oob_console` rights above, and a level whose agent actions are `propose` (test, dev, prototype): a grant does not reach a production
+machine. Every power, boot and console input is audited before it is sent, without what was typed. A screenshot is saved in the
+agent's Hermes media cache and opened with Hermes' `vision_analyze`. `hw_list` shows agents the kind of controller, not its
+address. Console input reaches past the machine's policy: whoever may type at a boot menu can become root.
+
+**Limits.** One system per BMC (no blade chassis). Horos does not mount disk images and does not poll these devices. The serial
+console returns plain text, so a full-screen firmware menu is easier through an IP-KVM or iDRAC screenshot.
+
 ## Managing Horos from the CLI or the page (R2-04 P1)
 Expand a machine on the inventory page to find its actions. Routes are under `/api/plugins/horos/`;
 use a signed-in browser session for operator actions. The CLI examples omit the `hermes` prefix.
@@ -520,6 +584,9 @@ use a signed-in browser session for operator actions. The CLI examples omit the 
 | lock or unlock | `hw lock <machine> none`/`frozen` | Lock (freeze) / Unlock (`PATCH /machines/<id>`) |
 | retire | `hw retire <machine>` | Retire (`POST /machines/<id>/retire`) |
 | teams | `hw team list`/`add`/`set`/`rm` | Teams panel (`GET /teams`, `PUT`/`DELETE /teams/<name>`) |
+| agent permissions | `hw perm list`/`set`/`rm` | Agent permissions panel (`GET /permissions`, `PUT`/`DELETE /permissions/<agent>`) |
+| BMC and IP-KVM setup | `hw oob show`/`set`/`rm` | BMC and IP-KVM in the details (`PUT`/`DELETE /machines/<id>/oob/<slot>`) |
+| BMC and IP-KVM use | `hw oob status`/`sensors`/`log`/`screen`/`power`/`boot` | the buttons there (`POST /machines/<id>/oob`) |
 | credential overview | `hw cred list`, `hw cred due` | Credentials overview and status filters (`GET /credentials`) |
 | credential add | `hw cred add <machine> <id> --kind <kind> --ref <name>` | Add credential (`POST /machines/<id>/credentials`) |
 | credential adopt | `hw cred adopt <machine> <name> --kind <kind>` | Adopt vault ref (`POST /machines/<id>/credentials/adopt`) |

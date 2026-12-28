@@ -22,10 +22,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, NamedTuple
 
-from . import host
+from . import host, permissions
 from .agent_policy import PolicyDenied, check_policy, policy_sha256
 from .console import ALIAS_RE, spawn_env
-from .store import AGENT_LIVE, BIN_RE, CONNECTED, data_dir
+from .store import AGENT_LIVE, BIN_RE, CONNECTED, HorosError, data_dir
 
 PROTOCOL = 1
 CLIENT = "horos/r2"
@@ -477,10 +477,18 @@ class BridgeEnv:
 class Session:
     """A handshaken connection plus the policy it was opened with; every call is pre-checked first."""
 
+    entity = None  # the machine's record, for the sessions open_session and Pool hand out
+
     def __init__(self, conn, policy, hello):
         self.conn, self.policy, self.hello = conn, policy, hello
 
     def call(self, method, params=None, *, caller=AGENT, streams=None, request_id=None) -> Reply:
+        try:
+            refused = self.entity and permissions.call_refusal(self.entity, method, params, caller)
+        except HorosError as exc:  # a broken permissions file, not a machine that does not answer
+            raise RpcFailure("policy_denied", str(exc), {"rule": "agent"}) from exc
+        if refused:
+            raise RpcFailure("policy_denied", refused[1], {"rule": f"agent.{refused[0]}"})
         try:
             check_policy(self.policy, method, params, caller, self.hello.get("home"))
         except PolicyDenied as exc:

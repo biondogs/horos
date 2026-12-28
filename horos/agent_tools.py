@@ -83,7 +83,8 @@ def _caller(kwargs, tool):
     return agent.caller_from_kwargs(kwargs, tool)
 
 
-def _entity(args):
+def _in_scope(args):
+    """The record of the machine a call names, once the caller's team and the machine's level let an agent near it."""
     machine = args.get("machine")
     if not machine or not isinstance(machine, str):
         raise HorosError("machine is required")
@@ -97,6 +98,19 @@ def _entity(args):
         raise AgentRefused(why)
     if rec["agent_actions"] == "none":
         raise AgentRefused(f"level {rec['level']} allows no agent actions")
+    return rec
+
+
+def scoped(tool, args):
+    """``_in_scope``, once the level leaves ``tool`` to agents; the machine's daemon is not needed."""
+    rec = _in_scope(args)
+    if why := level_refusal(rec["level"], tool):
+        raise AgentRefused(why)
+    return rec
+
+
+def _entity(args):
+    rec = _in_scope(args)
     why = agent.access_refusal(rec, _bridge_env().aliases)
     if why:
         raise AgentRefused(why)

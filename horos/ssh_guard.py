@@ -30,8 +30,10 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from . import teams
+from . import permissions, teams
+from .agent_policy import GROUPS
 from .console import ssh_config_aliases
 from .health import _passwd_home
 from .store import AGENT_LIVE, CONNECTED
@@ -343,6 +345,21 @@ def targets():
         return table
 
 
+def _controllers(rec):
+    """[(record, names)] of the machine's BMC and IP-KVM: a login there is never an agent's, whatever agent ssh says."""
+    out = []
+    for entry in rec["oob"].values() if isinstance(rec.get("oob"), dict) else ():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            address = urlsplit(str(entry.get("url"))).hostname
+        except ValueError:
+            address = None
+        names = [n for n in (entry.get("serial_alias"), address) if n and isinstance(n, str)]
+        out.append(({"machine": rec["machine"], "agent_ssh": "blocked", "lock": rec["lock"], "controller": entry.get("kind")}, names))
+    return out
+
+
 def _build_targets(inv, cfg):
     """(the targets table, False when the ssh config could not be resolved at all: tried again on the next call)."""
     out, complete = {}, True
@@ -358,6 +375,7 @@ def _build_targets(inv, cfg):
         console = rec.get("console")
         alias = console.get("ssh_alias") if isinstance(console, dict) else None
         own.append((rec, [rec["machine"], alias] if alias and isinstance(alias, str) else [rec["machine"]]))
+        own += _controllers(rec)
     resolved = {}
     if own and cfg and Path(cfg).exists():
         aliases = ssh_config_aliases(Path(cfg).parent.parent, Path(_passwd_home()) / ".ssh")
@@ -409,10 +427,13 @@ def _blocked(recs):
     allowed = [r for r in recs if r["agent_ssh"] == "allowed" and r["lock"] != "frozen"]
     if allowed:
         try:
-            scope = teams.scope(teams.identity(), teams.Teams().load())
-            allowed = [r for r in allowed if teams.refusal(scope, r) is None]
-        except Exception:  # noqa: BLE001 - fail closed: without a team scope no machine is allowed
-            log.warning("ssh guard could not read the caller's team scope", exc_info=True)
+            caller = teams.identity()
+            scope = teams.scope(caller, teams.Teams().load())
+            # a login can do all of it, so an agent denied any of it has no login of its own
+            allowed = [r for r in allowed if teams.refusal(scope, r) is None
+                       and not permissions.missing(caller.profile, r["machine"], GROUPS)]
+        except Exception:  # noqa: BLE001 - fail closed: without a team scope and permissions no machine is allowed
+            log.warning("ssh guard could not read the caller's team scope and permissions", exc_info=True)
             allowed = []
     return [r for r in recs if not any(r is a for a in allowed)]
 
@@ -423,7 +444,10 @@ def message(tool_name, recs):
         m = rec["machine"]
         agent = rec.get("agent")
         live = rec.get("contact") == CONNECTED and isinstance(agent, dict) and agent.get("state") in AGENT_LIVE
-        if live:
+        if rec.get("controller"):
+            parts.append(f"that is the BMC or IP-KVM of {m}, which you reach with the hw_oob_* tools only (machine={m!r}; "
+                         "hw_oob_serial for its console)")
+        elif live:
             parts.append(f"{m} is connected: run it with hw_exec (machine={m!r}, argv list) or hw_script (machine={m!r}, "
                          "the script as body), and use hw_read/hw_write/hw_patch for files")
         else:

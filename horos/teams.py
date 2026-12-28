@@ -7,16 +7,13 @@ atomic 0600 writes; stdlib + the store's yaml helpers only.
 
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import os
 import re
-import tempfile
 from collections import namedtuple
 from pathlib import Path
 
 from .console import ID_RE
-from .store import HorosError, FILE_MODE, _dump, _load, data_dir
+from .store import HorosError, YamlFile, _load, data_dir
 
 Caller = namedtuple("Caller", "profile kanban_board")
 _BAD_ITEM = re.compile(r"[\s\x00-\x1f\x7f]")
@@ -54,19 +51,9 @@ def _team(name, hardware_boards, kanban_boards, profiles) -> dict:
     return team
 
 
-class Teams:
+class Teams(YamlFile):
     def __init__(self, path=None):
-        self.path = Path(path) if path else default_path()
-
-    @contextlib.contextmanager
-    def _locked(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path.with_name(self.path.name + ".lock"), "a") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        super().__init__(path or default_path())
 
     def load(self) -> list:
         try:
@@ -88,21 +75,7 @@ class Teams:
         return out
 
     def _save(self, teams: list) -> None:
-        text = _dump({"teams": teams})
-        fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=".teams-", suffix=".tmp")
-        try:
-            os.fchmod(fd, FILE_MODE)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(text)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        self._write({"teams": teams}, ".teams-")
 
     def get(self, name) -> dict:
         for t in self.load():

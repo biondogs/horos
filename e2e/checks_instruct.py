@@ -214,7 +214,7 @@ def run(ctx):
         plugin = next(iter(got["mods"].values()), None)
         assert plugin, "no loaded horos.sdk_tools module with SCHEMAS, got %s" % sorted(got["mods"])
         names = got["names"]
-        assert len(names) == 29 and set(names) == set(plugin), "registry hw_* %d tools, SCHEMAS %d: only registry %s, only SCHEMAS %s" % (
+        assert len(names) == 37 and set(names) == set(plugin), "registry hw_* %d tools, SCHEMAS %d: only registry %s, only SCHEMAS %s" % (
             len(names), len(plugin), sorted(set(names) - set(plugin)), sorted(set(plugin) - set(names)))
         bad = []
         for n in names:

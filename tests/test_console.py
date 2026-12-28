@@ -996,13 +996,15 @@ class C15Defaults(unittest.TestCase):
 
     def test_both_keys_or_neither_loads(self):
         for entries in ({self.LEGACY: {}, "horos": {}}, {"horos": {}}, {}):
-            self.assertEqual(len(self.activate(entries).plugin.tools), 29)
+            self.assertEqual(len(self.activate(entries).plugin.tools), 37)
 
     def test_plugin_registers_no_session_tool(self):
         names = [t.name for t in horos.plugin.tools]
         self.assertEqual(sorted(names), sorted(["hw_list", "hw_add", "hw_retire", "hw_type", "hw_board", "hw_lock", "hw_watch",
                                                 "hw_contact", "hw_report", "hw_cred_list", "hw_cred_due", "hw_cred_plan",
                                                 "hw_stats", "hw_exec", "hw_script",
+                                                "hw_oob_boot", "hw_oob_keys", "hw_oob_log", "hw_oob_power", "hw_oob_screen",
+                                                "hw_oob_sensors", "hw_oob_serial", "hw_oob_status",
                                                 "hw_read", "hw_write", "hw_patch", "hw_ls", "hw_search",
                                                 "hw_proc_start", "hw_proc_poll", "hw_proc_read", "hw_proc_kill",
                                                 "hw_pty_open", "hw_pty_run", "hw_pty_send", "hw_pty_screen",

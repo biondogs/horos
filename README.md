@@ -13,13 +13,15 @@ processes and terminals on a machine through a small agent daemon — instead of
 
 1. **Inventory page and Console:** a webapp page (`#/horos`) with the machine table, inline
    details/edit, health, and an operator-confirmed, audited ssh Console (single or multi-terminal).
-2. **29 `hw_*` tools and an `hw` CLI:** nine inventory tools, three read-only credential tools and
-   seventeen agent tools for `connected` machines, plus the operator `hw` CLI.
+2. **37 `hw_*` tools and an `hw` CLI:** nine inventory tools, three read-only credential tools,
+   seventeen agent tools for `connected` machines and eight for a machine's BMC (iDRAC, iLO, IPMI) and IP-KVM
+   (JetKVM, PiKVM), plus the operator `hw` CLI.
 3. **Remote agent (`agentd`):** an opt-in Rust daemon per machine (stats, exec, fs, proc, pty),
    built from the source in `agentd/` and pinned by sha256.
 4. **Skill, MCP server and guardrails:** a registered `horos:horos` skill, a stdio MCP server with
    level-aware write gates, and the ssh guard. Agents only read on staging and production machines, and what widens their
-   access (unfreezing, raising contact, changing type or board, retiring) is yours alone.
+   access (unfreezing, raising contact, changing type or board, retiring) is yours alone. You can also limit
+   [what each agent may do](horos/README.md#agent-permissions), on every machine or on one.
 
 ## Install
 
@@ -45,12 +47,13 @@ to read the findings first: nothing is installed then.
 
 Next: [connect your first machine](horos/install/INSTALL.md#quick-start-your-first-machine).
 
-Inventory page · operator Console · 29 `hw_*` tools · `hw` CLI · skill + MCP server · Linux agents
+Inventory page · operator Console · 37 `hw_*` tools · `hw` CLI · skill + MCP server · Linux agents
 
 ## What it touches
 
 - **Network:** ssh from the gateway to inventory machines only, and only as each machine's
-  `contact` allows (`never` is the default). Optional `bw` calls to your Bitwarden/Vaultwarden
+  `contact` allows (`never` is the default). HTTPS (or IPMI) to a machine's BMC or IP-KVM
+  only if you record one, and only when you or an agent asks for something. Optional `bw` calls to your Bitwarden/Vaultwarden
   server. `hw report --notify` POSTs to `notify_target` only when set and passed. No telemetry.
 - **On your machines:** `hw agent install` copies the pinned `horos-agentd` binary and starts it (you
   confirm), as the login's own systemd service or, where it cannot have one, in the background. It uses sudo only if you

@@ -7,11 +7,11 @@ sha: "0000000000000000000000000000000000000000"
 subdir: horos
 description: >-
   Hardware inventory for agents: one YAML register of machines (board, type, lock, contact policy,
-  health, vault references), an inventory page, an operator-confirmed ssh Console, 29 hw_* tools, an
+  health, vault references), an inventory page, an operator-confirmed ssh Console, 37 hw_* tools, an
   hw CLI and a skill. Agents act on machines only through the hw_* tools or a bound terminal, and only read on
   staging and production machines; what widens their access is operator-only; a pre_tool_call guard refuses an agent's own ssh/scp/rsync to an
   inventory machine unless the operator allows it for that machine. Disclosure: ssh from the gateway to
-  inventory machines only, and only as each machine's contact policy allows (never is the default); optional bw CLI calls to the operator's
+  inventory machines only, and only as each machine's contact policy allows (never is the default); HTTPS, IPMI or ssh to a machine's BMC or IP-KVM only when the operator recorded one and it is asked for; optional bw CLI calls to the operator's
   Bitwarden/Vaultwarden server; hw report --notify POSTs to notify_target only when set and passed;
   reads the gateway's ssh config and the keys ssh uses; binding a profile edits that profile's
   config.yaml through hermes config set; data is kept per profile unless the default profile shares it; one message to the session that started a long command when it ends, only
@@ -52,6 +52,14 @@ capabilities:
     - hw_script
     - hw_read
     - hw_write
+    - hw_oob_boot
+    - hw_oob_keys
+    - hw_oob_log
+    - hw_oob_power
+    - hw_oob_screen
+    - hw_oob_sensors
+    - hw_oob_serial
+    - hw_oob_status
     - hw_patch
     - hw_ls
     - hw_search

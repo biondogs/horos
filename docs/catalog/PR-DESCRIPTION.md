@@ -6,7 +6,7 @@ repo root holds tests, the e2e harness and the Rust daemon sources, none install
 ## What it does
 
 A hardware inventory for agents: one YAML register of machines (board, type, lock, contact policy, health, vault
-references), an inventory page (Webapp `#/horos` and dashboard tab), an operator-confirmed ssh Console, 29 `hw_*`
+references), an inventory page (Webapp `#/horos` and dashboard tab), an operator-confirmed ssh Console, 37 `hw_*`
 tools, an `hw` CLI and a skill. Agents act on machines only through the `hw_*` tools or a bound terminal, within the
 machine's level and policy: on staging, production and untagged machines they only read. Unfreezing, raising contact, changing
 type or board and retiring are operator-only, for Hermes and MCP alike; a `pre_tool_call` guard refuses an agent's own ssh/scp/rsync to an inventory machine unless
@@ -16,10 +16,11 @@ the operator allows it for that machine (off by default; no agent tool can chang
 
 - **Network:** ssh from the gateway to inventory machines only, and only as each machine's `contact` allows (`never` is
   the default; `on-request` = operator clicks Check now; `watched` = health schedule; `connected` = one ssh bridge to the
-  machine's agent). Optional `bw` CLI calls to the operator's Bitwarden/Vaultwarden server. `hw report --notify` POSTs to
+  machine's agent). HTTPS, IPMI (`ipmitool`) or ssh to a machine's BMC or IP-KVM
+  only when the operator recorded one and the operator or a permitted agent asks. Optional `bw` CLI calls to the operator's Bitwarden/Vaultwarden server. `hw report --notify` POSTs to
   `notify_target` only when that setting is set and the flag is passed. No telemetry, no other outbound calls.
 - **Shell / processes:** all subprocesses are fixed argv, never a shell: `ssh`, `scp`, `bw`, `ssh-keygen`, `ssh-agent`, `ssh-add`,
-  `hermes config set`. Background: the health scheduler, one bridge per connected machine, ssh-certificate renewal.
+  `ipmitool`, `hermes config set`. Background: the health scheduler, one bridge per connected machine, ssh-certificate renewal.
 - **On remote machines (operator-confirmed):** `hw agent install` copies the pinned `horos-agentd` binary to
   `~/.horos/agentd/` and starts it: as the login's own systemd service where it may have one (it may turn linger on for that login, and
   says so), otherwise as a background process that the next connection starts again. A system-wide service through sudo is
