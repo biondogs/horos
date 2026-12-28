@@ -155,6 +155,28 @@ def run(ctx):
         assert after == before, "a refused call contacted the daemon: log lines %d -> %d" % (before, after)
         return ev("frozen record: hw_exec -> %r; daemon log lines %d == %d (no contact)" % (res["error"], before, after))
 
+    def staging_reads_only():
+        need("installed")
+        policy = json.loads(k.cli("agent", "policy", MACHINE))["policy"]
+        assert policy["groups"]["exec"], "the installed policy should have exec on: %s" % policy["groups"]
+        k.cli("type", MACHINE, "staging")
+        try:
+            before = log_lines()
+            refused = k.tools(*[(name, {"machine": MACHINE, **args}) for name, args in (
+                ("hw_exec", {"argv": ["true"]}), ("hw_script", {"body": "true"}), ("hw_proc_start", {"argv": ["true"]}),
+                ("hw_write", {"path": "/tmp/horos-e2e-staging", "content": "x"}), ("hw_pty_open", {}))])
+            after = log_lines()
+            assert all("level staging" in r.get("error", "") for r in refused), refused
+            assert after == before, "a refused call contacted the daemon: log lines %d -> %d" % (before, after)
+            assert json.loads(k.cli("agent", "policy", MACHINE))["policy"] == policy, "the installed policy changed"
+            assert k.tool("hw_stats", machine=MACHINE)["sample"]["mem"]["total"] > 0
+            assert k.tool("hw_read", machine=MACHINE, path="/etc/hostname")["text"]
+        finally:
+            k.cli("type", MACHINE, "dev")
+        assert k.tool("hw_exec", machine=MACHINE, argv=["true"])["exit_code"] == 0
+        return ev("staging with the dev policy still installed: exec, script, proc_start, write and pty_open refused without "
+                  "contact, hw_stats and hw_read answer; back at dev hw_exec works:", refused[0]["error"])
+
     def restricted_tool():
         k.cli("add", RESTRICTED, BOARD, "none", "--type", "restricted")
         try:
@@ -226,6 +248,7 @@ def run(ctx):
                          ("hw_script: body_b64 round trip byte-identical by remote sha256", script_tool),
                          ("hw_write/hw_read/hw_patch/hw_ls/hw_search in a temp dir under the remote home", fs_tools),
                          ("frozen record refuses with no contact (daemon log unchanged)", frozen),
+                         ("staging limits agents to reading, whatever policy is installed", staging_reads_only),
                          ("restricted-level record refuses", restricted_tool),
                          ("dashboard PUT turns the exec group off: policy_denied with the rule", policy_flip),
                          ("uninstall via hermes hw agent uninstall", uninstall),
