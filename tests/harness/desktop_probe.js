@@ -18,8 +18,9 @@
 //        | target-unresolved (GET agent/status answers 409 destination_unresolved) | target-changed (the ssh config is edited
 //          after the first status read: the digest that read gave is refused with destination_changed, later reads give the new one)
 //        | retire-helper (box-a is not connected and its record still has a helper, as a failed install leaves one)
-//        | policy-dev (a connected dev machine: its level leaves agents what their policy allows)
+//        | policy-dev (a connected dev machine: the policy route's answer carries no note)
 //        | creds-rolled-back / creds-changed (the apply route answers a rolled-back rotation with its vault note / destination_changed)
+//        | creds-midway (the destination changed during the rotation: a rolled-back outcome whose error is destination_changed)
 //        steps "retire" (Retire on a machine that is not connected) and "refused-socket" (the server closes a console's socket
 //        with 4403 destination_changed) and "alias-install-cancel" (an alias picked in the Save that enters connected, then Cancel)
 //        | decom (the machine is already connected; leaving connected drives the decommission confirm)
@@ -137,16 +138,18 @@ const press = (k) => {
   rootEl = mount;
   const NOW = 1700000600;   // the page's clock (Date.now), so a sample's age is exact
   class Clock extends Date { static now() { return NOW * 1000; } }
-  const entity = { id: "box-a", machine: "box-a", board: "b", type: "staging", agent_actions: "observe", lock: "none", contact: "on-request", ssh_alias: "box-a",
+  const entity = { id: "box-a", machine: "box-a", board: "b", type: "staging", lock: "none", contact: "on-request", ssh_alias: "box-a",
     buttons: [{ kind: "ssh", alias: "box-a", enabled: true }] };
   const connected = Object.assign({}, entity, { contact: "connected" });
-  const connectedDev = Object.assign({}, connected, { type: "dev", agent_actions: "propose" });
-  const restricted = Object.assign({}, entity, { type: "restricted", agent_actions: "none", buttons: [], console_mode: "disabled" });
+  const connectedDev = Object.assign({}, connected, { type: "dev" });
+  const restricted = Object.assign({}, entity, { type: "restricted", buttons: [], console_mode: "disabled" });
   const operate = { preset: "operate", groups: { stats: true, fs_read: true, fs_write: true, exec: true, script: true, proc: true, pty: false, sudo: false },
     paths: { read: ["/"], write: ["~", "/tmp", "/var/tmp"], deny: ["~/.ssh", "~/.horos", "~/.gnupg"] },
     limits: { exec_timeout_s: 600, max_output_bytes: 1048576, max_procs: 8, max_pty_sessions: 4, pty_idle_timeout_s: 14400 }, tools: {}, profiles: {} };
   const policyGet = { preset: "operate", policy: Object.assign({}, operate, { groups: Object.assign({}, operate.groups, { pty: true }) }),
     default_policy: operate, differs: true };
+  // what the policy route adds when the machine's level leaves agents less than the stored policy allows (policy-dev: no note)
+  const LEVEL_NOTE = "level staging limits agents to reading";
   // M6 Agent panel: the stats route's answer. Disks deliberately out of pct order: the panel must sort them.
   const statsSample = { ts: 1700000000, cpu: { total_pct: 12.5 }, mem: { used: 4000000000, total: 16000000000 },
     disks: [{ mount: "/", pct_used: 41.2, used: 40000000000, total: 100000000000 },
@@ -171,7 +174,8 @@ const press = (k) => {
   const VAULT_NOTE = "the vault item holds a key that no machine accepts";
   const ROLLED_BACK = { detail: "rolled_back:conflict", outcome: "rolled_back", state: "active", plan_id: PLAN.plan_id, machine: "box-a", cred: "login-key", machines: ["box-a"],
     old_fp: "SHA256:old", new_fp: "SHA256:new", failed_step: 4, error: "conflict", vault_note: VAULT_NOTE };
-  const many = Array.from({ length: 32 }, (_, i) => Object.assign({}, entity, { id: "box-" + i, machine: "box-" + i, type: "dev", agent_actions: "propose", lock: "none" }));
+  const MIDWAY = Object.assign({}, ROLLED_BACK, { detail: "rolled_back:destination_changed", error: "destination_changed" });
+  const many = Array.from({ length: 32 }, (_, i) => Object.assign({}, entity, { id: "box-" + i, machine: "box-" + i, type: "dev", lock: "none" }));
   // R2-04 T1: the team routes' in-memory list, and the machines of the teams and notes modes
   const TEAM_REFUSAL = "a team needs at least one hardware board", TEAMS_BROKEN = "teams.yaml: 'teams' must be a list", PATCH_REFUSAL = "'box-a' is frozen; notes change refused";
   const teamsDb = mode === "teams" ? [{ name: "ops", hardware_boards: ["b", "gone"], kanban_boards: ["ops-board"], profiles: ["ops-agent"] }] : [];
@@ -310,7 +314,8 @@ const press = (k) => {
           if (mode === "target-changed") moved = true;
           return json(200, body);
         }
-        if (url.endsWith("/agent/policy")) return opts.method === "PUT" ? json(200, { saved: true, pushed: true }) : json(200, policyGet);
+        if (url.endsWith("/agent/policy")) return opts.method === "PUT" ? json(200, { saved: true, pushed: true })
+          : json(200, mode === "policy-dev" ? policyGet : Object.assign({ note: LEVEL_NOTE }, policyGet));
         if (url.endsWith("/agent/stats")) return json(200, statsFor(mode));
         if (url.indexOf("/agent/log") >= 0) return json(200, { lines: [{ ts: 1, method: "exec.run" }, { ts: 2, method: "fs.read" }] });
         if (url.endsWith("/agent/jobs")) return json(200, { running: ["make all"], terminals: ["build"], hidden: [] });
@@ -321,7 +326,7 @@ const press = (k) => {
         if (url.indexOf("/machines/") >= 0 && (url.endsWith("/credentials") || url.endsWith("/credentials/"))) return json(200, { credentials: url.indexOf("box-a") >= 0 ? [CRED_A] : [CRED_B] });
         if (url.endsWith("/credentials")) return json(200, mode === "empty" ? { credentials: [], counts: { overdue: 0, expiring: 0, expired: 0, due: 0 } } : { credentials: [CRED_A, CRED_B], counts: { overdue: 1, expiring: 1, expired: 0, due: 0 } });
         if (url.endsWith("/plan")) return json(200, PLAN);
-        if (url.endsWith("/apply")) return mode === "creds-rolled-back" ? json(409, ROLLED_BACK) : mode === "creds-changed" ? json(409, { detail: "destination_changed" }) : json(501, { detail: "not_implemented" });
+        if (url.endsWith("/apply")) return mode === "creds-rolled-back" ? json(409, ROLLED_BACK) : mode === "creds-midway" ? json(409, MIDWAY) : mode === "creds-changed" ? json(409, { detail: "destination_changed" }) : json(501, { detail: "not_implemented" });
         if (opts.method === "PATCH") {   // the notes modes write notes back to the machine, so the next list read carries them
           if (mode === "notes-refuse") return json(409, { detail: PATCH_REFUSAL });
           const b = JSON.parse(opts.body), ent = mode === "notes" && noteEnts.filter((e) => url.endsWith("/machines/" + e.id))[0];
@@ -541,7 +546,7 @@ const press = (k) => {
     const puts = () => calls.slice(seen).filter((c) => c.method === "PUT");
     if (step === "policy") {
       click(find(mount, "horos-pol-reset")); await settle();
-      policy = { section, differs, level: (find(mount, "horos-pol-level") || { textContent: null }).textContent,
+      policy = { section, differs, note: (find(mount, "horos-pol-note") || { textContent: null }).textContent, note_sent: LEVEL_NOTE,
                  calls: calls.slice(seen).map((c) => c.method + " " + c.url), bodies: calls.slice(seen).map((c) => c.body) };
     } else if (step === "policy-save") {
       const exec = findAllId(mount, "horos-pol-group-exec")[0];
@@ -690,7 +695,7 @@ const press = (k) => {
     const fz = findAllId(mount, "horos-cred-rotate").filter((b) => b.title && /frozen/i.test(b.title));
     const stSel = find(mount, "horos-cred-filter-status");
     if (stSel) { stSel.value = "expiring"; (stSel.listeners.change || []).forEach((f) => f({})); await settle(); }
-    creds = { panel, vault: txt("horos-vault"), plan: planText, msg: txt("horos-msg"), vault_note: VAULT_NOTE, panel_text: panelText, overview,
+    creds = { panel, vault: txt("horos-vault"), plan: planText, msg: txt("horos-msg"), vault_note: VAULT_NOTE, state: ROLLED_BACK.state, panel_text: panelText, overview,
               chips: [chip("horos-cred-chip-overdue"), chip("horos-cred-chip-expiring")],
               rotate_id_field, rotatePlaced,
               interrupted: !!find(mount, "horos-interrupted"),

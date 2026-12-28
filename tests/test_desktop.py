@@ -568,10 +568,11 @@ class DesktopPolicyEditor(unittest.TestCase):
         self.assertEqual(out["puts"], 0)
         self.assertFalse(out["dialog_left"])
 
-    def test_an_observe_level_says_that_it_limits_agents_to_reading_and_another_level_does_not(self):
-        self.assertIn("staging", probe("policy", "policy")["policy"]["level"])   # the probe machine's level, by name
-        dev = probe("policy-dev", "policy")["policy"]                             # dev leaves agents what the policy allows
-        self.assertEqual((dev["section"], dev["level"]), (True, None))
+    def test_the_policy_section_shows_the_note_the_route_returns_and_nothing_without_one(self):
+        noted = probe("policy", "policy")["policy"]
+        self.assertEqual(noted["note"], noted["note_sent"])                      # the route's own text, as sent
+        plain = probe("policy-dev", "policy")["policy"]                          # this answer carries no note
+        self.assertEqual((plain["section"], plain["note"]), (True, None))
 
 
 class DesktopMultiConsole(unittest.TestCase):

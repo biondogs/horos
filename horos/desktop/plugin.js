@@ -38,8 +38,9 @@ const NEED_SIGN_IN = 'Console needs a signed-in browser session'
 const AT_LIMIT = 'Console limit reached: close an open console to open another'
 const NO_BACKEND = 'Horos backend is not mounted here: enable the horos plugin and restart the gateway'
 // The two refusals about a machine's ssh destination get a sentence, as the operator has to act on them: the ssh config
-// changed after a confirm (the action is started again and shows where the alias leads now), or ssh cannot resolve it.
-const DEST_CHANGED = 'The machine\'s ssh destination changed after you confirmed. Start the action again.'
+// changed after a confirm (an install may have begun by then; started again, the action shows where the alias leads now),
+// or ssh cannot resolve the alias.
+const DEST_CHANGED = 'The machine\'s ssh destination changed since you confirmed, so the action was stopped. Check it and start again.'
 const DEST_UNRESOLVED = 'ssh could not resolve the machine\'s alias from the gateway\'s ssh config. Check that file and its Includes.'
 const REFRESH_MS = 30000
 // R2-01 M6: the Agent panel's stats poll (host-tracked timer, stopped when the row closes or the page unloads).
@@ -1331,8 +1332,8 @@ async function start(list, dock, g, ctx) {
     box.appendChild(st('h3', S.h3, 'Agent policy'))
     // 6: the page says so next to the editor: guardrail, not boundary.
     box.appendChild(st('p', S.why, 'Policy is a guardrail for well-behaved agents, not a security boundary: the login user and its sudo rules are.'))
-    // a level that only observes is a ceiling above every policy (agent_policy.level_refusal): said where groups are ticked
-    if (ent.agent_actions === 'observe') box.appendChild(st('p', S.notice, 'Level ' + ent.type + ' limits agents to reading, whatever this policy allows.', { 'data-testid': 'horos-pol-level' }))
+    // the route's own note: set when the machine's level leaves agents less than this policy allows (agent_policy.level_note)
+    if (d.note) box.appendChild(st('p', S.notice, d.note, { 'data-testid': 'horos-pol-note' }))
     if (d.differs) box.appendChild(st('p', S.notice, 'differs from the default for ' + (ent.type || 'production'), { 'data-testid': 'horos-pol-differs' }))
     const presetSel = select(POLICY_PRESETS.map(p => [p, p]), policy.preset || d.preset || 'observe', 'horos-pol-preset', 'Policy preset')
     box.appendChild(field('Preset', presetSel))
@@ -1576,13 +1577,15 @@ async function start(list, dock, g, ctx) {
     })
   }
 
-  // An apply that ran and did not rotate answers with its outcome and the failed step's reason; after a rollback the route
-  // also says what the vault item then holds (vault_note). A refusal before it ran has only its reason.
+  // An apply that ran and did not rotate answers with its outcome, its state and the failed step's reason; after a rollback
+  // the route also says what the vault item then holds (vault_note). The destination can change midway too: something was
+  // done by then, so it is not said in the refusal's words. A refusal before it ran has only its reason.
   function applyRefusal(r) {
     const b = r.body || {}
     if (!b.outcome) return refusal(r)
-    const why = reasonText(String(b.error))
-    return 'Rotation ' + reasonText(b.outcome) + ': ' + why + (b.vault_note ? (/\.$/.test(why) ? ' ' : '. ') + 'Note: ' + b.vault_note : '')
+    const why = b.error === 'destination_changed' ? 'the machine\'s ssh destination changed during the rotation' : reasonText(String(b.error))
+    return 'Rotation ' + reasonText(b.outcome) + ' (state ' + b.state + '): ' + why +
+      (b.vault_note ? (/\.$/.test(why) ? ' ' : '. ') + 'Note: ' + b.vault_note : '')
   }
 
   async function credApply(ent, c, p, confirmId) {

@@ -134,6 +134,13 @@ class RotationRefusals(unittest.TestCase):
         for page in self.pages("creds-rolled-back", "rolled-back"):
             self.assertIn(page["vault_note"], page["msg"])
 
+    def test_a_destination_that_changed_midway_is_told_as_a_rotation_that_ran(self):
+        refused = probe(PLUGIN_JS, DESKTOP_PROBE, "creds-changed", "creds")["creds"]["msg"]
+        midway = probe(PLUGIN_JS, DESKTOP_PROBE, "creds-midway", "creds")["creds"]
+        for part in ("rolled back", midway["state"], midway["vault_note"]):
+            self.assertIn(part, midway["msg"])
+        self.assertNotIn(refused, midway["msg"])
+
     def test_a_changed_destination_is_one_sentence_on_both_pages_and_not_the_routes_token(self):
         desktop, dist = self.pages("creds-changed", "changed")
         self.assertEqual(desktop["msg"], dist["msg"])

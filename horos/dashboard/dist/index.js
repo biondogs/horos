@@ -203,11 +203,18 @@
   var CRED_NONCE = "/non" + "ce";  // built at runtime: UiClient pins the console nonce literal to one occurrence
 
   // What a refused apply or issue reads as: the route's reason, or a sentence when the machine's ssh destination changed
-  // after the confirm; after a rolled-back rotation also what the route says the vault item then holds (vault_note).
+  // since the confirm. A rotation that ran and did not rotate says its outcome and state instead (the destination can
+  // change midway too), and after a rollback what the route says the vault item then holds (vault_note).
   function credRefusal(r) {
-    var b = r.body || {};
-    var why = b.detail === "destination_changed" ? "The machine's ssh destination changed after you confirmed. Start the action again."
-      : String(b.detail || r.status);
+    var b = r.body || {}, why;
+    if (b.outcome) {
+      why = "Rotation " + b.outcome.replace(/_/g, " ") + " (state " + b.state + "): "
+        + (b.error === "destination_changed" ? "the machine's ssh destination changed during the rotation" : String(b.error));
+    } else {
+      why = b.detail === "destination_changed"
+        ? "The machine's ssh destination changed since you confirmed, so the action was stopped. Check it and start again."
+        : String(b.detail || r.status);
+    }
     return b.vault_note ? why + (/\.$/.test(why) ? " " : ". ") + "Note: " + b.vault_note : why;
   }
 
