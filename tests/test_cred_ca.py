@@ -738,6 +738,19 @@ class CR69CR71Routes(CredEnv):
         nonce = c.post(f"{base}/nonce", json={"confirm": True}).json()["nonce"]
         return c.post(f"{base}/issue", json={"plan_id": plan["plan_id"], "nonce": nonce, **body})
 
+    def test_issue_nonce_and_plan_each_refuse_a_changed_destination(self):
+        c = self.client()
+        base = "/api/plugins/horos/machines/box-a/credentials/cert1"
+        plan_id = c.post(f"{base}/plan").json()["plan_id"]
+        nonce = c.post(f"{base}/nonce", json={"confirm": True}).json()["nonce"]
+        (self.rt.home / ".ssh/config").write_text("Host box-a\n  Port 2222\n")
+        for reason in ("destination_changed", "plan_stale"):
+            r = c.post(f"{base}/issue", json={"plan_id": plan_id, "nonce": nonce})
+            self.assertEqual(r.json()["detail"], reason)
+            if reason == "destination_changed":
+                nonce = c.post(f"{base}/nonce", json={"confirm": True}).json()["nonce"]
+        self.assertFalse(self.rt.certs_dir().joinpath("box-a.cert1.cert").exists())
+
     def test_issue_writes_the_public_cert_updates_expires_and_audits_the_operator(self):
         c = self.client()
         r = self.issue(c)

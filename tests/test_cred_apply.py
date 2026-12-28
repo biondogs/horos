@@ -123,21 +123,23 @@ class FakeRemote(cred_remote.Remote):
 
 
 class FakeVerifier:
+    cfg = "/dev/null"
+
     def __init__(self, log, new_ok=True):
         self.log, self.new_ok = log, new_ok
 
     def expected_user(self, alias, login_user=None):
         return login_user or "tester"
 
-    def key_logs_in(self, alias, user, agent_key=None, identity_file=None):
+    def key_logs_in(self, alias, user, agent_key=None, identity_file=None, *, confirmed):
         self.log.append(("login", alias))
         return self.new_ok
 
-    def alias_logs_in(self, alias, user):
+    def alias_logs_in(self, alias, user, *, confirmed):
         self.log.append(("login", alias))
         return True
 
-    def key_rejected(self, alias, identity_file):
+    def key_rejected(self, alias, identity_file, *, confirmed):
         self.log.append(("login", alias))
         return True
 
@@ -182,7 +184,7 @@ class UnitBase(unittest.TestCase):
         self.inv.cred_add(name, fields)
 
     def env(self, **kw):
-        def remote_for(m, user, plan_id):
+        def remote_for(m, user, plan_id, *, confirmed):
             if m.get("contact") != "connected":
                 raise cred_remote.NeedsAgent("not connected")
             return self.remotes[m["machine"]]
@@ -197,7 +199,8 @@ class UnitBase(unittest.TestCase):
 
     def plan(self, name="m1"):
         rec, cred, others = self.view(name)
-        return credentials.issue_plan(rec, cred, OP, audit=self.audit, plans_dir=self.tmp / "plans", others=others)
+        return credentials.issue_plan(rec, cred, OP, audit=self.audit, plans_dir=self.tmp / "plans", others=others,
+                                      ssh_cfg="/dev/null")
 
     def apply(self, name="m1", confirm_id=None, **kw):
         p = self.plan(name)
@@ -435,7 +438,7 @@ class UnusedVaultKey(UnitBase):
         from tests.activated import activate
         from tests.test_sdk_cli import hw
         activate(self, {"inventory_path": str(self.inv.path)})
-        state = {"cred_vault": self.vault, "cred_remote_for": lambda m, user, plan_id: self.remotes[m["machine"]],
+        state = {"cred_vault": self.vault, "cred_remote_for": lambda m, user, plan_id, confirmed: self.remotes[m["machine"]],
                  "cred_verifier": FakeVerifier(self.log), "cred_hook": fail_at(5)}
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"HERMES_HOME": str(self.tmp / "hermes")}), \
@@ -486,7 +489,107 @@ class CR52AuditTrail(UnitBase):
         self.assertNotIn("cred_end", [x["event"] for x in audit_lines(self.audit_path)])
 
 
+class RotationDestination(UnitBase):
+    def setUp(self):
+        super().setUp()
+        self.machine("m1")
+        self.cred()
+
+    def test_redirect_before_add_blocks_the_write_and_rollback(self):
+        def redirect(step, machine):
+            if step == 4:
+                self.inv.set_console(machine, ["ssh"], "box-b")
+
+        result = self.apply(hook=redirect)
+        self.assertEqual((result["error"], result["state"]), ("destination_changed", "failed:rollback"))
+        self.assertEqual(self.mutations(), [])
+        self.assertFalse(any(row[0] == "login" for row in self.log))
+
+    def test_redirect_after_add_blocks_verification_and_restore(self):
+        def redirect(step, machine):
+            if step == 5:
+                self.inv.set_console(machine, ["ssh"], "box-b")
+
+        result = self.apply(hook=redirect)
+        self.assertEqual((result["error"], result["state"]), ("destination_changed", "failed:rollback"))
+        self.assertEqual(self.mutations(), [("add", "m1")])
+        self.assertEqual(self.log[-1], ("add", "m1"))
+
+    def test_redirect_between_list_and_revoke_blocks_remove(self):
+        original = self.remotes["m1"].list
+
+        def redirect():
+            listing = original()
+            self.inv.set_console("m1", ["ssh"], "box-b")
+            return listing
+
+        def hook(step, machine):
+            if step == 8:
+                self.remotes[machine].list = redirect
+
+        result = self.apply(hook=hook)
+        self.assertEqual((result["error"], result["state"]), ("destination_changed", "failed:revoke"))
+        self.assertEqual(self.mutations(), [("add", "m1")])
+
+    def test_recovery_rejects_a_redirect_on_another_machine_before_contact(self):
+        self.machine("m2")
+        self.inv.cred_edit("m1", "login-key", {"also_on": ["m2"]})
+        with self.assertRaises(KeyboardInterrupt):
+            self.apply(hook=fail_at(5, exc=KeyboardInterrupt))
+        rec, cred, others = self.view()
+        start = next(x for x in audit_lines(self.audit_path) if x["event"] == "cred_apply_start")
+        self.assertEqual(start["destinations"], {m: agent.destination("/dev/null", ALIASES[m]) for m in ("m1", "m2")})
+        self.inv.set_console("m2", ["ssh"], "box-b")
+        self.log.clear()
+        for mode in ("resume", "rollback"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(credentials.ApplyRefused, "destination_changed"):
+                credentials.recover(rec, cred, OP, self.env(), mode, others=others)
+        self.assertEqual(self.log, [])
+
+    def test_legacy_trail_can_roll_back_and_records_its_first_binding(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.apply(hook=fail_at(5, exc=KeyboardInterrupt))
+        rows = audit_lines(self.audit_path)
+        for row in rows:
+            row.pop("destinations", None)
+        self.audit_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        rec, cred, _ = self.view()
+        result = credentials.recover(rec, cred, OP, self.env(), "rollback")
+        self.assertEqual(result["outcome"], "rolled_back")
+        trail = credentials.read_trail(self.audit_path, "m1", "login-key")
+        self.assertEqual(trail["destinations"], {"m1": agent.destination("/dev/null", ALIASES["m1"])})
+
+    def test_redirect_during_operator_rollback_reports_the_reason_without_restoring(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.apply(hook=fail_at(5, exc=KeyboardInterrupt))
+        rec, cred, _ = self.view()
+        write = self.audit.write
+
+        def redirect(event, **fields):
+            result = write(event, **fields)
+            if event == "cred_apply_start":
+                self.inv.set_console("m1", ["ssh"], "box-b")
+            return result
+
+        with mock.patch.object(self.audit, "write", redirect):
+            result = credentials.recover(rec, cred, OP, self.env(), "rollback")
+        self.assertEqual((result["state"], result["error"]), ("failed:rollback", "destination_changed"))
+        self.assertEqual(self.mutations(), [("add", "m1")])
+        self.assertFalse(any(row[0] == "login" for row in self.log))
+
+
 class CR53GatesAtApply(UnitBase):
+    def test_also_on_alias_changed_after_plan_refuses_before_preflight(self):
+        self.machine("m1")
+        self.machine("m2")
+        self.cred(also_on=["m2"])
+        plan = self.plan()
+        rec, cred, others = self.view()
+        self.inv.set_console("m2", ["ssh"], "box-b")
+        with self.assertRaisesRegex(credentials.ApplyRefused, "plan_stale"):
+            credentials.apply(rec, cred, OP, plan, self.env(), others=others)
+        self.assertEqual(self.log, [])
+
     def refused(self, reason, **kw):
         with self.assertRaises(credentials.ApplyRefused) as cm:
             self.apply(**kw)
@@ -544,6 +647,24 @@ class CR53GatesAtApply(UnitBase):
 
 
 class CR54FixedArgv(unittest.TestCase):
+    def test_each_verifier_refuses_a_different_destination_before_login(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config"
+            cfg.write_text("Host box-a\n  Port 22\n")
+            target = agent.destination(cfg, "box-a")
+            cfg.write_text("Host box-a\n  Port 23\n")
+
+            def resolve_only(argv, **kw):
+                self.assertEqual(argv[1], "-G", "a login reached the new destination")
+                return subprocess.run(argv, **kw)
+
+            verifier = cred_remote.SshVerifier(cfg, run=resolve_only)
+            for call, args in ((verifier.alias_logs_in, {"expect_user": "u"}),
+                               (verifier.key_logs_in, {"expect_user": "u", "identity_file": "/k/id"}),
+                               (verifier.key_rejected, {"identity_file": "/k/id"})):
+                with self.subTest(call=call), self.assertRaisesRegex(cred_remote.RemoteError, "destination_changed"):
+                    call("box-a", confirmed=target, **args)
+
     def test_verify_argv_is_fixed_and_bad_tokens_refuse_before_any_subprocess(self):
         calls = []
 
@@ -603,7 +724,7 @@ class CR42SpacedPaths(unittest.TestCase):
 
         def run(argv, **kw):
             if argv[1] == "-G":
-                return subprocess.CompletedProcess(argv, 0, b"user tester\nhostname 192.0.2.7\n"
+                return subprocess.CompletedProcess(argv, 0, b"user tester\nhostname 192.0.2.7\nport 22\n"
                                                    b"userknownhostsfile /h/App Support/kh /h/.ssh/kh2\n"
                                                    b"globalknownhostsfile /etc/ssh/g k\n", b"")
             seen.append(Path(argv[argv.index("-F") + 1]).read_text())
@@ -628,7 +749,7 @@ class CR42NoMux(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, b"tester\n", b"")
 
         with mock.patch.object(agent, "mux_dir", return_value=Path("/m")):
-            self.assertIn("ControlMaster=auto", agent.ssh_argv("/c/cfg", "m1-ssh"))
+            self.assertIn("ControlMaster=auto", agent.ssh_argv("/dev/null", "m1-ssh"))
             v = cred_remote.SshVerifier("/c/cfg", run=run)
             self.assertTrue(v.alias_logs_in("m1-ssh", "tester"))
             self.assertTrue(v.key_logs_in("m1-ssh", "tester", identity_file="/k/id"))
@@ -659,7 +780,7 @@ class CR61Transport(unittest.TestCase):
             d.start()
             return agent.Connection(*d.client_files())
 
-        pool = agent.Pool(agent.BridgeEnv("/c/cfg", frozenset({"cr-m1"}), spawn))
+        pool = agent.Pool(agent.BridgeEnv("/dev/null", frozenset({"cr-m1"}), spawn))
         self.addCleanup(pool.close)
         with self.assertRaises(cred_remote.NeedsAgent) as cm:
             cred_remote.for_machine(self.entity(), lambda: pool)
@@ -678,8 +799,9 @@ class PageApplyRoute(routes.CredEnv):
         self.inv.set_contact("box-a", "connected", operator=True)
         self.inv.cred_edit("box-a", "login-key", {"fingerprint": fp, "delivery": {"mode": "file", "path": str(k0)}})
         self.remote = FakeRemote("box-a", [(fp, "horos:login-key:seed", "k0")], self.log)
-        self.rt.cred_remote_for = lambda m, user, plan_id: self.remote
+        self.rt.cred_remote_for = lambda m, user, plan_id, confirmed=None: self.remote
         self.rt.cred_verifier = FakeVerifier(self.log)
+        self.rt.cred_verifier.cfg = self.rt.home / ".ssh/config"
         cv = self.api._cred_vault_mod()  # plugin_api's second package: its SecretBytes is a look-alike class
         self.rt.cred_vault = FakeVault(self.rt.cred_vault.items, redactor=cv.REDACTOR)
         self.url = "/api/plugins/horos/machines/box-a/credentials/login-key/apply"
@@ -888,8 +1010,8 @@ class LiveBase(unittest.TestCase):
         self.inv.cred_add("m1", {"id": "login-key", "kind": "ssh-key", "vault_ref": REF, "fingerprint": self.k0_fp,
                                  "delivery": {"mode": "file", "path": str(self.gw)}, **over})
 
-    def remote_for(self, m, user, plan_id):
-        r = cred_remote.for_machine(m, lambda: self.pool, user=user, plan_id=plan_id)
+    def remote_for(self, m, user, plan_id, *, confirmed):
+        r = cred_remote.for_machine(m, lambda: self.pool, user=user, plan_id=plan_id, confirmed=confirmed)
         return self.tweak(r) if self.tweak else r
 
     def env(self, **kw):
@@ -905,7 +1027,7 @@ class LiveBase(unittest.TestCase):
     def apply(self, **kw):
         rec, cred, others = self.view()
         p = credentials.issue_plan(rec, cred, OP, audit=self.audit, plans_dir=self.root / "data" / "plans",
-                                   others=others)
+                                   others=others, ssh_cfg=self.L["cfg"])
         return credentials.apply(rec, cred, OP, p, self.env(**kw), others=others)
 
     def recover(self, mode, **kw):
@@ -1000,6 +1122,31 @@ class CR41HappyPath(LiveBase):
 
 
 class CR42FreshVerify(LiveBase):
+    def test_config_edit_after_add_prevents_login_and_rollback_on_another_destination(self):
+        self.machine("m1")
+        self.cred()
+        cfg = self.root / "data" / "config"
+        cfg.write_text(Path(self.L["cfg"]).read_text())
+        self.L = {**self.L, "cfg": cfg}
+        self.pool = agent.Pool(agent.BridgeEnv(str(cfg), frozenset(ALIASES.values()), self.spawn))
+        self.addCleanup(self.pool.close)
+        logins = []
+
+        def verify(argv, **kw):
+            if argv[1] == "-G":
+                return subprocess.run(argv, **kw)
+            logins.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"tester\n", b"")
+
+        def redirect(step, machine):
+            if step == 5:
+                cfg.write_text("Host *\n  HostName 192.0.2.2\n")
+
+        result = self.apply(hook=redirect, verifier=cred_remote.SshVerifier(cfg, run=verify))
+        self.assertEqual((result["error"], result["state"]), ("destination_changed", "failed:rollback"))
+        self.assertEqual(logins, [])
+        self.assertNotEqual(file_sha(self.ak["m1"]), self.snap["m1"], "no restore on the redirected connection")
+
     def test_every_login_is_fresh_unmultiplexed_and_a_key_check_offers_only_that_key(self):
         self.machine("m1")
         self.cred()
@@ -1233,7 +1380,8 @@ class CR49MutexCrashResume(LiveBase):
             self.assertEqual(cm.exception.reason, reason)
             rec, cred, others = stale  # read while it still looked free to rotate
             cred = {**cred, "state": "active"}
-            plan = credentials.issue_plan(rec, cred, OP, audit=self.audit, plans_dir=self.root / "data" / "plans", others=others)
+            plan = credentials.issue_plan(rec, cred, OP, audit=self.audit, plans_dir=self.root / "data" / "plans",
+                                          others=others, ssh_cfg=self.L["cfg"])
             with self.assertRaises(credentials.ApplyRefused) as cm:
                 credentials.apply(rec, cred, OP, plan, self.env(), others=others)
             self.assertEqual(cm.exception.reason, reason)
@@ -1267,7 +1415,8 @@ class CR49MutexCrashResume(LiveBase):
         self.machine("m1")
         self.cred()
         rec, cred, _o = self.view()
-        p = credentials.issue_plan(rec, cred, OP, audit=self.audit, plans_dir=self.root / "data" / "plans")
+        p = credentials.issue_plan(rec, cred, OP, audit=self.audit, plans_dir=self.root / "data" / "plans",
+                                   ssh_cfg=self.L["cfg"])
         vault_file = self.root / "data" / "vault.bin"
         child = (
             "import os, sys, json\n"
@@ -1307,7 +1456,8 @@ def child_apply(args):
     inv = Inventory(args["inventory"])
     env = credentials.ApplyEnv(
         inventory=inv, audit=Audit(args["audit"]), vault=FileVault({REF: Path(args["k0"]).read_bytes()}),
-        remote_for=lambda m, user, plan_id: cred_remote.for_machine(m, lambda: pool, user=user, plan_id=plan_id),
+        remote_for=lambda m, user, plan_id, confirmed: cred_remote.for_machine(
+            m, lambda: pool, user=user, plan_id=plan_id, confirmed=confirmed),
         verifier=cred_remote.SshVerifier(args["cfg"]), locks_dir=args["locks"], hook=hook)
     rec = inv.get("m1")
     credentials.apply(rec, rec["credentials"][0], OP, args["plan"], env)

@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Callable
 
 from . import agent_pins
-from .agent import (GATEWAY, AgentError, BridgeEnv, Pool, RpcFailure, access_refusal, bridge_argv, handshake, spawn_bridge,
-                    ssh_argv)
+from .agent import (GATEWAY, AgentError, BridgeEnv, DestinationRefused, Pool, RpcFailure, access_refusal, alias_refusal,
+                    bridge_argv, destination, handshake, resolve_destination, spawn_bridge, ssh_argv)
 from .agent_policy import preset_for
 from .console import Audit, AuditError, spawn_env, ssh_config_aliases
 from .health import SshRunner
@@ -80,8 +80,24 @@ def _tail(raw: bytes) -> str:
 
 
 class Lifecycle:
-    def __init__(self, inv: Inventory, env: LifecycleEnv):
-        self.inv, self.env = inv, env
+    def __init__(self, inv: Inventory, env: LifecycleEnv, *, confirmed=None):
+        self.inv, self.env, self.confirmed = inv, env, confirmed
+
+    def preview(self, machine):
+        """What to show before asking the operator, from one inventory read."""
+        rec = self.inv.get(machine)
+        alias = (rec.get("console") or {}).get("ssh_alias")
+        why = alias_refusal(alias, self.env.aliases)
+        if why:
+            raise LifecycleError(why)
+        resolved = resolve_destination(self.env.cfg, alias)
+        return {"ssh_alias": alias, "address": resolved.address, "destination": resolved.digest}
+
+    def _target(self, alias):
+        target = destination(self.env.cfg, alias)
+        if self.confirmed is not None and target != self.confirmed:
+            raise DestinationRefused("destination_changed")
+        return target
 
     # -- audit and gating -------------------------------------------------------
     def _audit(self, event, rec, **fields):
@@ -100,17 +116,25 @@ class Lifecycle:
         """7.1 step 1: valid record, access ssh, a literal alias, not frozen; plus the states this operation needs."""
         rec = self.inv.get(machine)
         why = access_refusal(rec, self.env.aliases, op)
-        state = (rec.get("agent") or {}).get("state", "none")
-        if not why and states is not None and state not in states:
-            why = f"agent state is {state}; {op} needs {' or '.join(states)}"
         if why:
             self._refuse(rec, op, why)
+        if self.confirmed is not None:
+            if not self.confirmed:
+                self._refuse(rec, op, "destination_changed")
+            try:
+                self._target(rec["console"]["ssh_alias"])
+            except DestinationRefused as exc:
+                self._audit("refused", rec, operation=op, refusal_reason=exc.code)
+                raise
+        state = (rec.get("agent") or {}).get("state", "none")
+        if states is not None and state not in states:
+            self._refuse(rec, op, f"agent state is {state}; {op} needs {' or '.join(states)}")
         return rec
 
     # -- remote steps -------------------------------------------------------------
     def _remote(self, alias, argv, data=None, timeout=STEP_S):
         try:
-            return self.env.ssh(ssh_argv(self.env.cfg, alias, *argv), data, timeout)
+            return self.env.ssh(ssh_argv(self.env.cfg, alias, *argv, target=self._target(alias)), data, timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise NoAnswer(f"ssh {argv[0]}: {exc}") from exc
 
@@ -129,12 +153,12 @@ class Lifecycle:
         """Best-effort cleanup: failures are logged, never raised over the original error."""
         try:
             self._remote(alias, ["sh", "-c", f"'{script}'"])
-        except LifecycleError as exc:
+        except AgentError as exc:
             log.warning("horos agent: cleanup on %s failed: %s", alias, exc)
 
     def _heartbeat(self, bin_path, alias, sha, policy):
         """7.1 step 6: policy push (the handshake does it), then stats.current until a sample or the deadline."""
-        conn = self.env.spawn(bridge_argv(self.env.cfg, alias, bin_path))
+        conn = self.env.spawn(bridge_argv(self.env.cfg, alias, bin_path, target=self._target(alias)))
         box: dict = {}
         stop = threading.Event()
 
@@ -294,7 +318,7 @@ class Lifecycle:
 
     def _settle(self, machine):
         """A policy saved while the helper was being replaced was only stored: opening a bridge puts it in force."""
-        env = BridgeEnv(self.env.cfg, self.env.aliases, spawn=self.env.spawn)
+        env = BridgeEnv(self.env.cfg, self.env.aliases, spawn=self.env.spawn, confirmed=self.confirmed)
         try:
             Pool(env, self.inv.get).open(self.inv.get(machine), "upgrade").close()
         except (AgentError, HorosError, OSError, KeyError) as exc:  # KeyError: uninstalled meanwhile

@@ -87,7 +87,7 @@ class LongCalls(unittest.TestCase):
 
     def wire(self):
         aliases = frozenset({f"box-a-{ALIAS}", f"box-b-{ALIAS}"})
-        agent_tools.configure(inventory=self.inv, env=agent.BridgeEnv("/c/cfg", aliases, self.spawn))
+        agent_tools.configure(inventory=self.inv, env=agent.BridgeEnv("/dev/null", aliases, self.spawn))
 
     def spawn(self, argv):
         self.dial(argv)

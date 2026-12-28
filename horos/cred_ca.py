@@ -116,7 +116,7 @@ def key_id(rec, cred, serial):
     return f"horos:{rec['id']}:{cred['id']}:{serial}"
 
 
-def gate(rec, cred, actor, *, vault, plan=None, now=None):
+def gate(rec, cred, actor, *, vault, plan=None, now=None, others=(), ssh_cfg=None):
     """Spec 7.3/7.4 refusal tokens, in spec 6.3 order, minus the production/restricted rows (issue is additive).
     -> None when allowed, else the token. The scheduler is an allowed actor here (7.4); agents and webhooks are not."""
     if actor.get("kind") not in ("operator", "scheduler"):
@@ -130,7 +130,7 @@ def gate(rec, cred, actor, *, vault, plan=None, now=None):
     if vault != "ready":
         return f"vault_{vault}"
     if plan is not None and ((time.time() if now is None else now) >= plan["expires_at"]
-                             or plan["revision"] != credentials.revision(rec, cred)):
+                             or plan["revision"] != credentials.revision(rec, cred, others=others, ssh_cfg=ssh_cfg)):
         return "plan_stale"
     if cred.get("state") == "retired":
         return "retired"
@@ -303,10 +303,14 @@ def configured(rec, cred, new) -> dict:
     return ca
 
 
-def issue(rec, cred, actor, *, resolver, inv, audit, certs_dir, host=False, plan=None, clock=time.time, proc=subprocess):
+def issue(rec, cred, actor, *, resolver, inv, audit, certs_dir, host=False, plan=None, clock=time.time, proc=subprocess,
+          ssh_cfg=None):
     """Spec 7.3: gates, sign with the configured signer, verify the certificate, store it (0644), persist the serial
     and ``expires``, write ``cred_issue``. -> the public result. Raises ``Refused`` (gate) or ``HorosError``."""
-    reason = gate(rec, cred, actor, vault=resolver.status(), plan=plan, now=clock())
+    if plan is not None:
+        rec = inv.get(rec["machine"])
+    reason = gate(rec, cred, actor, vault=resolver.status(), plan=plan, now=clock(), ssh_cfg=ssh_cfg,
+                  others=credentials.also_on(inv, cred) if plan is not None else ())
     if reason:
         raise Refused(reason)
     cfg = ca_config(rec, cred, host)

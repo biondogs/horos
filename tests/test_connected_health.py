@@ -84,6 +84,30 @@ class MonitorCase(unittest.TestCase):
 
 
 class TestRA53MappingAndBackoff(MonitorCase):
+    def test_withdrawn_record_closes_the_subscription_without_redialling(self):
+        mon = self.monitor()
+        current = [entity()]
+        mon.pool = agent.Pool(mon.pool.env, lambda machine: current[0])
+        mon.update(entity())
+        current[0] = entity(contact="never")
+        with self.assertRaises(agent.AgentRefused):
+            mon.check_now(entity())
+        self.assertTrue(self.spawns[0].gone.wait(5))
+        self.assertEqual(len(self.spawns), 1)
+
+    def test_check_now_and_pump_replace_a_redirected_subscription(self):
+        cfg = Path(self.tmp.name) / "config"
+        mon = self.monitor()
+        mon.pool = agent.Pool(agent.BridgeEnv(str(cfg), frozenset({ALIAS}), self.spawn))
+        for port, action in enumerate((mon.update, mon.check_now, mon.update), 22):
+            cfg.write_text(f"Host {ALIAS}\n  Port {port}\n")
+            self.assertEqual(action(entity())["status"], "up")
+        self.assertEqual(len(self.spawns), 3)
+        for daemon in self.spawns[:-1]:
+            self.assertTrue(daemon.gone.wait(5))
+        self.assertNotIn("sys.ping", [r["method"] for r in self.spawns[0].requests])
+        mon._state["m6"]["session"].close()
+
     def test_a_policy_edited_while_the_monitor_connects_is_the_one_left_in_force(self):
         new = entity()
         new["agent"]["policy"] = {**new["agent"]["policy"], "tools": {"hw_exec": False}}
@@ -434,6 +458,41 @@ if __name__ == "__main__":
 
 class TestConnectedLatency(MonitorCase):
     """9.1: a connected machine shows Check now's bridge round trip, never a stale ssh probe's."""
+
+    def test_a_slow_check_allows_the_pump_to_replace_it_and_discards_its_late_sample(self):
+        cfg = Path(self.tmp.name) / "config"
+        cfg.write_text(f"Host {ALIAS}\n  Port 22\n")
+        mon = self.monitor()
+        mon.pool = agent.Pool(agent.BridgeEnv(str(cfg), frozenset({ALIAS}), self.spawn))
+        mon.update(entity())
+        session = mon._state["m6"]["session"]
+        asked, release = threading.Event(), threading.Event()
+        original = session.ask
+
+        def ask(method, **kw):
+            if method == "stats.current":
+                asked.set()
+                self.assertTrue(release.wait(10))
+                return agent.Reply(SAMPLE, {})
+            return original(method, **kw)
+
+        def pump():
+            mon.update(entity())
+            return mon.update(entity("box-b"))
+
+        with unittest.mock.patch.object(session, "ask", ask), ThreadPoolExecutor(2) as two:
+            check = two.submit(mon.check_now, entity())
+            try:
+                self.assertTrue(asked.wait(5))
+                cfg.write_text(f"Host {ALIAS}\n  Port 23\n")
+                self.assertEqual(two.submit(pump).result(5)["status"], "up")
+            finally:
+                release.set()
+            check.result(5)
+        self.assertIsNot(mon._state["m6"]["session"], session)
+        self.assertIsNone(mon._state["m6"]["sample"])
+        self.assertNotEqual(self.status().get("stats"), SAMPLE)
+        self.assertEqual([row["trigger"] for row in self.status()["history"]], ["connected"])
 
     def test_switching_to_connected_drops_the_probe_latency(self):
         self.store.record("m6", "up", 50.0, 351, None, "manual")      # on-request Check now: the ssh probe

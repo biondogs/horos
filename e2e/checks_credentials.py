@@ -214,6 +214,7 @@ class Suite:
                 ("CE9 agent installed through the lifecycle path (connected, user unit)", self.agent_install),
                 ("CE4 plans: offline, nothing remote changed, K1 present exactly once", self.ce4),
                 ("CE4 online plan preflight finds K1 once", self.ce4_online),
+                ("CE4 the alias leads elsewhere after the confirm: nonce and plan are refused", self.ce4_moved),
                 ("CE5 apply refused: no nonce, wrong nonce, frozen, contact never", self.ce5),
                 ("needs_agent: a record without a connected agent refuses apply", self.needs_agent),
                 ("CE6 page apply rotates K1 -> K2 through the agent daemon", self.ce6),
@@ -318,6 +319,26 @@ class Suite:
         return ev("CLI default and the page route plan online through the agent's read-only key list (%s): findings none, "
                   "K1 found exactly once, ak_sha256 equals the remote sha256 %s with %d lines; the remote is unchanged"
                   % (text.splitlines()[1], sha, lines))
+
+    def ce4_moved(self):
+        self.need("registered")
+        base, config, sha = API % MACHINE, HOME + "/.ssh/config", self.safe.sha()
+        nonce = lambda: self.c.http("POST", base + "/nonce", {"confirm": True})[1]["nonce"]  # noqa: E731
+        plan = self.c.http("POST", base + "/plan")[1]["plan_id"]
+        confirmed = nonce()
+        self.must("cp -p %s %s.e2e" % (config, config))
+        try:
+            self.must("sed -i '/^Host %s$/,/^Host /s/HostName .*/HostName 192.0.2.1/' %s" % (ALIAS, config))
+            assert "hostname 192.0.2.1" in self.must("ssh -G -F %s %s" % (config, ALIAS)), "the alias was not moved"
+            old_nonce = self.c.http("POST", base + "/apply", {"plan_id": plan, "nonce": confirmed})
+            old_plan = self.c.http("POST", base + "/apply", {"plan_id": plan, "nonce": nonce()})
+        finally:
+            self.must("mv %s.e2e %s" % (config, config))
+        assert old_nonce == (409, {"detail": "destination_changed"}), "apply with the old confirm -> %s %s" % old_nonce
+        assert old_plan == (403, {"detail": "plan_stale"}), "apply with the old plan -> %s %s" % old_plan
+        assert self.safe.sha() == sha, "the remote changed on a refused apply"
+        return ev("HostName of %s changed after plan and confirm: that confirm -> 409 destination_changed; a new confirm with the "
+                  "old plan -> 403 plan_stale; config restored, remote sha256 unchanged %s" % (ALIAS, sha))
 
     def ce5(self):
         self.need("registered")

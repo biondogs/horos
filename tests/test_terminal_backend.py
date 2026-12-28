@@ -96,6 +96,46 @@ class ThroughHermesBaseEnvironment(unittest.TestCase):
 
 
 class TerminalBoundary(unittest.TestCase):
+    def test_redirect_after_job_start_never_polls_the_replacement(self):
+        from tests.test_long_calls import LongDaemon
+        from tests.test_agent_client import agent_block, SHA
+        from horos import agent
+
+        class Backend:
+            def open(self, **kwargs):
+                return self
+
+        class Redirect(LongDaemon):
+            def handle(self, req):
+                if req["method"] == "exec.script":
+                    inv.set_console("box-a", ["ssh"], "box-b")
+                if req["method"] == "proc.poll":
+                    return {"error": {"code": "not_found", "message": "gone"}}, False
+                return super().handle(req)
+
+        daemons = []
+
+        def spawn(argv):
+            daemon = Redirect(SHA)
+            daemon.start()
+            daemons.append(daemon)
+            return agent.Connection(*daemon.client_files())
+
+        sdk = SimpleNamespace(ScriptBackend=Backend, TerminalEnvironmentProvider=object)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, {"hermes_sdk.terminal": sdk}):
+            inv = Inventory(Path(tmp) / "inventory.yaml")
+            inv.add("box-a", "b", "ssh", "dev", console={"kinds": ["ssh"], "ssh_alias": "box-a"})
+            inv.set_agent("box-a", agent_block())
+            inv.set_contact("box-a", "connected", operator=True)
+            agent_tools.configure(inventory=inv, env=BridgeEnv("/dev/null", frozenset({"box-a", "box-b"}), spawn))
+            self.addCleanup(agent_tools.configure)
+            env = terminal_backend.provider(lambda: "box-a").create_environment(cwd="/tmp", timeout=5)
+            proc = env.start(SimpleNamespace(script="id", login=False, timeout=5, stdin=None))
+            with proc.stdout:
+                self.assertEqual(proc.wait(5), terminal_backend.UNKNOWN_EXIT)
+                self.assertIn("it may run on until its time limit", proc.stdout.read())
+            self.assertEqual(len(daemons), 1)
+
     def test_sudo_is_opaque_to_hermes_and_caller_stdin_is_unchanged(self):
         received = []
 

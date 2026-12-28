@@ -40,6 +40,7 @@ class PanelRoutes(unittest.TestCase):
             r, w, closer = self.daemon.client_files()
             return agent.Connection(r, w, closer)
 
+        (self.tmp / "ssh_config").write_text("Host box-a\n")
         self.env = lc.LifecycleEnv(str(self.tmp / "ssh_config"), frozenset({"box-a"}), self.tmp / "agentd",
                                    Audit(self.tmp / "console-audit.jsonl"), {"user_id": "op", "provider": "test"},
                                    spawn=spawn, heartbeat_s=1)

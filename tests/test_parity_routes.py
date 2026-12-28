@@ -267,9 +267,11 @@ class AgentCli(unittest.TestCase):
             r, w, closer = daemon.client_files()
             return agent.Connection(r, w, closer)
 
+        (self.tmp / "ssh_config").write_text("Host box-a\n")
+        self.ssh = mock.Mock(side_effect=AssertionError("unexpected remote command"))
         self.env = lc.LifecycleEnv(str(self.tmp / "ssh_config"), frozenset({"box-a"}), self.tmp / "agentd",
                                    Audit(self.tmp / "console-audit.jsonl"), {"user_id": "op", "provider": "test"},
-                                   spawn=spawn, heartbeat_s=1)
+                                   ssh=self.ssh, spawn=spawn, heartbeat_s=1)
         api = gated_app.load_plugin_api()
         rt = api.reset_runtime()
         rt.inventory_path, rt.data_dir = self.inv.path, self.tmp
@@ -339,6 +341,81 @@ class AgentCli(unittest.TestCase):
                                                               "upgraded box-a: 0.3.0 (user unit, run as u)"]))
         self.assertTrue(silent.broken)
 
+    def test_install_rechecks_the_destination_after_the_prompt(self):
+        self.inv.set_agent("box-a", {"state": "failed"})
+        Path(self.env.cfg).write_text("Host box-a\n  User operator\n  HostName 192.0.2.1\n  Port 2201\n")
+        target = agent.destination(self.env.cfg, "box-a")
+
+        def confirm(prompt):
+            self.assertIn("via box-a (operator@192.0.2.1:2201)", prompt)
+            self.assertNotIn(target, prompt)
+            Path(self.env.cfg).write_text("Host box-a\n  User other\n")
+            return "y"
+
+        rc, out = self.cli("agent", "install", "box-a", ui=mock.Mock(ask=confirm))
+        self.assertEqual((rc, out), (1, "hw: destination_changed\n"))
+        self.ssh.assert_not_called()
+
+    def test_preview_resolves_address_and_digest_in_one_pass(self):
+        Path(self.env.cfg).write_text("Host box-a\n  User operator\n  HostName 192.0.2.1\n  Port 2201\n")
+        target = agent.destination(self.env.cfg, "box-a")
+        with mock.patch.object(agent.subprocess, "run", wraps=agent.subprocess.run) as run:
+            preview = self.web.get(self.base + "/status").json()
+        self.assertEqual((preview["address"], preview["destination"]), ("operator@192.0.2.1:2201", target))
+        self.assertEqual(run.call_count, 1)
+
+    def test_missing_and_unlisted_aliases_keep_setup_advice_on_both_surfaces(self):
+        self.inv.set_agent("box-a", {"state": "failed"})
+        for alias in (None, "box-b"):
+            self.inv.set_console("box-a", ["ssh"] if alias else [], alias)
+            rc, out = self.cli("agent", "install", "box-a", "--yes")
+            self.assertEqual(rc, 1)
+            self.assertIn("hw console <machine> --kind ssh", out)
+            for r in (self.web.get(self.base + "/status"), self.web.post(self.base + "/install", json={"confirm": True})):
+                self.assertEqual(r.status_code, 409)
+                self.assertIn("hw console <machine> --kind ssh", r.json()["detail"])
+        self.ssh.assert_not_called()
+
+    def test_unresolved_cli_explains_the_config_but_routes_keep_the_token(self):
+        Path(self.env.cfg).write_text("Host box-a\n  Port invalid\n")
+        rc, out = self.cli("agent", "install", "box-a", "--yes")
+        self.assertEqual(rc, 1)
+        self.assertIn("ssh could not resolve", out)
+        self.assertIn("check", out)
+        self.assertIn("config", out)
+        r = self.web.get(self.base + "/status")
+        self.assertEqual((r.status_code, r.json()), (409, {"detail": "destination_unresolved"}))
+        self.ssh.assert_not_called()
+
+    def test_unresolvable_offline_credential_plan_is_a_cli_error_not_a_traceback(self):
+        self.inv.cred_add("box-a", {"id": "login", "kind": "ssh-key", "vault_ref": "horos/login"})
+        with mock.patch.object(lc.SshRunner, "config_file", return_value=self.tmp / "missing"):
+            rc, out = self.cli("cred", "plan", "box-a", "login", "--offline")
+        self.assertEqual(rc, 1)
+        self.assertIn("ssh could not resolve", out)
+        self.assertNotIn("Traceback", out)
+
+    def test_policy_settlement_does_not_follow_a_redirect_after_install(self):
+        life = lc.Lifecycle(self.inv, self.env, confirmed=agent.destination(self.env.cfg, "box-a"))
+        Path(self.env.cfg).write_text("Host box-a\n  User other\n")
+        with self.assertLogs("horos.agent", "WARNING") as warnings:
+            life._settle("box-a")
+        self.assertIn("destination_changed", warnings.output[0])
+        self.assertEqual(self.spawned, [])
+
+    def test_page_refuses_missing_or_redirected_destinations_before_any_change(self):
+        preview = self.web.get(self.base + "/status").json()
+        self.assertEqual(preview["ssh_alias"], "box-a")
+        self.assertRegex(preview["destination"], "^[0-9a-f]{64}$")
+        Path(self.env.cfg).write_text("Host box-a\n  Port 2222\n")
+        for action in ("install", "upgrade", "uninstall", "../retire"):
+            for fields in ({}, {"destination": preview["destination"]}):
+                with self.subTest(action=action, fields=fields):
+                    r = self.web.post(f"{self.base}/{action}", json={"confirm": True, **fields})
+                    self.assertEqual((r.status_code, r.json()), (409, {"detail": "destination_changed"}))
+        self.ssh.assert_not_called()
+        self.assertEqual(self.inv.get("box-a")["agent"]["state"], "installed")
+
     def test_cli_and_route_install_with_the_unit_asked_for_and_refuse_an_unknown_one(self):
         asked = []
 
@@ -357,7 +434,8 @@ class AgentCli(unittest.TestCase):
             self.assertIn("linger", out.splitlines()[1])
             with self.assertRaises(SystemExit):
                 self.cli("agent", "install", "box-a", "--yes", "--unit", "cron")
-            r = self.web.post(self.base + "/install", json={"confirm": True, "unit": "background"})
+            target = self.web.get(self.base + "/status").json()["destination"]
+            r = self.web.post(self.base + "/install", json={"confirm": True, "unit": "background", "destination": target})
             self.assertEqual((r.status_code, r.json()["unit"]), (200, "background"))
             self.assertEqual(self.web.post(self.base + "/install", json={"confirm": True, "unit": "cron"}).status_code, 422)
         self.assertEqual(asked, ["background", "user", "background"])

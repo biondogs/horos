@@ -120,28 +120,28 @@ ROWS = [
     ('team rm ops', 0, 'removed team ops\n'),
     ('team rm ops', 1, '', "hw: unknown team 'ops'\n"),
     ('agent install box-a', 1, '', 'hw: not confirmed; nothing changed\n', 'n',
-     'install the agent on box-a? It is copied there over ssh and runs as that login. [y/N]: '),
+     'install the agent on box-a via box-a (u@192.0.2.1:22)? It is copied there over ssh and runs as that login. [y/N]: '),
     ('agent install box-a --yes --unit background', 0, 'installed box-a: 0.3.0 (background, run as u)\n'),
     ('agent install box-a', 1,
      ENDS,
      'hw: not confirmed; nothing changed\n',
      'n',
-     'install the agent on box-a? Running background jobs and PTY sessions on it end. [y/N]: '),
+     'install the agent on box-a via box-a (u@192.0.2.1:22)? Running background jobs and PTY sessions on it end. [y/N]: '),
     ('agent install box-a', 0,
      ENDS + 'installed box-a: 0.3.0 (auto unit, run as u)\n',
      '',
      'y',
-     'install the agent on box-a? Running background jobs and PTY sessions on it end. [y/N]: '),
+     'install the agent on box-a via box-a (u@192.0.2.1:22)? Running background jobs and PTY sessions on it end. [y/N]: '),
     ('agent upgrade box-a', 1,
      ENDS,
      'hw: not confirmed; nothing changed\n',
      None,
-     'upgrade the agent on box-a? Running background jobs and PTY sessions on it end. [y/N]: '),
+     'upgrade the agent on box-a via box-a (u@192.0.2.1:22)? Running background jobs and PTY sessions on it end. [y/N]: '),
     ('agent upgrade box-a', 1,
      ENDS,
      'hw: not confirmed; nothing changed\n',
      '',
-     'upgrade the agent on box-a? Running background jobs and PTY sessions on it end. [y/N]: '),
+     'upgrade the agent on box-a via box-a (u@192.0.2.1:22)? Running background jobs and PTY sessions on it end. [y/N]: '),
     ('agent upgrade --yes box-a --unit user', 0,
      ENDS + 'upgraded box-a: 0.3.0 (user unit, run as u)\nnote: the install turned linger on for u on box-a (undo: loginctl disable-linger u)\n'),
     ('agent status box-a', 0,
@@ -242,7 +242,8 @@ ROWS = [
      ENDS,
      'hw: not confirmed; nothing changed\n',
      None,
-     'uninstall the agent and retire box-a? Running background jobs and PTY sessions on it end. [y/N]: '),
+     'uninstall the agent and retire box-a via box-a (u@192.0.2.1:22)? '
+     'Running background jobs and PTY sessions on it end. [y/N]: '),
     ('agent uninstall box-a --yes', 0, ENDS + 'uninstalled the agent on box-a\n'),
     ('agent install box-a --yes', 0, 'installed box-a: 0.3.0 (auto unit, run as u)\n'),
     ('agent uninstall box-a --yes --force-forget', 0, ENDS + 'forgot box-a\n'),
@@ -256,6 +257,8 @@ class Base(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
+        (self.tmp / ".ssh").mkdir()
+        (self.tmp / ".ssh/config").write_text("Host box-a\n  User u\n  HostName 192.0.2.1\n  Port 22\n")
         (self.tmp / "seed.yaml").write_text("records:\n  - {id: box-c, machine: box-c, board: lab}\n")
         (self.tmp / "policy.json").write_text(json.dumps(agent_policy.preset_named("operate")))
         self.inv = Inventory(self.tmp / "inventory.yaml")
@@ -275,7 +278,7 @@ class Base(unittest.TestCase):
                     "error": str(kw["confirm_id"])}
 
         for target in (
-                mock.patch.dict(os.environ, {"HERMES_HOME": str(self.tmp)}),
+                mock.patch.dict(os.environ, {"HERMES_HOME": str(self.tmp), "HOME": str(self.tmp)}),
                 mock.patch.dict(horos._state, {
                     "cfg": cfg, "hermes_root": self.tmp,
                     "hermes_runner": lambda argv: subprocess.CompletedProcess(argv, 0, "", "")}),

@@ -165,20 +165,21 @@ class C1Argv(Env):
             deadline = time.time() + 5
             while not self.spawned and time.time() < deadline:
                 time.sleep(0.02)
-            self.assertEqual(self.spawned[0][0], ["ssh", "--", "box-a"])
+            self.assertEqual(self.spawned[0][0], ["ssh", "-F", str(self.rt.home / ".ssh/config"),
+                                                  "-o", "ControlPath=none", "--", "box-a"])
             env = self.spawned[0][1]
             self.assertEqual(env["PATH"], "/usr/bin:/bin")
             self.assertEqual(env["TERM"], "xterm-256color")
             self.assertLessEqual(set(env), {"HOME", "USER", "LOGNAME", "LANG", "TERM", "PATH", "SSH_AUTH_SOCK"})
             self.procs[0].finish(0)
             ws.receive_bytes if False else None
-        self.assertNotIn("-F", self.spawned[0][0])
-        self.assertFalse([a for a in self.spawned[0][0] if a.startswith("-o")])
+        self.assertEqual(self.spawned[0][0].count("-F"), 1)
+        self.assertEqual(self.spawned[0][0].count("-o"), 1)
 
     def test_spawn_env_is_an_allow_list(self):
         env = con.spawn_env({"HOME": "/h", "USER": "u", "AWS_SECRET": "s", "HERMES_TOKEN": "t", "SSH_AUTH_SOCK": "/s", "PATH": "/evil"})
         self.assertEqual(env, {"HOME": "/h", "USER": "u", "TERM": "xterm-256color", "PATH": "/usr/bin:/bin", "SSH_AUTH_SOCK": "/s"})
-        self.assertEqual(con.spawn_argv("a"), ["ssh", "--", "a"])
+        self.assertEqual(con.spawn_argv(Path("/cfg"), "a"), ["ssh", "-F", "/cfg", "-o", "ControlPath=none", "--", "a"])
 
     def test_body_with_alias_argv_cmd_env_is_422_and_no_spawn(self):
         c = self.client()
@@ -309,6 +310,15 @@ class C2Loopback(Env):
 
 
 class C3Nonce(Env):
+    def test_destination_changed_burns_the_nonce_before_spawn(self):
+        c = self.client()
+        n = self.nonce(c).json()["nonce"]
+        (self.rt.home / ".ssh/config").write_text("Host box-a\n  HostName 192.0.2.2\n")
+        self._open(c, n, 4403)
+        self.assertEqual(self.audit_lines()[-1]["refusal_reason"], "destination_changed")
+        self._open(c, n)
+        self.assertEqual(self.spawned, [])
+
     def _open(self, c, nonce, expect_code=4401):
         with self.connect(c) as ws:
             ws.send_text(json.dumps({"nonce": nonce}))
@@ -348,8 +358,8 @@ class C3Nonce(Env):
 
     def test_nonce_is_bound_to_its_entity(self):
         reg = self.rt.registry()
-        n = reg.issue(user_id="alice", provider="basic", entity_id="box-a")
-        self.assertEqual(reg.redeem(n, user_id="alice", provider="basic"), "box-a")
+        n = reg.issue(user_id="alice", provider="basic", entity_id="box-a", destination="a" * 64)
+        self.assertEqual(reg.claim(n, user_id="alice", provider="basic")["entity_id"], "box-a")
         # the entity id comes from the record, never from the client: no client field can change it
         n2 = self.nonce(self.client(), "box-w").json()["nonce"]
         with self.connect(self.client()) as ws:
@@ -358,7 +368,8 @@ class C3Nonce(Env):
                 if self.spawned:
                     break
                 time.sleep(0.02)
-            self.assertEqual(self.spawned[0][0], ["ssh", "--", "box-b"])
+            self.assertEqual(self.spawned[0][0], ["ssh", "-F", str(self.rt.home / ".ssh/config"),
+                                                  "-o", "ControlPath=none", "--", "box-b"])
             self.procs[0].finish(0)
 
     def test_missing_first_frame_closes_4401(self):
@@ -576,7 +587,7 @@ class C10Limits(Env):
         reg = self.rt.registry()
         before = len(reg._nonces)
         with self.assertRaises(self.api._mods()[1].ConsoleRefused) as cm:
-            reg.issue(user_id="carol", provider="basic", entity_id="box-a")
+            reg.issue(user_id="carol", provider="basic", entity_id="box-a", destination="a" * 64)
         self.assertEqual(cm.exception.status, 429)
         self.assertEqual(len(reg._nonces), before)
 
@@ -677,6 +688,7 @@ class C11Audit(Env):
         self.assertEqual((len(s), len(e)), (1, 1))
         self.assertEqual(s[0]["who"], {"user_id": "alice", "provider": "basic"})
         self.assertEqual((s[0]["entity_id"], s[0]["alias"], s[0]["kind"]), ("box-a", "box-a", "ssh"))
+        self.assertEqual(s[0]["destination"], self.api._agent_mod().destination(self.rt.home / ".ssh/config", "box-a"))
         self.assertEqual(s[0]["session_id"], e[0]["session_id"])
         self.assertEqual((e[0]["end_reason"], e[0]["exit_status"]), ("remote_exit", 7))
         self.assertIn("duration_s", e[0])
@@ -1247,7 +1259,7 @@ class F3WsNotGated(Env):
 
     def test_stamped_principal_without_auth_required_closes_4401_and_spawns_nothing(self):
         self.assertFalse(self.app.state.auth_required)
-        n = self.rt.registry().issue(user_id="loopback", provider="loopback", entity_id="box-a")
+        n = self.rt.registry().issue(user_id="loopback", provider="loopback", entity_id="box-a", destination="a" * 64)
         c = TestClient(self.asgi)
         t = c.post("/api/webapp/socket-ticket?socket=plugin&plugin=horos").json()["ticket"]  # principal stamped on redeem
         with self.assertRaises(WebSocketDisconnect) as cm:  # closed before accept: never reads a nonce
@@ -1265,16 +1277,13 @@ class C14Live(Env):
     def setUp(self):
         super().setUp()
         home = Path(LIVE_HOME)
-        self.rt.home = home
-        self.live_cfg = home / ".ssh" / "config.live"
+        self.rt.home = ssh_home(self.tmp / "live", (home / ".ssh/config.live").read_text())
         self.inv.add("sshd-fixture", "board-x", "ssh", contact="on-request",
                      console={"kinds": ["ssh"], "ssh_alias": "dev-horos-sshd"})
 
         def spawner(argv, env, cols=80, rows=24):
-            # production argv is exactly [ssh, --, alias] (C1); the test host needs -F because OpenSSH takes
-            # its home from the passwd entry, not $HOME, and `Include` is not re-rooted under -F.
             self.spawned.append((argv, env))
-            test_argv = [argv[0], "-F", str(self.live_cfg), "-o", "BatchMode=yes"] + argv[1:]
+            test_argv = [argv[0], "-o", "BatchMode=yes"] + argv[1:]
             docker_env = {k: v for k, v in os.environ.items() if k.startswith("DOCKER_")}   # test transport only
             return con.default_spawner(test_argv, {**env, **docker_env})
         self.rt.spawner = spawner
@@ -1307,7 +1316,8 @@ class C14Live(Env):
         self.assertEqual((len(s), len(e)), (1, 1))
         self.assertEqual((s[0]["alias"], s[0]["who"]["user_id"], e[0]["end_reason"], e[0]["exit_status"]),
                          ("dev-horos-sshd", "alice", "remote_exit", 0))
-        self.assertEqual(self.spawned[0][0], ["ssh", "--", "dev-horos-sshd"])
+        self.assertEqual(self.spawned[0][0], ["ssh", "-F", str(self.rt.home / ".ssh/config"),
+                                              "-o", "ControlPath=none", "--", "dev-horos-sshd"])
 
 
 if __name__ == "__main__":

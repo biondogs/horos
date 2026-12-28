@@ -125,7 +125,7 @@ class Runtime:
         self.agent_env = None        # who -> LifecycleEnv (tests inject the ssh transport); None -> the operator's ssh config
         self.cred_vault = None       # R2-03: Resolver for /vault/status and plans; None -> settings.vault, else BackendNotConfigured (fails closed)
         self.cred_preflight = None   # R2-03 C5: override of the online plan preflight; None -> the agent's cred.ak_list
-        self.cred_remote_for = None  # R2-03 C5: (entity, user, plan_id) -> Remote; None -> the agent pool's cred.* transport
+        self.cred_remote_for = None  # None -> the agent pool's cred.* transport
         self.cred_verifier = None    # R2-03 C5: SshVerifier; None -> the operator's ssh config
         self.cred_hook = None        # R2-03 C5: failure injection for tests
         self.hermes_root = None      # R2-04 P1: the Hermes root bindings read; None -> Hermes' own resolver
@@ -248,19 +248,20 @@ class Runtime:
         return self.cred_vault if self.cred_vault is not None else _cred_vault_mod().from_settings(self.settings())
 
     def cred_remote(self):
-        """Spec 8.2: ``(entity, user, plan_id) -> Remote``, the agent transport only (no ssh fallback)."""
+        """Spec 8.2: pinned agent transport only (no SSH fallback)."""
         remote, tools = importlib.import_module(f"{_PKG}.cred_remote"), _agent_tools_mod()
         return self.cred_remote_for or (
-            lambda m, user, plan_id: remote.for_machine(m, tools._pool, user=user, plan_id=plan_id))
+            lambda m, user, plan_id, confirmed=None: remote.for_machine(
+                m, tools._pool, user=user, plan_id=plan_id, confirmed=confirmed))
 
     def cred_env(self):
         """Spec 6.4 wiring: the agent transport, the verifier, the vault, audit, locks."""
         _p, _c, store = _mods()
-        remote, tools = importlib.import_module(f"{_PKG}.cred_remote"), _agent_tools_mod()
+        remote = importlib.import_module(f"{_PKG}.cred_remote")
         d = Path(self.data_dir) if self.data_dir else store.data_dir()
         return _cred_mod().ApplyEnv(
             inventory=self.inventory(), audit=self.audit(), vault=self.cred_resolver(), remote_for=self.cred_remote(),
-            verifier=self.cred_verifier or remote.SshVerifier(lambda: tools._bridge_env().cfg),
+            verifier=self.cred_verifier or remote.SshVerifier(_ssh_cfg),
             locks_dir=d / "cred-locks", hook=self.cred_hook)
 
     def connected_monitor(self):
@@ -397,6 +398,31 @@ def _cred_of(entity_id, cid):
     if cred is None:
         raise _mods()[2].HorosError(f"unknown credential {cid!r} on {entity_id!r}")
     return rec, cred
+
+
+def _ssh_cfg():
+    return _health_mod().SshRunner(RT.home).config_file()
+
+
+def _detail(exc):
+    return exc.code if isinstance(exc, _agent_mod().DestinationRefused) else str(exc)
+
+
+def _destination(cfg, alias):
+    agent = _agent_mod()
+    try:
+        return agent.destination(cfg, alias)
+    except agent.DestinationRefused as exc:
+        raise _mods()[1].ConsoleRefused(409, exc.code) from exc
+
+
+async def _claim_credential(nonce, actor, rec, cid):
+    reg = RT.registry()
+    claimed = reg.claim(nonce, user_id=actor["user_id"], provider=actor["provider"], credential_id=cid)
+    if claimed is None or claimed["entity_id"] != rec["id"]:
+        raise _mods()[1].ConsoleRefused(403, "nonce_invalid")
+    target = await asyncio.to_thread(_destination, _ssh_cfg(), (rec.get("console") or {}).get("ssh_alias"))
+    reg.verify(claimed, target)
 
 
 def _cred_row(rec, cred):
@@ -548,12 +574,11 @@ async def cred_plan(entity_id: str, cid: str, request: Request):
         rec, cred = _cred_of(entity_id, cid)
         cm = _cred_mod()
         actor = {"kind": "operator", **_who(getattr(request.state, "session", None))}
-        also = cred.get("also_on") or []
         return cm.issue_plan(rec, cred, actor, audit=RT.audit(), plans_dir=RT.plans_dir(),
-                             others=[r for r in RT.inventory().list() if r["machine"] in also or r["id"] in also],
+                             others=cm.also_on(RT.inventory(), cred), ssh_cfg=_ssh_cfg(),
                              vault=RT.cred_resolver(),
                              preflight=RT.cred_preflight or cm.agent_preflight(RT.cred_remote()))
-    return _guarded(request, go)
+    return await asyncio.to_thread(_guarded, request, go)
 
 
 @router.post("/machines/{entity_id}/credentials/{cid}/nonce")
@@ -563,9 +588,10 @@ async def cred_nonce(entity_id: str, cid: str, body: CredNonceBody, request: Req
     sess = getattr(request.state, "session", None)
     try:
         _user_click(request)
-        _cred_of(entity_id, cid)  # an unknown machine or credential is refused before a nonce exists
+        rec, _cred = _cred_of(entity_id, cid)
+        target = await asyncio.to_thread(_destination, _ssh_cfg(), (rec.get("console") or {}).get("ssh_alias"))
         nonce = RT.registry().issue(user_id=_who(sess)["user_id"], provider=_who(sess)["provider"],
-                                    entity_id=entity_id)
+                                    entity_id=entity_id, destination=target, credential_id=cid)
     except con.ConsoleRefused as exc:
         return JSONResponse(status_code=exc.status, content={"detail": exc.reason})
     except store.HorosError as exc:
@@ -586,12 +612,9 @@ async def cred_apply(entity_id: str, cid: str, body: CredApplyBody, request: Req
         _user_click(request)
         rec, cred = _cred_of(entity_id, cid)
         actor = {"kind": "operator", **_who(sess)}
-        claimed = RT.registry().claim(body.nonce, user_id=actor["user_id"], provider=actor["provider"])
-        if claimed is None or claimed["entity_id"] != entity_id:
-            raise con.ConsoleRefused(403, "nonce_invalid")
+        await _claim_credential(body.nonce, actor, rec, cid)
         p = cm.load_plan(RT.plans_dir(), body.plan_id)
-        also = cred.get("also_on") or []
-        others = [r for r in RT.inventory().list() if r["machine"] in also or r["id"] in also]
+        others = cm.also_on(RT.inventory(), cred)
     except con.ConsoleRefused as exc:
         return JSONResponse(status_code=exc.status, content={"detail": exc.reason})
     except store.HorosError as exc:
@@ -606,8 +629,8 @@ async def cred_apply(entity_id: str, cid: str, body: CredApplyBody, request: Req
                 return JSONResponse(status_code=501, content={"detail": "not_implemented"})
             status = 422 if exc.reason == "confirm_id" else 403 if exc.reason in _GATE_TOKENS else 409
             return JSONResponse(status_code=status, content={"detail": exc.reason})
-        except store.HorosError as exc:
-            return JSONResponse(status_code=409, content={"detail": str(exc)})
+        except (store.HorosError, _agent_mod().AgentRefused) as exc:
+            return JSONResponse(status_code=409, content={"detail": _detail(exc)})
         if res["outcome"] == "rotated":
             return res
         return JSONResponse(status_code=409, content={"detail": f"{res['outcome']}:{res['error']}", **res})
@@ -635,22 +658,21 @@ async def cred_issue(entity_id: str, cid: str, request: Request, body: Optional[
         if body is None:
             raise con.ConsoleRefused(422, "plan_required")
         actor = {"kind": "operator", **_who(sess)}
-        claimed = RT.registry().claim(body.nonce, user_id=actor["user_id"], provider=actor["provider"])
-        if claimed is None or claimed["entity_id"] != entity_id:
-            raise con.ConsoleRefused(403, "nonce_invalid")
+        await _claim_credential(body.nonce, actor, rec, cid)
         plan = cm.load_plan(RT.plans_dir(), body.plan_id)
         if (plan.get("machine"), plan.get("cred")) != (rec["machine"], cid):
             raise con.ConsoleRefused(403, "plan_mismatch")
         try:
-            return ca.issue(rec, cred, actor, resolver=RT.cred_resolver(), inv=RT.inventory(), audit=RT.audit(),
-                            certs_dir=RT.certs_dir(), host=body.host, plan=plan, clock=RT.clock or time.time)
+            return await asyncio.to_thread(ca.issue, rec, cred, actor, resolver=RT.cred_resolver(), inv=RT.inventory(),
+                                           audit=RT.audit(), certs_dir=RT.certs_dir(), host=body.host, plan=plan,
+                                           clock=RT.clock or time.time, ssh_cfg=_ssh_cfg())
         except ca.Refused as exc:
             cm.audit_denied(RT.audit(), rec, cred, exc.reason, actor)
             raise con.ConsoleRefused(403, exc.reason)
     except con.ConsoleRefused as exc:
         return JSONResponse(status_code=exc.status, content={"detail": exc.reason})
-    except store.HorosError as exc:
-        return JSONResponse(status_code=409, content={"detail": str(exc)})
+    except (store.HorosError, _agent_mod().AgentRefused) as exc:
+        return JSONResponse(status_code=409, content={"detail": _detail(exc)})
 
 
 @router.post("/machines/{entity_id}/credentials/{cid}/mark-rotated")
@@ -712,6 +734,7 @@ class RetireBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: Literal[True]
     force_forget: bool = False
+    destination: Optional[str] = None
 
 
 class AgentBody(BaseModel):
@@ -719,6 +742,7 @@ class AgentBody(BaseModel):
     confirm: Literal[True]
     unit: Literal["auto", "user", "system", "background"] = "auto"
     force_forget: bool = False
+    destination: Optional[str] = None
 
 
 class PolicyBody(BaseModel):
@@ -748,7 +772,7 @@ def _guarded(request: Request, fn):
     except con.ConsoleRefused as exc:
         return JSONResponse(status_code=exc.status, content={"detail": exc.reason})
     except (store.HorosError, _lifecycle_mod().AgentError) as exc:
-        return JSONResponse(status_code=409, content={"detail": str(exc)})
+        return JSONResponse(status_code=409, content={"detail": _detail(exc)})
 
 
 def _machine_of(entity_id):
@@ -849,7 +873,7 @@ async def edit_machine(entity_id: str, body: EditBody, request: Request):
 async def retire_machine(entity_id: str, body: RetireBody, request: Request):
     def go():
         name = _machine_of(entity_id)
-        out = _lifecycle(request).retire(name, body.force_forget)  # an agent is uninstalled first (7.3)
+        out = _lifecycle(request, body.destination or "").retire(name, body.force_forget)
         RT.health_store().forget(name)
         return out
     return await asyncio.to_thread(_guarded, request, go)
@@ -882,15 +906,15 @@ async def delete_team(name: str, request: Request):
     return _guarded(request, lambda: RT.teams().remove(name))
 
 
-def _lifecycle(request: Request):
+def _lifecycle(request: Request, confirmed=None):
     """The lifecycle for this click: audit lines carry who clicked and from where (9.4)."""
     lc = _lifecycle_mod()
     who = {**_who(getattr(request.state, "session", None)), "client_ip": _ip(request)}
     env = RT.agent_env(who) if RT.agent_env else lc.make_env(who, data=RT.data_dir, home=RT.home)
-    return lc.Lifecycle(RT.inventory(), env)
+    return lc.Lifecycle(RT.inventory(), env, confirmed=confirmed)
 
 
-async def _agent_click(request: Request, entity_id: str, op: str, fn):
+async def _agent_click(request: Request, entity_id: str, op: str, fn, confirmed=None):
     """Operator lifecycle click (9.3/9.4): cookie session only; a refusal is audited as ``refused``. ssh blocks, so a thread."""
     _p, con, store = _mods()
     sess = getattr(request.state, "session", None)
@@ -899,33 +923,34 @@ async def _agent_click(request: Request, entity_id: str, op: str, fn):
     def go():
         try:
             _user_click(request)
-            return fn(_lifecycle(request), _machine_of(entity_id))
+            return fn(_lifecycle(request, confirmed), _machine_of(entity_id))
         except con.ConsoleRefused as exc:
             _refuse_audit(base, exc.reason)
             return JSONResponse(status_code=exc.status, content={"detail": exc.reason})
         except (store.HorosError, _lifecycle_mod().AgentError) as exc:
-            return JSONResponse(status_code=409, content={"detail": str(exc)})
+            return JSONResponse(status_code=409, content={"detail": _detail(exc)})
     return await asyncio.to_thread(go)
 
 
 @router.post("/machines/{entity_id}/agent/install")
 async def agent_install(entity_id: str, body: AgentBody, request: Request):
-    return await _agent_click(request, entity_id, "install", lambda lc, m: lc.install(m, body.unit))
+    return await _agent_click(request, entity_id, "install", lambda lc, m: lc.install(m, body.unit), body.destination or "")
 
 
 @router.post("/machines/{entity_id}/agent/upgrade")
 async def agent_upgrade(entity_id: str, body: AgentBody, request: Request):
-    return await _agent_click(request, entity_id, "upgrade", lambda lc, m: lc.upgrade(m, body.unit))
+    return await _agent_click(request, entity_id, "upgrade", lambda lc, m: lc.upgrade(m, body.unit), body.destination or "")
 
 
 @router.post("/machines/{entity_id}/agent/uninstall")
 async def agent_uninstall(entity_id: str, body: AgentBody, request: Request):
-    return await _agent_click(request, entity_id, "uninstall", lambda lc, m: lc.uninstall(m, body.force_forget))
+    return await _agent_click(request, entity_id, "uninstall", lambda lc, m: lc.uninstall(m, body.force_forget),
+                              body.destination or "")
 
 
 @router.get("/machines/{entity_id}/agent/status")
 async def agent_status(entity_id: str, request: Request):
-    return await _agent_click(request, entity_id, "status", lambda lc, m: lc.status(m))
+    return await _agent_click(request, entity_id, "status", lambda lc, m: {**lc.status(m), **lc.preview(m)})
 
 
 @router.get("/machines/{entity_id}/agent/policy")
@@ -1042,9 +1067,10 @@ async def issue_nonce(entity_id: str, body: NonceBody, request: Request):
         if not btns:
             raise con.ConsoleRefused(409, "no_ssh_console")
         base["alias"] = btns[0]["alias"]
+        target = await asyncio.to_thread(_destination, _ssh_cfg(), base["alias"])
         sid = con.new_session_id()
         nonce = RT.registry().issue(user_id=base["who"]["user_id"], provider=base["who"]["provider"],
-                                    entity_id=entity_id, session_id=sid)
+                                    entity_id=entity_id, session_id=sid, destination=target)
     except con.ConsoleRefused as exc:
         _refuse_audit(base, exc.reason)
         return JSONResponse(status_code=exc.status, content={"detail": exc.reason})
@@ -1086,19 +1112,23 @@ async def console_ws(ws: WebSocket):
         return await refuse(4403, "entity_not_allowed")
     alias = base["alias"] = btns[0]["alias"]
     sid = base["session_id"] = claimed["session_id"]
-    audit = RT.audit()
-    try:  # fail closed: the start record is durable before anything is spawned
-        audit.write("start", **base)
-    except con.AuditError:
-        log.error("horos console: start audit write failed; nothing spawned")
-        return await refuse(1011, "audit_unavailable", audit=False)
+    cfg = _ssh_cfg()
     reg = RT.registry()
-    reg.begin(sid, who["user_id"], who["provider"])
-    status = None
+    reg.begin(sid, who["user_id"], who["provider"])  # reserve the claimed slot across the lookup
     try:
+        audit = RT.audit()
+        try:
+            base["destination"] = await asyncio.to_thread(_destination, cfg, alias)
+            reg.verify(claimed, base["destination"])
+            audit.write("start", **base)  # durable before anything is spawned
+        except con.ConsoleRefused as exc:
+            return await refuse(4403, exc.reason)
+        except con.AuditError:
+            log.error("horos console: start audit write failed; nothing spawned")
+            return await refuse(1011, "audit_unavailable", audit=False)
         spawner = RT.spawner or con.default_spawner
         try:
-            proc = spawner(con.spawn_argv(alias), con.spawn_env())
+            proc = spawner(con.spawn_argv(cfg, alias), con.spawn_env())
         except Exception:  # noqa: BLE001
             log.exception("horos console: spawn failed")
             audit.write("end", **base, end_reason="error", exit_status=None, duration_s=0)

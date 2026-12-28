@@ -476,7 +476,8 @@ class RA32Audit(Live):
         click = TestClient(asgi, base_url="http://testserver")
         click.cookies.set(gated_app.COOKIE, "tok-alice")
         bearer = TestClient(asgi, base_url="http://testserver")
-        body = {"confirm": True}
+        preview = click.get(f"{base}/box/agent/status").json()
+        body = {"confirm": True, "destination": preview["destination"]}
         self.assertEqual(click.post(f"{base}/box/agent/install", json=body).status_code, 200)
         self.assertEqual(click.post(f"{base}/frost/agent/install", json=body).status_code, 409)
         denied = bearer.post(f"{base}/box/agent/uninstall", json=body, headers={"Authorization": "Bearer tok-bob"})

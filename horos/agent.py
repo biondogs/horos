@@ -45,6 +45,20 @@ class AgentRefused(AgentError):
     """The record does not grant agent access for this purpose (5.2)."""
 
 
+def refusal_text(code: str) -> str:
+    if code == "destination_unresolved":
+        return "destination_unresolved: ssh could not resolve the alias from the config file; check the file and its Includes"
+    return code
+
+
+class DestinationRefused(AgentRefused):
+    """A stable wire token, with setup advice for the CLI and tools."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(refusal_text(code))
+
+
 class FrameError(AgentError):
     """A frame broke the 8.1 rules; the connection is unusable."""
 
@@ -321,33 +335,64 @@ def mux_dir(candidates=None):
     return None
 
 
-def mux_options(alias, candidates=None) -> list:
-    """9.1: one ssh connection per alias, reused through ControlMaster channels; no safe control dir -> no mux.
-    The socket is keyed on the alias as well as %C (host, port, user): two aliases for one user@host with different
-    IdentityFile/SetEnv must not share a master. A key check never uses these (cred_remote: a rotated key must
-    prove a fresh login)."""
+class Resolved(NamedTuple):
+    digest: str
+    options: dict[str, str]
+
+    @property
+    def address(self) -> str:
+        host = self.options["hostname"]
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{self.options['user']}@{host}:{self.options['port']}"
+
+
+def resolve_destination(cfg: str | Path, alias: str, *, run=None) -> Resolved:
+    """Bind the alias and every effective option, including settings from Include files."""
+    if not isinstance(alias, str) or not ALIAS_RE.fullmatch(alias):
+        raise DestinationRefused("destination_unresolved")
+    run = run or subprocess.run
+    try:
+        result = run(["ssh", "-G", "-F", str(cfg), "--", alias], stdin=subprocess.DEVNULL,
+                     capture_output=True, env=spawn_env(), timeout=5)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        raise DestinationRefused("destination_unresolved") from exc
+    lines = result.stdout.decode("utf-8", "replace").splitlines()
+    options = dict(line.split(" ", 1) for line in lines if " " in line)
+    if result.returncode or not all(options.get(k) for k in ("hostname", "user", "port")):
+        raise DestinationRefused("destination_unresolved")
+    return Resolved(hashlib.sha256(alias.encode() + b"\0" + result.stdout).hexdigest(), options)
+
+
+def destination(cfg: str | Path, alias: str) -> str:
+    return resolve_destination(cfg, alias).digest
+
+
+def mux_options(target: str, candidates=None) -> list:
+    """9.1: the destination digest distinguishes identities and jumps that %C alone would share."""
     d = mux_dir(candidates)
     if d is None:
-        return []
-    key = hashlib.sha256(alias.encode()).hexdigest()[:12]
+        return ["-o", "ControlPath=none"]
+    key = target[:12]
     return ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/{key}-%C", "-o", f"ControlPersist={MUX_PERSIST_S}s"]
 
 
-def ssh_argv(cfg, alias, *remote) -> list:
+def ssh_argv(cfg, alias, *remote, target=None) -> list:
     """9.1: the fixed ssh prefix (checked config, no prompts, bounded connect, mux) every agent command shares."""
     if not isinstance(alias, str) or not ALIAS_RE.fullmatch(alias):
         raise AgentError(f"ssh alias {alias!r} is not an allowed alias")
+    mux = mux_options(target or destination(cfg, alias))
     return ["ssh", "-F", str(cfg), "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", *mux_options(alias), "--", alias, *remote]
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", *mux, "--", alias, *remote]
 
 
-def bridge_argv(cfg, alias, bin_path) -> list:
+def bridge_argv(cfg, alias, bin_path, *, target=None) -> list:
     """9.1: the fixed bridge argv. Only validated tokens reach the remote shell; a bad one runs nothing."""
     if not isinstance(alias, str) or not ALIAS_RE.fullmatch(alias):
         raise AgentError(f"ssh alias {alias!r} is not an allowed alias")
     if not isinstance(bin_path, str) or not BIN_RE.fullmatch(bin_path):
         raise AgentError(f"agent.bin must match {BIN_RE.pattern} (got {bin_path!r})")
-    return ssh_argv(cfg, alias, bin_path, "bridge")
+    return ssh_argv(cfg, alias, bin_path, "bridge", target=target)
 
 
 def spawn_bridge(argv) -> Connection:
@@ -407,6 +452,10 @@ def access_refusal(entity: dict, aliases, purpose="tool"):
             return f"agent state is {agent.get('state', 'none')}"
     if entity.get("access") != "ssh":
         return "access is not ssh"
+    return alias_refusal(alias, aliases)
+
+
+def alias_refusal(alias, aliases):
     if not isinstance(alias, str) or not ALIAS_RE.fullmatch(alias) or alias not in aliases:
         return ("no ssh alias that is a literal Host in the gateway's ssh config: add the machine there, then "
                 "hw console <machine> --kind ssh --ssh-alias <Host>")
@@ -421,6 +470,7 @@ class BridgeEnv:
     aliases: frozenset
     spawn: Callable = spawn_bridge
     report: Callable | None = None  # report(state, error) on a handshake that proves the binary is not the pin
+    confirmed: str | None = None  # a lifecycle operation must not follow a redirect during policy settlement
 
 
 class Session:
@@ -475,7 +525,11 @@ def open_session(entity: dict, env: BridgeEnv, purpose="tool") -> Session:
     if why:
         raise AgentRefused(why)
     agent = entity["agent"]
-    conn = env.spawn(bridge_argv(env.cfg, entity["console"]["ssh_alias"], agent.get("bin")))
+    alias = entity["console"]["ssh_alias"]
+    target = destination(env.cfg, alias)
+    if env.confirmed is not None and target != env.confirmed:
+        raise DestinationRefused("destination_changed")
+    conn = env.spawn(bridge_argv(env.cfg, alias, agent.get("bin"), target=target))
     policy = agent.get("policy") or {}
     try:
         hello = handshake(conn, agent.get("sha256"), policy)
@@ -492,15 +546,18 @@ def open_session(entity: dict, env: BridgeEnv, purpose="tool") -> Session:
     except AgentError:
         conn.close()
         raise
-    return Session(conn, policy, hello)
+    held = Session(conn, policy, hello)
+    held.entity, held.key = entity, _bridge_key(entity, target)
+    return held
 
 
 class PooledSession(Session):
     """A machine's session for any number of callers. A bridge serves one call at a time, so each call has one to itself and
     waits for no other, except to change files on the machine or to run in the same open terminal."""
 
-    def __init__(self, pool, entity, purpose):
+    def __init__(self, pool, entity, purpose, confirmed=None):
         self._pool, self.entity, self.purpose = pool, entity, purpose
+        self.confirmed = confirmed
         with pool._bridge(self) as held:
             super().__init__(None, held.policy, held.hello)
 
@@ -532,9 +589,9 @@ class Turn:
         self.lock, self.wanted, self.since = threading.Lock(), 0, time.monotonic()  # since: when its holder got it
 
 
-def _bridge_key(entity):
+def _bridge_key(entity, target):
     agent = entity["agent"]
-    return agent.get("bin"), agent.get("sha256"), policy_sha256(agent.get("policy") or {})
+    return agent.get("bin"), agent.get("sha256"), policy_sha256(agent.get("policy") or {}), target
 
 
 class Pool:
@@ -558,32 +615,58 @@ class Pool:
         self._check(entity, purpose)
         return PooledSession(self, entity, purpose)
 
-    def open(self, entity, purpose) -> Session:
+    def pinned(self, entity, confirmed=None) -> PooledSession:
+        """A multi-call operation may reconnect but must not follow an SSH redirect."""
+        env = self.env
+        self._check(entity, "tool", env)
+        if confirmed is None:
+            confirmed = destination(env.cfg, entity["console"]["ssh_alias"])
+        return PooledSession(self, entity, "tool", confirmed)
+
+    def open(self, entity, purpose, *, confirmed=None) -> Session:
         """A new bridge for the caller alone, who closes it. A machine that does not answer is given up. Opening puts the
         record's policy in force, so a record edited meanwhile is opened again: only a new bridge puts its policy back."""
         while True:
             env = self.env
+            if confirmed is not None:
+                env = replace(env, confirmed=confirmed)
             try:
                 held = within(ANSWER_S, env.spawn, lambda spawn: open_session(entity, replace(env, spawn=spawn), purpose))
             except BaseException:
                 self._use(entity["id"], None)  # it may have put its policy in force first: the next call must open again
                 raise
-            held.entity, held.key = entity, _bridge_key(entity)
             try:
-                entity = self._now(entity)
-                self._check(entity, purpose)
-                if _bridge_key(entity) == held.key:
+                entity, key = self.current(entity, purpose, confirmed=env.confirmed)
+                if key == held.key:
                     return held
             except BaseException:
                 held.close()
                 raise
             held.close()
 
-    def _now(self, entity):
-        return self._record(entity["machine"]) if self._record else entity
+    def current(self, entity, purpose, *, confirmed=None):
+        """Read the record and destination outside the pool lock. Never reuse a bridge after a failed lookup."""
+        if self._record:
+            entity = self._record(entity["machine"])
+        env = self.env
+        alias = (entity.get("console") or {}).get("ssh_alias")
+        if confirmed is not None and alias not in env.aliases:
+            self._use(entity["id"], None)
+            raise DestinationRefused("destination_changed")
+        self._check(entity, purpose, env)
+        try:
+            target = destination(env.cfg, alias)
+        except AgentRefused:
+            self._use(entity["id"], None)
+            raise
+        key = _bridge_key(entity, target)
+        self._use(entity["id"], key)
+        if confirmed is not None and target != confirmed:
+            raise DestinationRefused("destination_changed")
+        return entity, key
 
-    def _check(self, entity, purpose):
-        why = access_refusal(entity, self.env.aliases, purpose)
+    def _check(self, entity, purpose, env=None):
+        why = access_refusal(entity, (env or self.env).aliases, purpose)
         if why:
             self._use(entity["id"], None)
             raise AgentRefused(why)
@@ -624,12 +707,7 @@ class Pool:
     @contextlib.contextmanager
     def _bridge(self, session):
         machine = session.entity["id"]
-        held = self._take(machine, _bridge_key(session.entity))
-        if held is None:
-            with self._lock:
-                opening = self._opening.setdefault(machine, threading.BoundedSemaphore(OPENING_MAX))
-            with opening:
-                held = self._reach(session)
+        held = self._reach(session)
         try:
             yield held
         except RpcFailure:
@@ -642,11 +720,15 @@ class Pool:
 
     def _reach(self, session):
         """A bridge under the machine's record as it is now, which the session takes on."""
-        now = self._now(session.entity)
-        self._check(now, session.purpose)
-        key = _bridge_key(now)
-        self._use(now["id"], key)
-        held = self._take(now["id"], key) or self.open(now, session.purpose)
+        now, key = self.current(session.entity, session.purpose, confirmed=session.confirmed)
+        machine = now["id"]
+        held = self._take(machine, key)
+        if held is None:
+            with self._lock:
+                opening = self._opening.setdefault(machine, threading.BoundedSemaphore(OPENING_MAX))
+            with opening:
+                now, key = self.current(now, session.purpose, confirmed=session.confirmed)
+                held = self._take(machine, key) or self.open(now, session.purpose, confirmed=session.confirmed)
         session.entity, session.policy, session.hello = held.entity, held.policy, held.hello
         return held
 
@@ -680,7 +762,7 @@ class Pool:
                 idle.append(held)
                 return
             done = [held]
-            if not held.alive:  # the others share its ssh connection
+            if not held.alive and kept == held.key:  # only the others on its own connection
                 done += idle
                 idle.clear()
         for session in done:

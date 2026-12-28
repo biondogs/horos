@@ -2,8 +2,8 @@
 orchestration (R2-03 spec 3, 6, 8.4-8.7, 9, 10).
 
 A credential carries a Vaultwarden reference *name*, never a value (spec 3.2): anything secret-shaped is
-refused here, so no secret can reach the inventory through this module. Functions over record data: no
-subprocess, no clock of its own (callers inject ``today``, ``clock``), and the only vault or remote contact
+refused here, so no secret can reach the inventory through this module. Plans resolve SSH settings locally.
+Callers inject ``today``, ``clock``, and the only vault or remote contact
 is the online plan's injected ``vault`` / ``preflight`` (spec 6.1). ``apply`` / ``recover`` (spec 6.4, 8.6) reach
 the vault, the remote and the key tools only through an injected ``ApplyEnv``.
 """
@@ -239,14 +239,38 @@ def actor_view(actor):
     return {k: actor[k] for k in ("kind", "user_id", "provider") if actor.get(k) is not None}
 
 
-def revision(rec, cred):
-    """Spec 6.1: sha256 of the credential record and the owner's lock/type/contact (public fields only)."""
-    basis = {"cred": cred, "lock": rec.get("lock", "none"), "type": rec.get("type"), "contact": rec.get("contact")}
+def also_on(inv, cred):
+    """The other machines in inventory order, whether named by machine or id."""
+    names = cred.get("also_on") or []
+    return [r for r in inv.list() if r["machine"] in names or r["id"] in names] if names else []
+
+
+def _destinations(machines, ssh_cfg):
+    from .agent import destination
+    from .health import SshRunner
+
+    cfg = ssh_cfg or SshRunner().config_file()
+    targets = {}
+    for machine in machines:
+        alias = (machine.get("console") or {}).get("ssh_alias")
+        targets[machine["machine"]] = destination(cfg, alias) if alias is not None else None
+    return targets
+
+
+def revision(rec, cred, *, others=(), ssh_cfg=None, destinations=None):
+    """The digests checked at admission must be the same ones used for every step."""
+    machines = [rec, *others]
+    if destinations is None:
+        destinations = _destinations(machines, ssh_cfg)
+    targets = [(m["machine"], (m.get("console") or {}).get("ssh_alias"), destinations[m["machine"]]) for m in machines]
+    basis = {"cred": cred, "lock": rec.get("lock", "none"), "type": rec.get("type"), "contact": rec.get("contact"),
+             "targets": targets}
     return hashlib.sha256(json.dumps(basis, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def gates(rec, cred, actor, *, others=(), vault="ready", plan=None, now=None, preflight_ok=True):
-    """Spec 6.3 refusal table as one pure function, in table order; the first row that matches refuses.
+def gates(rec, cred, actor, *, others=(), vault="ready", plan=None, now=None, preflight_ok=True, ssh_cfg=None,
+          destinations=None):
+    """Spec 6.3 refusal table in table order; the first row that matches refuses.
 
     ``rec`` is the owner's effective record, ``others`` the effective records of the ``also_on`` machines
     (every touched machine is gated). ``vault`` is the resolver status, ``plan`` the plan being confirmed
@@ -274,7 +298,8 @@ def gates(rec, cred, actor, *, others=(), vault="ready", plan=None, now=None, pr
     if vault != "ready":
         return refuse(f"vault_{vault}")
     if plan is not None and ((time.time() if now is None else now) >= plan["expires_at"]
-                             or plan["revision"] != revision(rec, cred)):
+                             or plan["revision"] != revision(rec, cred, others=others, ssh_cfg=ssh_cfg,
+                                                             destinations=destinations)):
         return refuse("plan_stale")
     state = cred.get("state", "active")
     if state != "active":
@@ -293,15 +318,16 @@ def _steps(machine, cred, plan_id):
             f"hw cred mark-rotated {machine} {cred['id']} records the date"]
 
 
-def plan(rec, cred, actor, *, others=(), vault=None, preflight=None, clock=time.time):
+def plan(rec, cred, actor, *, others=(), vault=None, preflight=None, clock=time.time, ssh_cfg=None):
     """Spec 6.1: a deterministic description of what an apply would do. Always allowed.
 
-    Offline (default) is a pure function of the inventory: no remote contact, no vault read, ``verified: false``.
+    Offline (default) uses the inventory and local ssh -G: no remote contact, no vault read, ``verified: false``.
     Online needs an operator actor, a ``preflight(rec, cred) -> {findings: [code...], ak_sha256?, ak_lines?}``
     callable, every touched machine unfrozen at contact on-request or above, and a ``vault`` resolver that is
     ready; it adds the read-only preflight and a vault item-exists check. Only an operator's plan is bindable.
     """
     touched = [rec, *others]
+    rev = revision(rec, cred, others=others, ssh_cfg=ssh_cfg)
     online = bool(preflight and vault is not None and actor.get("kind") == "operator"
                   and all(m.get("lock") != "frozen" and CONTACTS.index(m["contact"]) >= CONTACTS.index("on-request")
                           for m in touched)
@@ -331,7 +357,7 @@ def plan(rec, cred, actor, *, others=(), vault=None, preflight=None, clock=time.
             "bindable": actor.get("kind") == "operator", "old_fp": cred.get("fingerprint"),
             "steps": _steps(rec["machine"], cred, plan_id),
             "rollback": _ROLLBACK if cred.get("kind") == "ssh-key" else _NO_ROLLBACK,
-            "gates": gates(rec, cred, actor, others=others), "revision": revision(rec, cred),
+            "gates": gates(rec, cred, actor, others=others), "revision": rev,
             "created_at": now, "expires_at": now + PLAN_TTL_S}
 
 
@@ -400,6 +426,7 @@ def audit_denied(audit, rec, cred, reason, actor):
 
 # -- rotation apply (spec 6.4, 8.3-8.7, 9): verify before revoke, the rollback matrix, resume from the audit trail --
 PER_MACHINE_STEPS = (2, 4, 5, 8)  # spec 8.7: steps 4, 5 and 8 per machine; 2 too, each machine has its own snapshot
+DESTINATION_ERRORS = ("destination_changed", "destination_unresolved")
 MARKER_PREFIX = "horos:"
 PREV_SUFFIX = ".horos-prev"  # spec 8.3: the previous identity file, removed only after revoke
 
@@ -425,7 +452,7 @@ def _code(exc):
 
 @dataclass
 class ApplyEnv:
-    """What an apply reaches besides the records. ``remote_for(entity, user, plan_id)`` -> a cred_remote.Remote
+    """What an apply reaches besides the records. ``remote_for(entity, user, plan_id, confirmed=...)`` -> a pinned Remote
     (raises NeedsAgent); ``verifier`` is a cred_remote.SshVerifier. ``hook(step, machine)`` runs at the start of
     every step: a raise there is a failure at that step (plan C5 failure injection)."""
     inventory: object
@@ -491,8 +518,10 @@ def read_trail(audit_path, machine, cid):
         return None
     plan_id = starts[-1]["plan_id"]
     first = next(x for x in starts if x["plan_id"] == plan_id)
+    binding = next((x for x in starts if x["plan_id"] == plan_id and "destinations" in x), {})
     last = [x for x in lines if x.get("plan_id") == plan_id and x.get("event") in ("cred_apply_start", "cred_end")][-1]
     return {"plan_id": plan_id, "machines": first.get("machines") or [machine], "old_fp": first.get("old_fp"),
+            **({"destinations": binding["destinations"]} if binding else {}),
             "new_fp": first.get("new_fp"), "state": last.get("state") or "rotating",
             "steps": [x for x in lines if x.get("event") == "cred_step" and x.get("plan_id") == plan_id]}
 
@@ -512,6 +541,8 @@ class _Run:
         except ApplyRefused:
             self.path = self.prev = None  # refused in _admit, after the gate table
         self.remotes, self.users, self.pre = {}, {}, {}
+        self.destinations = _destinations(machines, env.verifier.cfg)
+        self.rollback_error = None
         self.sha0, self.sha1, self.added, self.done4 = {}, {}, [], set()
         self.installed, self.mutex, self.ended = False, False, False
         self.vault_note = None  # what a rollback leaves in the vault item
@@ -527,7 +558,16 @@ class _Run:
         return ok
 
     def alias(self, machine):
-        return next(m for m in self.machines if m["machine"] == machine)["console"]["ssh_alias"]
+        """The inventory can change independently of the SSH file the transports check."""
+        alias = (self.env.inventory.get(machine).get("console") or {}).get("ssh_alias")
+        original = next(m for m in self.machines if m["machine"] == machine)
+        if not alias or alias != (original.get("console") or {}).get("ssh_alias"):
+            raise StepFailed("destination_changed")
+        return alias
+
+    def remote(self, machine):
+        self.alias(machine)
+        return self.remotes[machine]
 
     # -- admission (refusals: nothing changed, no start line) ---------------------
     def refuse(self, reason):
@@ -538,10 +578,13 @@ class _Run:
     def connect(self):
         """Spec 8.2: every touched machine needs the agent transport; the expected login user is resolved now."""
         for m in self.machines:
+            name = m["machine"]
+            if not self.destinations[name]:
+                self.refuse("needs_agent")
             try:
-                self.remotes[m["machine"]] = self.env.remote_for(m, self.cred.get("login_user"), self.plan_id)
-                self.users[m["machine"]] = self.env.verifier.expected_user(m["console"]["ssh_alias"],
-                                                                           self.cred.get("login_user"))
+                self.remotes[name] = self.env.remote_for(m, self.cred.get("login_user"), self.plan_id,
+                                                         confirmed=self.destinations[name])
+                self.users[name] = self.env.verifier.expected_user(self.alias(name), self.cred.get("login_user"))
             except HorosError as exc:
                 self.refuse(_code(exc))
             if not self.users[m["machine"]]:
@@ -562,9 +605,9 @@ class _Run:
             self.refuse("delivery_prev_exists")
         if self._file_fp(self.path) != self.old_fp:
             self.refuse("delivery_mismatch")  # the record's old key is not the file the gateway logs in with
-        for machine, remote in self.remotes.items():
+        for machine in self.remotes:
             try:
-                listing = remote.list()
+                listing = self.remote(machine).list()
             except HorosError as exc:
                 self.refuse(_code(exc))
             hits = [x for x in listing["lines"] if x["fingerprint"] == self.old_fp]
@@ -585,6 +628,7 @@ class _Run:
             self.refuse(STATE_REFUSALS.get(state, "unfinished"))
         try:
             self.env.audit.write("cred_apply_start", plan_id=self.plan_id, machine=self.owner, cred=self.cid,
+                                 destinations=self.destinations,
                                  machines=[m["machine"] for m in self.machines], old_fp=self.old_fp,
                                  new_fp=self.new_fp, actor=actor_view(self.actor), level=self.rec.get("level"),
                                  lock=self.rec.get("lock", "none"), confirm=self.confirm, mode=self.mode,
@@ -647,7 +691,7 @@ class _Run:
         """Gates, preflight, start line and mutex ran before the loop; the line records step 1 complete."""
 
     def s2(self, machine):
-        sha = self.remotes[machine].list()["sha256"]
+        sha = self.remote(machine).list()["sha256"]
         self.after = sha
         if sha != self.pre[machine]:
             raise StepFailed("conflict")
@@ -669,8 +713,8 @@ class _Run:
             return
         if machine not in self.added:
             self.added.append(machine)
-        self.after = self.sha1[machine] = self.remotes[machine].add(self.key_public(), self.marker,
-                                                                    self.sha0[machine])
+        public = self.key_public()
+        self.after = self.sha1[machine] = self.remote(machine).add(public, self.marker, self.sha0[machine])
 
     def key_public(self):
         if self.key is not None:
@@ -680,7 +724,8 @@ class _Run:
 
     def s5(self, machine):
         with self.env.agent_key(self.private()) as ak:
-            ok = self.env.verifier.key_logs_in(self.alias(machine), self.users[machine], agent_key=ak)
+            ok = self.env.verifier.key_logs_in(self.alias(machine), self.users[machine], agent_key=ak,
+                                               confirmed=self.destinations[machine])
         if not self._verify(machine, "new", ok):
             raise StepFailed("verify_failed")
 
@@ -689,23 +734,24 @@ class _Run:
         self.env.inventory.cred_set_runtime(self.owner, self.cid, fingerprint=self.new_fp)
 
     def s7(self, machine):
-        ok = self.env.verifier.alias_logs_in(self.alias(machine), self.users[machine])
+        ok = self.env.verifier.alias_logs_in(self.alias(machine), self.users[machine], confirmed=self.destinations[machine])
         if not self._verify(machine, "new-via-alias", ok):
             raise StepFailed("verify_failed")
 
     def s8(self, machine):
-        remote = self.remotes[machine]
-        listing = remote.list()
+        listing = self.remote(machine).list()
         self.before = self.after = listing["sha256"]
         if any(x["fingerprint"] == self.old_fp for x in listing["lines"]):
-            res = remote.remove(self.old_fp, MARKER_PREFIX, listing["sha256"])
+            res = self.remote(machine).remove(self.old_fp, MARKER_PREFIX, listing["sha256"])
             self.after = res["sha256"]
             if res["removed"] < 1:
                 raise StepFailed("revoke_failed")
-        if not self._verify(machine, "old-rejected", self.env.verifier.key_rejected(self.alias(machine), self.prev)):
+        rejected = self.env.verifier.key_rejected(self.alias(machine), self.prev, confirmed=self.destinations[machine])
+        if not self._verify(machine, "old-rejected", rejected):
             raise StepFailed("revoke_failed")
-        if not self._verify(machine, "new", self.env.verifier.key_logs_in(self.alias(machine), self.users[machine],
-                                                                         identity_file=self.path)):
+        works = self.env.verifier.key_logs_in(self.alias(machine), self.users[machine], identity_file=self.path,
+                                              confirmed=self.destinations[machine])
+        if not self._verify(machine, "new", works):
             raise StepFailed("verify_failed")
 
     def s9(self, machine):
@@ -774,18 +820,21 @@ class _Run:
     def undo(self, machine, reason):
         """Undo one machine's add: restore the daemon's snapshot (exact bytes), else remove the new marker line;
         then compare the file hash with the snapshot. The cred_rollback line carries both hashes."""
-        remote, expected, actual = self.remotes[machine], self.sha0[machine], None
+        expected, actual = self.sha0[machine], None
         try:
-            listing = remote.list()
+            listing = self.remote(machine).list()
             actual = listing["sha256"]
             if actual != expected:
                 try:
-                    actual = remote.restore(actual, expected)
-                except HorosError:
+                    actual = self.remote(machine).restore(actual, expected)
+                except HorosError as exc:
+                    if _code(exc) in DESTINATION_ERRORS:
+                        raise
                     if any(x["fingerprint"] == self.new_fp and x["marker"] == self.marker for x in listing["lines"]):
-                        actual = remote.remove(self.new_fp, self.marker, actual)["sha256"]
-        except HorosError:
-            pass
+                        actual = self.remote(machine).remove(self.new_fp, self.marker, actual)["sha256"]
+        except HorosError as exc:
+            if _code(exc) in DESTINATION_ERRORS:
+                self.rollback_error = reason = _code(exc)
         ok = actual == expected
         self._audit("cred_rollback", machine=machine, reason=reason, ok=ok, remote_sha256_expected=expected,
                     remote_sha256_actual=actual)
@@ -802,8 +851,10 @@ class _Run:
         for machine in self.added:
             try:
                 works = self.env.verifier.key_logs_in(self.alias(machine), self.users[machine],
-                                                      identity_file=self.path)
-            except HorosError:
+                                                      identity_file=self.path, confirmed=self.destinations[machine])
+            except HorosError as exc:
+                if _code(exc) in DESTINATION_ERRORS:
+                    self.rollback_error = _code(exc)
                 works = False
             ok = self._verify(machine, "old", works) and ok
         return ok
@@ -830,7 +881,7 @@ class _Run:
         return {"outcome": outcome, "state": state, "plan_id": self.plan_id, "machine": self.owner,
                 "cred": self.cid, "machines": [m["machine"] for m in self.machines], "old_fp": self.old_fp,
                 "new_fp": self.new_fp, "failed_step": failure[0] if failure else None,
-                "error": failure[2] if failure else None,
+                "error": self.rollback_error or (failure[2] if failure else None),
                 "vault_note": self.vault_note if outcome == "rolled_back" else None}
 
     def drive(self, first):
@@ -850,7 +901,8 @@ class _Run:
 def _admit(run, plan, others, confirm_id, gate_cred):
     """Spec 6.3 at apply start: the gate table, the typed id, the kind and the old fingerprint."""
     env, rec, cred, actor = run.env, run.rec, run.cred, run.actor
-    gate = gates(rec, gate_cred, actor, others=others, vault=env.vault.status(), plan=plan)
+    gate = gates(rec, gate_cred, actor, others=others, vault=env.vault.status(), plan=plan,
+                 destinations=run.destinations)
     if not gate["allowed"]:
         run.refuse(gate["reason"])
     if gate["confirm"] == "typed_id" and confirm_id != rec["machine"]:
@@ -868,6 +920,8 @@ def apply(rec, cred, actor, plan, env, *, others=(), confirm_id=None, confirm="p
     otherwise returns ``{outcome: rotated|rolled_back|failed, state, ...}`` with exactly one cred_end written.
     ``vault_note`` says so when a rollback left the new, unused key in the vault item, or may have."""
     with env.vault.redactor.scope(), _cred_lock(env.locks_dir, rec["id"], cred["id"]):
+        rec = env.inventory.get(rec["machine"])
+        others = [env.inventory.get(m["machine"]) for m in others]
         run = _Run(env, rec, cred, actor, plan["plan_id"], [rec, *others], "apply", confirm)
         if plan.get("machine") != rec["machine"] or plan.get("cred") != cred["id"] \
                 or plan.get("machines") != [m["machine"] for m in run.machines]:
@@ -894,21 +948,24 @@ def recover(rec, cred, actor, env, mode, *, others=(), confirm_id=None, confirm=
     using a fresh preflight. Confirm-gated like an apply (the gate table on the credential as if active)."""
     if mode not in ("resume", "rollback"):
         raise ApplyRefused("invalid_mode")
-    state, trail = cred.get("state"), read_trail(env.audit.path, rec["machine"], cred["id"])
-    if state == "retired" and trail:  # retired while it was rotated: what the rotation left can still be cleared up
-        state = trail["state"]
-    if state not in ("rotating", *FAILED_STATES):
-        raise ApplyRefused("not_interrupted")
     with env.vault.redactor.scope(), _cred_lock(env.locks_dir, rec["id"], cred["id"]):
+        rec = env.inventory.get(rec["machine"])
+        state, trail = cred.get("state"), read_trail(env.audit.path, rec["machine"], cred["id"])
+        if state == "retired" and trail:  # retired while it was rotated: the rotation can still be cleared up
+            state = trail["state"]
+        if state not in ("rotating", *FAILED_STATES):
+            raise ApplyRefused("not_interrupted")
         if trail is None:
             raise ApplyRefused("no_trail")
         by_name = {m["machine"]: m for m in [rec, *others]}
         if trail["machines"][0] != rec["machine"] or any(m not in by_name for m in trail["machines"]):
             raise ApplyRefused("trail_mismatch")
-        others = [by_name[m] for m in trail["machines"][1:]]
+        others = [env.inventory.get(m) for m in trail["machines"][1:]]
         run = _Run(env, rec, {**cred, "fingerprint": trail["old_fp"]}, actor, trail["plan_id"], [rec, *others], mode,
                    confirm)
         run.new_fp = trail["new_fp"]
+        if "destinations" in trail and run.destinations != trail["destinations"]:
+            run.refuse("destination_changed")
         _admit(run, None, others, confirm_id, {**cred, "state": "active"})
         run.connect()
         names = [m["machine"] for m in run.machines]
@@ -932,7 +989,7 @@ def recover(rec, cred, actor, env, mode, *, others=(), confirm_id=None, confirm=
         current = {}
         for m in names:
             try:
-                current[m] = run.remotes[m].list()
+                current[m] = run.remote(m).list()
             except HorosError as exc:
                 run.refuse(_code(exc))
         revoked = [m for m in names if m in run.sha0

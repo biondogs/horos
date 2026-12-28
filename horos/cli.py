@@ -36,16 +36,18 @@ def _says_y(ui, question) -> bool:
     return ui is not None and (ui.ask(f"{question} [y/N]") or "").strip().lower() == "y"
 
 
-def _confirmed(args, what, inv, env) -> bool:
+def _confirmed(args, what, life) -> bool:
     """9.3: ending a daemon ends its running jobs and PTY sessions; they are named, also with --yes, then the operator
     confirms (or passed --yes)."""
-    state = (inv.get(args.machine).get("agent") or {}).get("state", "none")
+    preview = life.preview(args.machine)
+    life.confirmed = preview["destination"]
+    state = (life.inv.get(args.machine).get("agent") or {}).get("state", "none")
     if state in AGENT_LIVE:
-        for line in _what_ends(inv, args.machine, env):
+        for line in _what_ends(life.inv, args.machine, life.env):
             print(line, flush=True)
-    return args.yes or _says_y(
-        args.ui, f"{what} {args.machine}? " + ("It is copied there over ssh and runs as that login." if state == "none" else
-                                               "Running background jobs and PTY sessions on it end."))
+    note = ("It is copied there over ssh and runs as that login." if state == "none" else
+            "Running background jobs and PTY sessions on it end.")
+    return args.yes or _says_y(args.ui, f"{what} {args.machine} via {preview['ssh_alias']} ({preview['address']})? {note}")
 
 
 def _with_level_note(out, rec) -> dict:
@@ -75,6 +77,8 @@ def push_policy(inv, machine, env) -> tuple:
     try:
         _open(inv, rec, env, "tool").close()
         return True, None
+    except agent_mod.DestinationRefused as exc:
+        return False, str(exc)
     except agent_mod.AgentRefused:
         return False, None  # frozen or otherwise without access: stored; the next handshake pushes
     except AgentError as exc:
@@ -192,7 +196,7 @@ def _agent_cli(args, inv) -> int:
         for key in now["hidden"]:
             print(f"hw: the policy of {args.machine} turns {key} off, so they are not listed", file=sys.stderr)
         return 0
-    if not _confirmed(args, f"{args.action} the agent on", inv, life.env):
+    if not _confirmed(args, f"{args.action} the agent on", life):
         print("hw: not confirmed; nothing changed", file=sys.stderr)
         return 1
     if args.action == "uninstall":
@@ -239,8 +243,9 @@ def cli(args) -> int:
             print(f"added {args.machine}")
         elif cmd == "retire":
             life = _lifecycle(inv)
+            life.confirmed = ""  # no agent now: a concurrent install has no uninstall confirmation
             if (inv.get(args.machine).get("agent") or {}).get("state", "none") != "none" and not _confirmed(
-                    args, "uninstall the agent and retire", inv, life.env):
+                    args, "uninstall the agent and retire", life):
                 print("hw: not confirmed; nothing changed", file=sys.stderr)
                 return 1
             life.retire(args.machine, args.force_forget); _health().forget(args.machine)
@@ -358,12 +363,14 @@ def _cred_issue(args, inv) -> int:
     actor, data = _cli_actor(), data_dir()
     audit = console_mod.Audit(data / "console-audit.jsonl")
     d = cred_ca_mod.describe(rec, cred, args.host)
+    plan = credentials_mod.plan(rec, cred, actor, others=credentials_mod.also_on(inv, cred))
     print(f"issue {d['type']} certificate {args.machine}/{args.id}: principals {', '.join(d['principals'])}, "
           f"validity {d['validity']}, signer {d['signer']}")
     if not args.yes and not _says_y(args.ui, "Issue it?"):
         return 3
     try:
-        res = cred_ca_mod.issue(rec, cred, actor, resolver=_cred_vault(),
+        rec, cred = _cred_of(inv, args.machine, args.id)
+        res = cred_ca_mod.issue(rec, cred, actor, resolver=_cred_vault(), plan=plan,
                                 inv=inv, audit=audit, certs_dir=data / "certs", host=args.host)
     except cred_ca_mod.Refused as exc:
         credentials_mod.audit_denied(audit, rec, cred, exc.reason, actor)
@@ -426,14 +433,13 @@ def _cred_plan(args, inv) -> int:
     the 6.3 gates would refuse. The online form runs the agent's read-only preflight against the configured vault."""
     rec, cred = _cred_of(inv, args.machine, args.id)
     actor = _cli_actor()
-    also = cred.get("also_on") or []
     data = data_dir()
     audit = console_mod.Audit(data / "console-audit.jsonl")
     online = {} if getattr(args, "offline", False) else {
         "vault": _cred_vault(),
         "preflight": _state.get("cred_preflight") or credentials_mod.agent_preflight(_cred_remote_for())}
     p = credentials_mod.issue_plan(rec, cred, actor, audit=audit, plans_dir=data / "cred-plans",
-                                   others=[r for r in inv.list() if r["machine"] in also or r["id"] in also], **online)
+                                   others=credentials_mod.also_on(inv, cred), **online)
     print(credentials_mod.render_plan(p))
     if args.action == "rotate" and not p["gates"]["allowed"]:
         credentials_mod.audit_denied(audit, rec, cred, p["gates"]["reason"], actor)
@@ -461,7 +467,8 @@ def _cred_remote_for():
     """The agent pool's ``cred.*`` transport; tests inject ``cred_remote_for`` through ``_state``."""
     from . import cred_remote
     return _state.get("cred_remote_for") or (
-        lambda m, user, plan_id: cred_remote.for_machine(m, agent_tools._pool, user=user, plan_id=plan_id))
+        lambda m, user, plan_id, confirmed=None: cred_remote.for_machine(
+            m, agent_tools._pool, user=user, plan_id=plan_id, confirmed=confirmed))
 
 
 def _cred_env(inv):
@@ -499,12 +506,11 @@ def _cred_apply(args, inv) -> int:
     if cred is None:
         raise HorosError(f"unknown credential {args.id!r} on {args.machine!r}")
     actor = {"kind": "operator", "user_id": getpass.getuser(), "provider": "cli"}
-    also = cred.get("also_on") or []
-    others = [r for r in inv.list() if r["machine"] in also or r["id"] in also]
+    others = credentials_mod.also_on(inv, cred)
     env = _cred_env(inv)
     if args.action == "rotate":
         p = credentials_mod.issue_plan(rec, cred, actor, audit=env.audit, plans_dir=data_dir() / "cred-plans",
-                                       others=others)
+                                       others=others, ssh_cfg=env.verifier.cfg)
         print(credentials_mod.render_plan(p))
         if not p["gates"]["allowed"]:
             credentials_mod.audit_denied(env.audit, rec, cred, p["gates"]["reason"], actor)
@@ -518,17 +524,19 @@ def _cred_apply(args, inv) -> int:
         return code
     try:
         if args.action == "rotate":
+            rec, cred = _cred_of(inv, args.machine, args.id)
             res = credentials_mod.apply(rec, cred, actor, p, env, others=others, confirm_id=args.confirm_id,
                                         confirm="cli")
         else:
             res = credentials_mod.recover(rec, cred, actor, env, args.action, others=others,
                                           confirm_id=args.confirm_id, confirm="cli")
     except credentials_mod.ApplyRefused as exc:
-        print(f"hw cred: refused {exc.reason}", file=sys.stderr)
+        print(f"hw cred: refused {agent_mod.refusal_text(exc.reason)}", file=sys.stderr)
         return 3
+    step = f" failed_step={res['failed_step']}" if res["failed_step"] else ""
+    error = f" error={agent_mod.refusal_text(res['error'])}" if res["error"] or step else ""
     print(f"{res['outcome']} {res['machine']}/{res['cred']} state={res['state']} old={res['old_fp'] or '-'} "
-          f"new={res['new_fp'] or '-'}" + (f" failed_step={res['failed_step']} error={res['error']}"
-                                           if res["failed_step"] else ""))
+          f"new={res['new_fp'] or '-'}{step}{error}")
     if res.get("vault_note"):
         print(f"note: {res['vault_note']}")
     return APPLY_EXIT[res["outcome"]]
@@ -592,6 +600,6 @@ def _cred_cli(args, inv) -> int:
             print("hw cred: list|due|add|adopt|edit|retire|mark-rotated|plan|rotate|resume|rollback|issue|ca|ca-check", file=sys.stderr)
             return 2
         return 0
-    except (HorosError, OSError) as exc:  # OSError: the cred_plan audit line could not be written
+    except (HorosError, AgentError, OSError) as exc:  # OSError: the cred_plan audit line could not be written
         print(f"hw cred: {exc}", file=sys.stderr)
         return 3 if "frozen" in str(exc) else 1  # spec 12: gate refusals exit 3

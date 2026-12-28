@@ -33,7 +33,7 @@ class Rig:
         return agent.Connection(*daemon.client_files())
 
     def env(self):
-        return agent.BridgeEnv("/c/cfg", frozenset({ALIAS}), self.spawn)
+        return agent.BridgeEnv("/dev/null", frozenset({ALIAS}), self.spawn)
 
     def methods(self, i=-1):
         return [r["method"] for r in self.daemons[i].requests]

@@ -250,6 +250,13 @@ class Ssh(Base):
 
     def setUp(self):
         super().setUp()
+        def resolve(argv, **kw):
+            self.assertEqual(argv[:3], ["ssh", "-G", "-F"])
+            with mock.patch.object(subprocess, "Popen", _REAL_POPEN):
+                return _REAL_RUN(argv, **kw)
+        patch = mock.patch.object(subprocess, "run", resolve)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.home = test_console.ssh_home(self.tmp, "Host box-ok box-bad\n  HostName 192.0.2.1\n")
         self.inv.add("box-ok", "b1", "ssh", contact="watched", console={"kinds": ["ssh"], "ssh_alias": "box-ok"})
         self.inv.add("box-noalias", "b1", "ssh", contact="watched")
@@ -268,18 +275,18 @@ class Ssh(Base):
         return health.check(self.rec(name), self.store, runner, "manual", self.clock)
 
     def test_up_runs_exactly_one_batchmode_ssh_to_the_alias(self):
-        mux = ["-o", "ControlMaster=auto", "-o", "ControlPath=/m/e408bda17a3b-%C", "-o", "ControlPersist=60s"]  # e408bda17a3b = sha256("box-ok")[:12]
+        key = agent.destination(self.home / ".ssh" / "config", "box-ok")[:12]
+        mux = ["-o", "ControlMaster=auto", "-o", f"ControlPath=/m/{key}-%C", "-o", "ControlPersist=60s"]
         with mock.patch.object(agent, "mux_dir", return_value=Path("/m")):  # 9.1 mux: a fixed control dir
             out = self.chk("box-ok", self.fake(0))
-            bare = health.SshRunner(None).argv("box-ok")
+            bare = health.SshRunner(self.home).argv("box-ok")
         self.assertEqual(out["status"], "up")
         argv, kw = self.calls[0]
         self.assertEqual(argv, ["ssh", "-F", str(self.home / ".ssh" / "config"), "-o", "BatchMode=yes", "-o",
                                 "ConnectTimeout=5", "-o", "ConnectionAttempts=1", *mux, "--", "box-ok", "true"])
-        self.assertEqual(bare, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1",
-                                *mux, "--", "box-ok", "true"])
+        self.assertEqual(bare, argv)
         with mock.patch.object(agent, "mux_dir", return_value=None):
-            self.assertNotIn("ControlMaster=auto", health.SshRunner(None).argv("box-ok"))
+            self.assertNotIn("ControlMaster=auto", health.SshRunner(self.home).argv("box-ok"))
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(kw["stdin"], subprocess.DEVNULL)
         self.assertLessEqual(kw["timeout"], 10)  # a hard bound on the subprocess
@@ -506,7 +513,8 @@ class Api(test_console.Env):
     def test_default_runner_is_the_ssh_check_and_the_scheduler_starts_without_a_setting(self):
         self.rt.runner = None
         self.rt.interval, self.rt.tick = 60, 0.01
-        fake = mock.Mock(side_effect=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+        fake = mock.Mock(side_effect=lambda argv, **kw: _REAL_RUN(argv, **kw) if argv[1] == "-G" else
+                         subprocess.CompletedProcess(argv, 0, "", ""))
         with mock.patch.object(subprocess, "run", fake):
             c = self.client()
             c.get("/api/plugins/horos/entities")

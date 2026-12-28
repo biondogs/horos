@@ -101,7 +101,7 @@ class SdkTools(unittest.TestCase):
             daemon.start()
             return agent.Connection(*daemon.client_files())
         with mock.patch.object(job_watch, "POLL_S", 3600):  # the watch itself never gets to ask
-            agent_tools.configure(env=agent.BridgeEnv("/c/cfg", frozenset({ALIAS}), spawn))
+            agent_tools.configure(env=agent.BridgeEnv("/dev/null", frozenset({ALIAS}), spawn))
         self.assertIn("One message", self.call("hw_exec", machine="box-a", argv=["make"])["note"])
         jobs = agent_tools._state["watch"]._jobs
         self.assertEqual(jobs["box-a", "exec-1"].session.session_id, "s1")

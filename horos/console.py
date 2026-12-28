@@ -45,7 +45,7 @@ class ConsoleRefused(Exception):
 
 # -- validation ----------------------------------------------------------
 def valid_alias_syntax(alias) -> bool:
-    return isinstance(alias, str) and bool(ALIAS_RE.match(alias))
+    return isinstance(alias, str) and bool(ALIAS_RE.fullmatch(alias))
 
 
 def valid_url(url) -> bool:
@@ -256,7 +256,7 @@ class Registry:
         for n in [n for n, r in self._nonces.items() if r["exp"] <= now]:
             del self._nonces[n]
 
-    def issue(self, *, user_id, provider, entity_id, session_id=None) -> str:
+    def issue(self, *, user_id, provider, entity_id, destination, credential_id=None, session_id=None) -> str:
         self._purge()
         user = (provider, user_id)
         per_user = sum(1 for u in self._active.values() if u == user) + \
@@ -267,21 +267,22 @@ class Registry:
         nonce = secrets.token_urlsafe(32)
         # Each confirmed click owns its nonce and the session id its audit lines will carry (R2 item 6).
         self._nonces[nonce] = {"user": user, "entity_id": entity_id, "session_id": session_id or new_session_id(),
+                               "destination": destination, "credential_id": credential_id,
                                "exp": self.clock() + NONCE_TTL_S}
         return nonce
 
-    def claim(self, nonce, *, user_id, provider):
+    def claim(self, nonce, *, user_id, provider, credential_id=None):
         """Consume on first presentation (valid or not). -> the nonce record (entity_id, session_id) or None."""
         self._purge()
         rec = self._nonces.pop(nonce, None) if isinstance(nonce, str) else None
-        if rec is None or rec["user"] != (provider, user_id):
+        if rec is None or rec["user"] != (provider, user_id) or rec["credential_id"] != credential_id:
             return None
         return rec
 
-    def redeem(self, nonce, *, user_id, provider):
-        """-> entity_id or None (see ``claim``)."""
-        rec = self.claim(nonce, user_id=user_id, provider=provider)
-        return rec and rec["entity_id"]
+    @staticmethod
+    def verify(claimed, destination):
+        if claimed["destination"] != destination:
+            raise ConsoleRefused(409, "destination_changed")
 
     def begin(self, session_id, user_id, provider):
         self._active[session_id] = (provider, user_id)
@@ -301,8 +302,8 @@ def spawn_env(environ=None) -> dict:
     return env
 
 
-def spawn_argv(alias: str) -> list:
-    return ["ssh", "--", alias]
+def spawn_argv(cfg: Path, alias: str) -> list:
+    return ["ssh", "-F", str(cfg), "-o", "ControlPath=none", "--", alias]
 
 
 def default_spawner(argv, env, cols=80, rows=24):

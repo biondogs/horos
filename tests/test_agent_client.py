@@ -31,8 +31,13 @@ from tests.fake_agentd import FakeDaemon  # noqa: E402
 SHA = "ab" * 32
 BIN = "/home/u/.horos/agentd/0.1.0-9f2c1a7e/horos-agentd"
 ALIAS = "m1-ssh"
-MUX_KEY = "1df390146214"  # sha256(ALIAS)[:12]: the per-alias socket name
-MUX = ["-o", "ControlMaster=auto", "-o", f"ControlPath=/m/{MUX_KEY}-%C", "-o", "ControlPersist=60s"]  # mux_dir -> /m
+
+
+def mux(d="/m"):
+    key = agent.destination("/dev/null", ALIAS)[:12]
+    return ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/{key}-%C", "-o", "ControlPersist=60s"]
+
+
 REAL_BIN = Path(os.environ.get("HOROS_AGENTD_BIN")
                 or Path(__file__).resolve().parents[1] / "agentd" / "target" / "release" / "horos-agentd")
 
@@ -58,7 +63,7 @@ class Rig:
         return agent.Connection(*daemon.client_files())
 
     def env(self):
-        return agent.BridgeEnv("/c/cfg", frozenset({ALIAS}), self.spawn, lambda s, e: self.reports.append((s, e)))
+        return agent.BridgeEnv("/dev/null", frozenset({ALIAS}), self.spawn, lambda s, e: self.reports.append((s, e)))
 
     def methods(self, i=0):
         return [r["method"] for r in self.daemons[i].requests]
@@ -178,10 +183,10 @@ class ModelCase(unittest.TestCase):
 
     def test_ra17_bridge_argv_is_exactly_9_1(self):
         rig, entity = Rig(), self.make()
-        want = ["ssh", "-F", "/c/cfg", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1",
-                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", *MUX, "--", ALIAS, BIN, "bridge"]
+        want = ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1",
+                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", *mux(), "--", ALIAS, BIN, "bridge"]
         with mock.patch.object(agent, "mux_dir", return_value=Path("/m")):  # 9.1 mux: a fixed control dir
-            self.assertEqual(agent.bridge_argv("/c/cfg", ALIAS, BIN), want)
+            self.assertEqual(agent.bridge_argv("/dev/null", ALIAS, BIN), want)
             agent.open_session(entity, rig.env()).close()
         self.assertEqual(rig.argvs, [want])
         for bad in ("relative/bin", "", "/a b", "/a;id", "/a$(id)", "/a'b", "/a\n", "/a|b", None):
@@ -320,6 +325,74 @@ class ModelCase(unittest.TestCase):
 
     def narrowed(self, entity):
         return self.inv.set_agent("m1", {"policy": {**entity["agent"]["policy"], "tools": {"hw_exec": False}}})
+
+    def test_alias_edit_while_a_call_runs_retires_only_the_old_bridge(self):
+        entered, release = threading.Event(), threading.Event()
+        rig, pool, entity = self.recorded(on_call=lambda m: m == "exec.run" and (entered.set(), release.wait(10)))
+        pool._env = dataclasses.replace(rig.env(), aliases=frozenset({ALIAS, "box-b"}))
+        session = pool.session(entity)
+        with ThreadPoolExecutor(1) as one:
+            running = one.submit(session.call, "exec.run", {"argv": ["id"]})
+            try:
+                self.assertTrue(entered.wait(5))
+                self.inv.set_console("m1", ["ssh"], "box-b")
+                session.call("sys.ping")
+            finally:
+                release.set()
+            self.assertEqual(running.result(5).result, {"echo": "exec.run"})
+        session.call("sys.ping")
+        self.assertEqual([a[a.index("--") + 1] for a in rig.argvs], [ALIAS, "box-b"])
+        self.assertTrue(rig.daemons[0].gone.wait(5))
+        self.assertNotIn("sys.ping", rig.methods())
+
+    def test_include_edit_during_hello_reopens_before_the_call(self):
+        cfg = self.inv.path.parent / "config"
+        inc = cfg.with_name("hosts")
+        cfg.write_text(f'Include "{inc}"\n')
+        inc.write_text(f"Host {ALIAS}\n  HostName 192.0.2.1\n")
+        changes = [f"Host {ALIAS}\n  HostName 192.0.2.2\n"]
+        rig, pool, entity = self.recorded(on_call=lambda m: m == "sys.hello" and changes and inc.write_text(changes.pop()))
+        pool._env = dataclasses.replace(rig.env(), cfg=str(cfg))
+        with mock.patch.object(agent, "mux_dir", return_value=Path("/m")):
+            session = pool.session(entity)
+            session.call("sys.ping")
+            for option in ("Port 23", "User other", "ProxyJump box-b", "IdentityFile /tmp/box-b"):
+                inc.write_text(inc.read_text() + f"  {option}\n")
+                session.call("sys.ping")
+        paths = [arg for argv in rig.argvs for arg in argv if arg.startswith("ControlPath=")]
+        self.assertEqual(len(set(paths)), 6)
+        self.assertNotIn("sys.ping", rig.methods())
+        for daemon in rig.daemons[:-1]:
+            self.assertTrue(daemon.gone.wait(5))
+
+    def test_unresolvable_destination_retires_idle_bridge_without_dialling(self):
+        rig, pool, entity = self.recorded()
+        session = pool.session(entity)
+        pool._env = dataclasses.replace(rig.env(), cfg=str(self.inv.path.parent / "missing"))
+        with self.assertRaisesRegex(agent.AgentRefused, "destination_unresolved"):
+            session.call("sys.ping")
+        self.assertTrue(rig.daemons[0].gone.wait(5))
+        self.assertEqual(len(rig.argvs), 1)
+
+    def test_pinned_session_never_takes_an_idle_bridge_to_the_new_destination(self):
+        rig, pool, rec = self.recorded()
+        pool._env = dataclasses.replace(rig.env(), aliases=frozenset({ALIAS, "box-b"}))
+        pinned = pool.pinned(rec)
+        self.inv.set_console("m1", ["ssh"], "box-b")
+        pool.session(self.inv.get("m1")).call("sys.ping")
+        with self.assertRaisesRegex(agent.AgentRefused, "destination_changed"):
+            pinned.call("stats.current")
+        self.assertNotIn("stats.current", rig.methods(-1))
+        self.assertEqual(len(rig.argvs), 2)
+
+    def test_pinned_open_cannot_retry_on_the_new_destination(self):
+        edits = [lambda: self.inv.set_console("m1", ["ssh"], "box-b")]
+        rig, pool, rec = self.recorded(on_call=lambda m: m == "sys.hello" and edits and edits.pop()())
+        pool._env = dataclasses.replace(rig.env(), aliases=frozenset({ALIAS, "box-b"}))
+        with self.assertRaisesRegex(agent.AgentRefused, "destination_changed"):
+            pool.pinned(rec)
+        self.assertEqual(len(rig.argvs), 1)
+        self.assertTrue(rig.daemons[0].gone.wait(5))
 
     def test_a_session_older_than_a_policy_change_does_not_bring_the_old_policy_back(self):
         rig, pool, entity = self.recorded()
@@ -613,16 +686,18 @@ class MuxOptions(unittest.TestCase):
 
     def test_ssh_and_bridge_argv_carry_the_mux_options_before_the_alias(self):
         with mock.patch.object(agent, "mux_dir", return_value=Path("/m")):
-            for argv in (agent.ssh_argv("/c/cfg", ALIAS, "true"), agent.bridge_argv("/c/cfg", ALIAS, BIN)):
+            for argv in (agent.ssh_argv("/dev/null", ALIAS, "true"), agent.bridge_argv("/dev/null", ALIAS, BIN)):
                 i = argv.index("--")
-                self.assertEqual(argv[i - 6:i], MUX)
+                self.assertEqual(argv[i - 6:i], mux())
         with mock.patch.object(agent, "mux_dir", return_value=None):
-            self.assertNotIn("ControlMaster=auto", agent.ssh_argv("/c/cfg", ALIAS))
+            self.assertNotIn("ControlMaster=auto", agent.ssh_argv("/dev/null", ALIAS))
 
     def test_two_aliases_for_one_host_get_their_own_master(self):
         # %C alone hashes host, port and user: an alias with another IdentityFile/SetEnv would ride the first master
         d = self.tmp / "mux"
-        paths = {a: agent.mux_options(a, [d])[3] for a in ("m1-ssh", "m1-admin")}
+        cfg = self.tmp / "config"
+        cfg.write_text("Host *\n  HostName 192.0.2.1\n")
+        paths = {a: agent.mux_options(agent.destination(cfg, a), [d])[3] for a in ("m1-ssh", "m1-admin")}
         self.assertEqual(len(set(paths.values())), 2, paths)
         self.assertTrue(all(p.endswith("-%C") and p.startswith(f"ControlPath={d}/") for p in paths.values()), paths)
 
@@ -631,8 +706,7 @@ class MuxOptions(unittest.TestCase):
         self.assertEqual(agent.mux_dir([d]), d)
         st = os.lstat(d)
         self.assertEqual((stat.S_IMODE(st.st_mode), st.st_uid), (0o700, os.getuid()))
-        self.assertEqual(agent.mux_options(ALIAS, [d]), ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/{MUX_KEY}-%C",
-                                                  "-o", "ControlPersist=60s"])
+        self.assertEqual(agent.mux_options(agent.destination("/dev/null", ALIAS), [d]), mux(d))
         self.assertEqual(agent.mux_dir([d]), d, "an existing 0700 dir of ours is reused")
 
     def test_a_pre_existing_unsafe_dir_is_skipped_never_repaired(self):
@@ -645,7 +719,7 @@ class MuxOptions(unittest.TestCase):
         link.symlink_to(real)
         for bad in (loose, link):
             self.assertIsNone(agent.mux_dir([bad]), bad)
-            self.assertEqual(agent.mux_options(ALIAS, [bad]), [])
+            self.assertEqual(agent.mux_options(agent.destination("/dev/null", ALIAS), [bad]), ["-o", "ControlPath=none"])
         self.assertEqual(stat.S_IMODE(os.lstat(loose).st_mode), 0o755, "not chmod-ed")
         self.assertTrue(link.is_symlink())
         with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
@@ -667,8 +741,8 @@ class MuxOptions(unittest.TestCase):
         bad = (f, self.tmp / "a b", self.tmp / "p%h", f / "under-a-file")
         with mock.patch.object(agent, "_mux_candidates", return_value=bad):
             self.assertIsNone(agent.mux_dir())
-            self.assertEqual(agent.mux_options(ALIAS), [])
-            self.assertNotIn("ControlMaster=auto", agent.ssh_argv("/c/cfg", ALIAS))
+            self.assertEqual(agent.mux_options(agent.destination("/dev/null", ALIAS)), ["-o", "ControlPath=none"])
+            self.assertNotIn("ControlMaster=auto", agent.ssh_argv("/dev/null", ALIAS))
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["file"])
 
 

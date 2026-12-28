@@ -25,8 +25,8 @@ import threading
 import time
 from pathlib import Path
 
-from .agent import mux_options
-from .console import ssh_config_aliases, valid_alias_syntax
+from .agent import AgentRefused, destination, mux_options
+from .console import spawn_env, ssh_config_aliases, valid_alias_syntax
 from .store import HorosError, Inventory, data_dir
 
 STATUSES = ("up", "down", "degraded", "unknown", "not-monitored")
@@ -266,12 +266,11 @@ class SshRunner:
         passwd home (ssh's own default) cannot make the check and the run read different files."""
         return Path(self.home or os.environ.get("HOME") or _passwd_home()) / ".ssh" / "config"
 
-    @staticmethod
-    def argv(alias: str, connect_timeout=SSH_CONNECT_TIMEOUT_S, config=None) -> list:
-        pre = ["-F", str(config)] if config else []  # the runner always passes the file it validated
+    def argv(self, alias: str, config=None) -> list:
+        cfg = config or self.config_file()
         # ConnectionAttempts=1: a gateway `Host *` ConnectionAttempts 2 would outlast the deadline and hide ssh's own error
-        return ["ssh", *pre, "-o", "BatchMode=yes", "-o", f"ConnectTimeout={int(connect_timeout)}",
-                "-o", "ConnectionAttempts=1", *mux_options(alias), "--", alias, "true"]
+        return ["ssh", "-F", str(cfg), "-o", "BatchMode=yes", "-o", f"ConnectTimeout={int(self.connect_timeout)}",
+                "-o", "ConnectionAttempts=1", *mux_options(destination(cfg, alias)), "--", alias, "true"]
 
     def __call__(self, rec: dict):
         alias = (rec.get("console") or {}).get("ssh_alias")
@@ -284,8 +283,10 @@ class SshRunner:
             raise NoTransport("console ssh alias is not in the ssh config")
         run = self._run or subprocess.run
         try:
-            p = run(self.argv(alias, self.connect_timeout, cfg), stdin=subprocess.DEVNULL, capture_output=True,
-                    text=True, timeout=self.connect_timeout + 3)
+            p = run(self.argv(alias, cfg), stdin=subprocess.DEVNULL, capture_output=True,
+                    text=True, env=spawn_env(), timeout=self.connect_timeout + 3)
+        except AgentRefused as exc:
+            raise NoTransport(str(exc)) from exc
         except subprocess.TimeoutExpired:
             raise TimeoutError("timeout") from None
         except FileNotFoundError:
@@ -451,9 +452,25 @@ class ConnectedMonitor:
         st["backoff"].reset()
         st.update(session=session, events_idx=0, last_beat=now, interval_s=res.get("interval_s") or DEFAULT_STATS_INTERVAL_S)
 
-    @staticmethod
-    def _live(st):
-        return st["session"] is not None and not st["session"].conn.broken
+    def _refresh(self, st, entity, now, manual=False):
+        """Only drain or ping a subscription that still belongs to this record."""
+        session = st["session"]
+        if session is not None:
+            key = None
+            try:
+                entity, key = self.pool.current(entity, "stats")
+            finally:
+                if key != session.key:
+                    session.close()
+                    st.update(session=None, sample=None, last_beat=None)
+            if key == session.key and session.alive:
+                if not manual:
+                    self._drain(st, now)
+                return True
+        if not manual and not st["backoff"].due(now):
+            return False
+        self._connect(entity, st, now)
+        return True
 
     def update(self, entity, now=None):
         """One pump for one connected record: drain heartbeats, or (re)connect under the backoff."""
@@ -463,26 +480,22 @@ class ConnectedMonitor:
         m = entity["machine"]
         st = self._state.setdefault(m, self._fresh(m))
         with st["lock"]:
-            if self._live(st):
-                self._drain(st, now)
-            elif not st["backoff"].due(now):
-                return self._view(entity)  # still in the backoff window: keep the last stored status
-            else:
-                try:
-                    self._connect(entity, st, now)
-                except agent.BridgeDown as exc:
-                    st["backoff"].fail()
-                    lines = [ln for ln in (exc.stderr or "").splitlines() if ln.strip()]
-                    # 9.1: only ssh failing, or not running at all, is down; the daemon unit stopped -> bridge exits non-255
-                    ssh = exc.returncode == 255 or (exc.stderr or "").startswith("ssh:") or isinstance(exc.__cause__, OSError)
-                    self._set(m, "down" if ssh else "degraded", now, (lines[-1] if lines else str(exc))[:ERR_MAX])
-                    return self._view(entity)
-                except HorosError:
-                    return self._view(entity)  # removed from the inventory meanwhile
-                except (agent.AgentError, OSError) as exc:
-                    st["backoff"].fail()
-                    self._set(m, "degraded", now, (str(exc) or type(exc).__name__)[:ERR_MAX])
-                    return self._view(entity)
+            try:
+                if not self._refresh(st, entity, now):
+                    return self._view(entity)  # still in the backoff window: keep the last stored status
+            except agent.BridgeDown as exc:
+                st["backoff"].fail()
+                lines = [ln for ln in (exc.stderr or "").splitlines() if ln.strip()]
+                # 9.1: only ssh failing, or not running at all, is down; the daemon unit stopped -> bridge exits non-255
+                ssh = exc.returncode == 255 or (exc.stderr or "").startswith("ssh:") or isinstance(exc.__cause__, OSError)
+                self._set(m, "down" if ssh else "degraded", now, (lines[-1] if lines else str(exc))[:ERR_MAX])
+                return self._view(entity)
+            except HorosError:
+                return self._view(entity)  # removed from the inventory meanwhile
+            except (agent.AgentError, OSError) as exc:
+                st["backoff"].fail()
+                self._set(m, "degraded", now, (str(exc) or type(exc).__name__)[:ERR_MAX])
+                return self._view(entity)
             status, reason = connected_status(st["last_beat"], now, st["interval_s"])
             self._set(m, status, now, reason, st["sample"])
             return self._view(entity)
@@ -495,13 +508,20 @@ class ConnectedMonitor:
         m = entity["machine"]
         st = self._state.setdefault(m, self._fresh(m))
         with st["lock"]:
-            if not self._live(st):
-                self._connect(entity, st, now)
+            self._refresh(st, entity, now, manual=True)
             session = st["session"]
-        t0 = time.monotonic()
-        session.ask("sys.ping", caller=agent.GATEWAY)
-        latency = round((time.monotonic() - t0) * 1000)
-        sample = session.ask("stats.current", caller=agent.GATEWAY).result
-        st["sample"], st["last_beat"] = sample, now
-        self.store.set_connected(m, "up", now, None, sample, latency_ms=latency, trigger="manual")
+        try:
+            t0 = time.monotonic()
+            session.ask("sys.ping", caller=agent.GATEWAY)
+            latency = round((time.monotonic() - t0) * 1000)
+            sample = session.ask("stats.current", caller=agent.GATEWAY).result
+        except (agent.AgentError, OSError):
+            with st["lock"]:
+                if st["session"] is session:
+                    raise
+            return self._view(entity)  # a replacement closed the old bridge, not a failed check of the new one
+        with st["lock"]:
+            if st["session"] is session:
+                st["sample"], st["last_beat"] = sample, now
+                self.store.set_connected(m, "up", now, None, sample, latency_ms=latency, trigger="manual")
         return self._view(entity)

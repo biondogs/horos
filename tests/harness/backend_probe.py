@@ -59,7 +59,7 @@ def entity(args):
 agent_tools._entity = entity
 agent_tools.configure(inventory=lambda: type("Inv", (), {"get": staticmethod(
     lambda m: {"machine": m, "notes": "restart nginx with systemctl, never reboot" if m == "box-a" else ""})})())
-agent_tools._pool = lambda: type("Pool", (), {"session": staticmethod(lambda rec: Session())})()
+agent_tools._pool = lambda: type("Pool", (), {"pinned": staticmethod(lambda rec: Session())})()
 
 out = {}
 p = terminal_backend.provider(lambda: "box-a")

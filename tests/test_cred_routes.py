@@ -112,6 +112,22 @@ class CR29Routes(CredEnv):
 
 
 class CR30Apply(CredEnv):
+    def test_nonce_cannot_confirm_another_credential_on_the_same_machine(self):
+        self.inv.cred_add("box-a", self._cred(id="other"))
+        c = self.client()
+        plan_id, nonce = self.plan_nonce(c)
+        r = c.post("/api/plugins/horos/machines/box-a/credentials/other/apply",
+                   json={"plan_id": plan_id, "nonce": nonce})
+        self.assertEqual((r.status_code, r.json()["detail"]), (403, "nonce_invalid"))
+
+    def test_rotate_nonce_refuses_a_changed_ssh_destination(self):
+        c = self.client()
+        plan_id, nonce = self.plan_nonce(c)
+        self.inv.set_console("box-a", ["ssh"], "box-b")
+        r = c.post("/api/plugins/horos/machines/box-a/credentials/login-key/apply",
+                   json={"plan_id": plan_id, "nonce": nonce})
+        self.assertEqual((r.status_code, r.json()["detail"]), (409, "destination_changed"))
+
     def plan_nonce(self, c, entity="box-a", cid="login-key"):
         p = c.post(f"/api/plugins/horos/machines/{entity}/credentials/{cid}/plan")
         self.assertEqual(p.status_code, 200, p.text)

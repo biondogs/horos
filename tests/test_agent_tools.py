@@ -102,7 +102,7 @@ class Rig:
         return agent.Connection(*daemon.client_files())
 
     def env(self):
-        return agent.BridgeEnv("/c/cfg", frozenset({ALIAS}), self.spawn)
+        return agent.BridgeEnv("/dev/null", frozenset({ALIAS}), self.spawn)
 
     def methods(self, i=0):
         return [r["method"] for r in self.daemons[i].requests]
@@ -132,6 +132,16 @@ class ToolsCase(unittest.TestCase):
         return self.inv.set_lock(name, lock) if lock else self.inv.get(name)
 
     # RA33 ------------------------------------------------------------------
+    def test_failed_resolution_tells_the_operator_to_check_the_config(self):
+        self.make()
+        env = agent.BridgeEnv(str(self.inv.path.parent / "missing"), frozenset({ALIAS}), self.rig.spawn)
+        agent_tools.configure(inventory=self.inv, env=env)
+        message = self.call("hw_stats", {"machine": "m1"})["error"]
+        self.assertIn("ssh could not resolve", message)
+        self.assertIn("check", message)
+        self.assertIn("config", message)
+        self.assertEqual(self.rig.daemons, [])
+
     def test_ra33_hw_stats(self):
         self.assertIn("error", self.call("hw_stats", {"machine": "m1"}))  # no access: unknown machine
         self.make("m1")

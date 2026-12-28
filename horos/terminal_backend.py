@@ -98,7 +98,7 @@ def lost_text(machine, exc):
 
 def _session(machine):
     rec = agent_tools._allowed("terminal", {"machine": machine})
-    return rec, agent_tools._pool().session(rec)
+    return rec, agent_tools._pool().pinned(rec)
 
 
 def _finish(session: agent.Session, handle: str, caller: dict, cancel: threading.Event) -> dict:

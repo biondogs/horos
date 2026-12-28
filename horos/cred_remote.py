@@ -90,6 +90,8 @@ class AgentRemote(Remote):
     def _call(self, method, params):
         try:
             return self.session.call(method, params, caller=agent.caller("operator", "", self.plan_id, method)).result
+        except agent.DestinationRefused as exc:
+            raise RemoteError(exc.code) from exc
         except agent.RpcFailure as exc:
             code = exc.code if exc.code in DAEMON_CODES else "internal"
             data = exc.data if isinstance(exc.data, dict) else {}
@@ -135,7 +137,7 @@ class AgentRemote(Remote):
         return _sha(self._call("cred.ak_restore", params).get("sha256"))
 
 
-def for_machine(entity, pool_fn, *, user=None, plan_id="") -> AgentRemote:
+def for_machine(entity, pool_fn, *, user=None, plan_id="", confirmed=None) -> AgentRemote:
     """CR61: the agent transport when the record grants it, else ``needs_agent`` (no ssh fallback). ``pool_fn``
     returns the gateway's ``agent.Pool``; it is not touched for a machine that is not connected."""
     if entity.get("contact") != CONNECTED:
@@ -149,7 +151,9 @@ def for_machine(entity, pool_fn, *, user=None, plan_id="") -> AgentRemote:
     if why:
         raise NeedsAgent(why)
     try:
-        session = pool.session(entity)
+        session = pool.pinned(entity, confirmed)
+    except agent.DestinationRefused as exc:
+        raise RemoteError(exc.code) from exc
     except agent.AgentRefused as exc:
         raise NeedsAgent(str(exc)) from None
     except (agent.AgentError, OSError):
@@ -199,17 +203,14 @@ class SshVerifier:
             raise RemoteError("invalid_alias")
         return alias
 
-    def resolve(self, alias) -> dict:
-        r = self.run(["ssh", "-G", "-F", self.cfg, "--", self._alias(alias)], stdin=subprocess.DEVNULL,
-                     capture_output=True, env=child_env(), timeout=TIMEOUT_S)
-        if r.returncode != 0:
-            raise RemoteError("resolve_failed")
-        out = {}
-        for line in r.stdout.decode("utf-8", "replace").splitlines():
-            key, _, value = line.partition(" ")
-            if key in _G_KEYS and value and value != "none":
-                out[key] = _G_BOOL.get(value, value)
-        return out
+    def resolve(self, alias, confirmed=None) -> dict:
+        try:
+            resolved = agent.resolve_destination(self.cfg, self._alias(alias), run=self.run)
+        except agent.DestinationRefused as exc:
+            raise RemoteError(exc.code) from exc
+        if confirmed is not None and resolved.digest != confirmed:
+            raise RemoteError("destination_changed")
+        return {k: _G_BOOL.get(v, v) for k, v in resolved.options.items() if k in _G_KEYS and v and v != "none"}
 
     def expected_user(self, alias, login_user=None):
         return login_user or self.resolve(alias).get("user")
@@ -224,8 +225,8 @@ class SshVerifier:
         return r.returncode, r.stdout.decode("utf-8", "replace").strip(), r.stderr.decode("utf-8", "replace")
 
     @contextlib.contextmanager
-    def _isolated(self, alias, *, agent_key=None, identity_file=None):
-        facts = self.resolve(alias)
+    def _isolated(self, alias, *, agent_key=None, identity_file=None, confirmed=None):
+        facts = self.resolve(alias, confirmed)
         d = tempfile.mkdtemp(prefix="cv-", dir=self.tmp_root)
         try:
             os.chmod(d, 0o700)
@@ -246,19 +247,21 @@ class SshVerifier:
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
-    def key_logs_in(self, alias, expect_user, *, agent_key=None, identity_file=None) -> bool:
+    def key_logs_in(self, alias, expect_user, *, agent_key=None, identity_file=None, confirmed=None) -> bool:
         """Spec 8.4: a fresh login offering only this key; exit 0 and the expected user."""
-        with self._isolated(alias, agent_key=agent_key, identity_file=identity_file) as cfg:
+        with self._isolated(alias, agent_key=agent_key, identity_file=identity_file, confirmed=confirmed) as cfg:
             rc, out, _err = self._ssh(cfg, alias)
         return rc == 0 and bool(expect_user) and out == expect_user
 
-    def key_rejected(self, alias, identity_file) -> bool:
+    def key_rejected(self, alias, identity_file, *, confirmed=None) -> bool:
         """Spec 8.4: after revoke the old key must be refused: exit 255 and ``Permission denied``."""
-        with self._isolated(alias, identity_file=identity_file) as cfg:
+        with self._isolated(alias, identity_file=identity_file, confirmed=confirmed) as cfg:
             rc, _out, err = self._ssh(cfg, alias)
         return rc == 255 and "Permission denied" in err
 
-    def alias_logs_in(self, alias, expect_user) -> bool:
+    def alias_logs_in(self, alias, expect_user, *, confirmed=None) -> bool:
         """Spec 6.4 step 7: the normal alias path (the operator's config, which now names the new key file)."""
+        if confirmed is not None:
+            self.resolve(alias, confirmed)
         rc, out, _err = self._ssh(self.cfg, alias)
         return rc == 0 and bool(expect_user) and out == expect_user

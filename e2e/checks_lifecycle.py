@@ -40,8 +40,8 @@ ACTIVE = 'systemctl %s list-units --no-legend "horos-agentd*" 2>&1; true'
 # ssh -O check against the gateway's control path (agent.mux_options) for the test alias; run as the hermes user.
 MUX_CHECK = (
     "import subprocess,sys;sys.path.insert(0,'/opt/data/plugins');from horos import agent\n"
-    "o=agent.mux_options(sys.argv[2])\n"
-    "if not o: sys.exit('MUXOFF no safe control dir: agent.mux_dir() is None')\n"
+    "o=agent.mux_options(agent.destination(sys.argv[1],sys.argv[2]))\n"
+    "if 'ControlPath=none' in o: sys.exit('MUXOFF no safe control dir: agent.mux_dir() is None')\n"
     "r=subprocess.run(['ssh','-F',sys.argv[1],*o,'-O','check','--',sys.argv[2]],capture_output=True,text=True)\n"
     "print('RC=%d %s %s'%(r.returncode,o[3],(r.stdout+r.stderr).strip()))")
 
@@ -184,8 +184,14 @@ def run(ctx):
         if not need("sha") or not st["sudo"]:
             raise Skip("no passwordless sudo on the remote (sudo -n true failed)")
         need("up_sha")
-        status_code, body = c.http("POST", "/api/plugins/horos/machines/%s/agent/install" % MACHINE,
-                                   {"confirm": True, "unit": "system"})
+        base = "/api/plugins/horos/machines/%s/agent/" % MACHINE
+        unseen = c.http("POST", base + "install", {"confirm": True, "unit": "system"})
+        assert unseen == (409, {"detail": "destination_changed"}), "install without a destination -> %s %s" % unseen
+        assert snap() == need("before"), "a refused install left a trace on the remote"
+        status_code, shown = c.http("GET", base + "status")
+        assert status_code == 200 and shown["destination"], "agent status -> %s %s" % (status_code, str(shown)[:300])
+        status_code, body = c.http("POST", base + "install",
+                                   {"confirm": True, "unit": "system", "destination": shown["destination"]})
         assert status_code == 200, "dashboard install -> %s %s" % (status_code, str(body)[:300])
         st["installed"] = True
         assert (body["state"], body["unit"], body["version"]) == ("installed", "system", st["up_version"]), body
@@ -196,7 +202,8 @@ def run(ctx):
         st["installed"] = False
         after = snap()
         assert after == need("before"), "remote not clean after the system uninstall:\n" + after
-        return ev("POST .../agent/install {unit: system} with the signed-in session -> 200 %s; system unit: %s; "
+        return ev("POST .../agent/install without the destination -> 409, remote untouched; with the one the status route "
+                  "shows, {unit: system} -> 200 %s; system unit: %s; "
                   "uninstall -> %r; remote snapshot == before" % (json.dumps({k_: body[k_] for k_ in ("state", "unit", "version", "run_as")}), unit, out))
 
     def refused():
