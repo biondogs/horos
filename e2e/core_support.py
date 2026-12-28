@@ -125,9 +125,10 @@ class Core:
         assert status == 200, "GET entities -> %s %s" % (status, str(body)[:200])
         return {e["id"]: e for e in body["entities"]}
 
-    def ssh_calls(self, alias=None):
+    def ssh_calls(self, alias=None, lookups=False):
+        """The logged ssh calls that connect; with lookups also ssh -G, which reads the config and contacts nothing."""
         rc, out, _ = self.c.exec(["cat", SSH_LOG])
-        lines = out.splitlines() if rc == 0 else []
+        lines = [ln for ln in (out.splitlines() if rc == 0 else []) if lookups or ln.split()[2] != "-G"]
         return [ln for ln in lines if alias is None or (" -- %s " % alias) in ln + " "]
 
     def retire(self, *machines):

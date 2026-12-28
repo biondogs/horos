@@ -80,7 +80,7 @@ URLs. Without it every container is always removed, even when a check or the sta
     8 tools, `hw_list`, restricted writes refused with `isError` and the inventory bytes unchanged, a dev-level write
     allowed and undone); `horos:horos` through `skill_view` is the repo's `horos/skills/horos/SKILL.md`.
   - *no ssh to a never box*: a wrapper at `/usr/local/bin/ssh` inside the container logs every spawned ssh; checks count
-    calls per alias (the never alias must have none, `e2e-down` exactly the one click). It is removed at the end.
+    calls per alias (`ssh -G`, a local config lookup, is no contact and counts only for the never alias, which must have none; `e2e-down` exactly the one click). It is removed at the end.
   - *cleanup*: the last check retires every machine, restores the ssh config and interval, then compares before/after
     snapshots: `hw list`, plugin-data file names, the remote's home entries (`ls -A ~`). The container is removed anyway.
   - *skip*: the `health.updated` broadcast. `broadcast_plugin_event` is a logged no-op under `hermes gateway run` (it only

@@ -49,7 +49,8 @@ def check_never(k):
         assert (status, body) == (403, {"detail": "contact_never"}), (m, status, body)
     h = k.entities()[NEVER]["health"]
     assert h["status"] == "not-monitored" and h["at"] is None and h["history"] == [], h
-    assert not k.ssh_calls(NEVER_ALIAS), "ssh was spawned for the never box: %s" % k.ssh_calls(NEVER_ALIAS)
+    spawned = k.ssh_calls(NEVER_ALIAS, lookups=True)
+    assert not spawned, "ssh was spawned for the never box: %s" % spawned
     return ev("Check now on never + restricted boxes ->", results, "| entity health", h,
               "| ssh log lines for alias %s: 0 of %d total" % (NEVER_ALIAS, len(k.ssh_calls())))
 
@@ -69,7 +70,7 @@ def scheduler_sweep(k):
     assert hist(NEVER) == [] and ents[NEVER]["health"]["status"] == "not-monitored", ents[NEVER]["health"]
     assert hist(RESTRICTED) == [], hist(RESTRICTED)
     assert len(k.ssh_calls("e2e-down")) == k.base["down_calls"], "a sweep ssh'd to the on-request box"
-    assert not k.ssh_calls(NEVER_ALIAS)
+    assert not k.ssh_calls(NEVER_ALIAS, lookups=True)
     sent = ents[SENTINEL]["health"]
     assert sent["status"] == "unknown" and "alias" in sent["error"], sent
     return ev("health_interval_s=30 (config; the sweep itself is the scheduler thread started by the gateway route): "
