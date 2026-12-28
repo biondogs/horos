@@ -7,22 +7,73 @@ the dashboard's own copy of the package) the answers come from $HERMES_HOME, its
 from __future__ import annotations
 
 import os
+import threading
+from collections.abc import Callable
+from contextvars import Context, ContextVar, copy_context
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
 
+if TYPE_CHECKING:
+    from hermes_sdk.services import Services
+
 PLUGIN_ID = "horos"  # the one place the codename lives
 
-_services = None
-_home: Path | None = None  # the profile's home as last told: terminals opened before the plugin was unloaded go on
+
+class _Activation:
+    """Keep the last home with its Services for terminals that outlive an unload."""
+
+    def __init__(self, services: Services) -> None:
+        self.services = services
+        self.home = Path(services.profile_home)
+        self.inventory = ""
+
+
+_active: _Activation | None = None
+_serving: ContextVar[_Activation | None] = ContextVar("horos_serving")
 _unbound_secret = os.environ.get
 
 
-def bind(services) -> None:
+def bind(services: Services | None) -> None:
     """Keep the Services of this activation; None unbinds. Hermes loads the package once per profile."""
-    global _services, _home
-    _services = services
-    _home = None if services is None else Path(services.profile_home)
+    global _active
+    # Fresh SDK threads use this package's activation. Copied terminal and job contexts keep their own.
+    activation = None if services is None else _Activation(services)
+    _active = activation
+    _serving.set(activation)
+
+
+def services() -> Services | None:
+    activation = _serving.get(_active)
+    return activation.services if activation else None
+
+
+def call_context() -> Context:
+    """Pin the package activation too when a fresh SDK thread has no local binding."""
+    context = copy_context()
+    context.run(_serving.set, _serving.get(_active))
+    return context
+
+
+def worker(name: str, work: Callable[[], None]) -> threading.Thread:
+    """A daemon thread that runs in the caller's profile."""
+    return threading.Thread(target=call_context().run, args=(work,), name=name, daemon=True)
+
+
+def inventory_path(standalone: str) -> str:
+    """Remember the last explicit path for an open terminal after unload."""
+    activation = _serving.get(_active)
+    if activation is None:
+        return standalone
+    try:
+        path = activation.services.settings.get("inventory_path", "")
+    except RuntimeError:
+        if not _unloaded(activation.services):
+            raise
+        return activation.inventory
+    activation.inventory = path if isinstance(path, str) else ""
+    return activation.inventory
 
 
 def read_secrets_with(read) -> None:
@@ -31,14 +82,9 @@ def read_secrets_with(read) -> None:
     _unbound_secret = read
 
 
-def process_home() -> Path:
-    """The home this process was started with, whichever profile a call is served for."""
-    return Path(os.environ.get("HERMES_HOME") or os.path.join(os.path.expanduser("~"), ".hermes"))
-
-
-def _unloaded() -> bool:
+def _unloaded(bound: Services) -> bool:
     try:
-        _services.process_role
+        bound.process_role
     except RuntimeError:
         return True
     return False
@@ -47,15 +93,17 @@ def _unloaded() -> bool:
 def profile_home() -> Path:
     """The serving profile's home, asked for on every call: a linked profile can be renamed while Hermes runs. Hermes'
     refusal of a profile that moved away stands; only an unloaded plugin goes by the last answer."""
-    global _home
-    if _services is None:
+    activation = _serving.get(_active)
+    if activation is None:
         return process_home()
     try:
-        _home = Path(_services.profile_home)
+        home = Path(activation.services.profile_home)
     except RuntimeError:
-        if not _unloaded():
+        if not _unloaded(activation.services):
             raise
-    return _home
+        return activation.home
+    activation.home = home
+    return home
 
 
 def _plain(home: Path) -> Path:
@@ -72,15 +120,15 @@ def _native_home() -> Path:
     return Path.home() / (".hermes" + os.environ.get("HERMES_DATA_DIR_SUFFIX", ""))
 
 
-def _started_home() -> Path:
-    """The process home as Hermes reads it, for naming profiles; process_home() is where Horos keeps its files."""
+def process_home() -> Path:
+    """The home this process was started with, whichever profile a call is served for."""
     given = os.environ.get("HERMES_HOME", "").strip()
     return Path(os.path.expanduser(os.path.expandvars(given))) if given else _native_home()
 
 
 def hermes_root() -> Path:
     """The default profile's home: Hermes' default one, or a custom root without its profiles/<name> suffix."""
-    home, native = _plain(_started_home()), _native_home()
+    home, native = _plain(process_home()), _native_home()
     if home.resolve().is_relative_to(native.resolve()):
         return native
     return home.parent.parent if home.parent.name == "profiles" else home
@@ -114,10 +162,10 @@ def profile() -> str:
     """The calling profile, for teams and policy narrowing (access control): the one owning the serving home. Only a kanban
     worker goes by the name its dispatcher pinned (HERMES_PROFILE_NAME/HERMES_PROFILE), while it works for its own home; in
     any other process such a variable is a leftover. "" when no profile is known: it matches no team and no narrowing entry."""
-    if _services is None:
+    if services() is None:
         return ""
     home = profile_home()
-    if os.environ.get("HERMES_KANBAN_TASK") and home.resolve() == _started_home().resolve():
+    if os.environ.get("HERMES_KANBAN_TASK") and home.resolve() == process_home().resolve():
         for name in ("HERMES_PROFILE_NAME", "HERMES_PROFILE"):
             pinned = (os.environ.get(name) or "").strip()
             if pinned:
@@ -142,18 +190,21 @@ def config() -> dict:
 
 def setting(key: str, default=None):
     """One of this plugin's settings, read live; a dotted key reaches into a mapping."""
-    if _services is not None:
-        return _services.settings.get(key, default)
+    bound = services()
+    if bound is not None:
+        return bound.settings.get(key, default)
     value = _dig(config(), "plugins", "entries", PLUGIN_ID, "settings", *key.split("."))
     return default if value is None else value
 
 
 def secret(name: str) -> str | None:
     """A secret the manifest declares, from the serving profile."""
-    return _unbound_secret(name) if _services is None else _services.secrets.get(name)
+    bound = services()
+    return _unbound_secret(name) if bound is None else bound.secrets.get(name)
 
 
 def terminal_backend_name() -> str:
     """The serving profile's terminal.backend, "" when unset."""
-    name = _dig(config(), "terminal", "backend") if _services is None else _services.host_settings.get("terminal.backend")
+    bound = services()
+    name = _dig(config(), "terminal", "backend") if bound is None else bound.host_settings.get("terminal.backend")
     return name if isinstance(name, str) else ""

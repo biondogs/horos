@@ -194,7 +194,7 @@ class Connection:
             with self._cv:
                 self._cv.notify_all()
 
-        threading.Thread(target=loop, name="horos-events", daemon=True).start()
+        host.worker("horos-events", loop).start()
 
     def call(self, method, params=None, *, caller=AGENT, streams=None, request_id=None) -> Reply:
         with self._lock:
@@ -290,7 +290,7 @@ def within(seconds, spawn, work):
         except Exception as exc:  # noqa: BLE001 - raised again in the caller below
             box["error"] = exc
 
-    worker = threading.Thread(target=go, name="horos-question", daemon=True)
+    worker = host.worker("horos-question", go)
     worker.start()
     worker.join(seconds)
     if worker.is_alive():
@@ -308,7 +308,7 @@ def within(seconds, spawn, work):
 
 MUX_PERSIST_S = 60  # an idle master lives this long: a revoked key stops opening channels soon after its last use
 _SUN_MAX = 100  # sun_path is 104 (macOS) / 108 (Linux); ssh binds <dir>/<socket name>.<16 random> before renaming
-_SOCK_LEN = 12 + 1 + 40  # <alias key>-<%C: 40 hex>
+_SOCK_LEN = 12 + 1 + 40  # <state and destination key>-<%C: 40 hex>
 
 
 def _mux_candidates():
@@ -369,11 +369,11 @@ def destination(cfg: str | Path, alias: str) -> str:
 
 
 def mux_options(target: str, candidates=None) -> list:
-    """9.1: the destination digest distinguishes identities and jumps that %C alone would share."""
+    """Keep state directories separate even when both profiles need the short /tmp fallback."""
     d = mux_dir(candidates)
     if d is None:
         return ["-o", "ControlPath=none"]
-    key = target[:12]
+    key = hashlib.sha256(os.fsencode(data_dir().resolve()) + b"\0" + target.encode()).hexdigest()[:12]
     return ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/{key}-%C", "-o", f"ControlPersist={MUX_PERSIST_S}s"]
 
 
@@ -406,7 +406,7 @@ def spawn_bridge(argv) -> Connection:
             if len(tail) > 20:
                 del tail[0]
 
-    threading.Thread(target=drain, name="horos-bridge-stderr", daemon=True).start()
+    host.worker("horos-bridge-stderr", drain).start()
 
     def reap():
         proc.terminate()
@@ -488,7 +488,7 @@ class Session:
 
     def ask(self, method, params=None, *, caller) -> Reply:
         """A short question: a daemon that stopped answering is given up, and the bridge with it."""
-        late = threading.Timer(ANSWER_S, self.conn.abort)
+        late = threading.Timer(ANSWER_S, host.call_context().run, args=(self.conn.abort,))
         late.daemon = True
         late.start()
         try:

@@ -17,8 +17,9 @@ from pathlib import Path
 
 import yaml
 
+from . import host
 from .console import ID_RE, validate_console
-from .host import PLUGIN_ID, process_home
+from .host import PLUGIN_ID
 
 TYPES = ("restricted", "production", "staging", "test", "dev", "prototype")
 RESTRICTED = "restricted"
@@ -73,13 +74,33 @@ def _dump(data) -> str:
     return yaml.safe_dump(data, allow_unicode=True)  # sorted keys and readable text, as Hermes' own helper wrote them
 
 
-def data_dir() -> Path:
-    """$HERMES_HOME/plugin-data/<id> of the process, so the gateway and the dashboard page share one inventory."""
-    return process_home() / "plugin-data" / PLUGIN_ID
+def _shared(root: Path, name: str) -> bool:
+    """Only a complete list in the root config grants access. Reject duplicate YAML keys too."""
+    try:
+        cfg = _load((root / "config.yaml").read_text(encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError, RecursionError):
+        return False
+    names = host._dig(cfg, "plugins", "entries", PLUGIN_ID, "settings", "shared_with")
+    return (isinstance(names, list) and name in names
+            and all(isinstance(n, str) and re.fullmatch(r"[\w-][\w.-]*", n) for n in names))
+
+
+def data_dir(*, home: Path | None = None, root: Path | None = None) -> Path:
+    """Use the serving home unless its root shares Horos with that profile."""
+    home, root = home or host.profile_home(), root or host.hermes_root()
+    if home.parent.name == "profiles" and home.parent.parent.resolve() == root.resolve() and _shared(root, home.name):
+        home = root
+    return home / "plugin-data" / PLUGIN_ID
 
 
 def default_path() -> Path:
     return data_dir() / "inventory.yaml"
+
+
+def sharing_hint(profile: str, path: Path | None = None) -> str:
+    inventory = f"the root inventory at {path}" if path else "the root inventory"
+    return (f"Inventories are per profile since 2.5.0. To share {inventory}, add {profile!r} to "
+            f"plugins.entries.{PLUGIN_ID}.settings.shared_with in the root config.yaml.")
 
 
 class HorosError(ValueError):
@@ -348,6 +369,21 @@ class Inventory:
     def __init__(self, path=None):
         self.path = Path(path) if path else default_path()
 
+    def upgrade_hint(self) -> str | None:
+        """2.4 used the process home, even for calls served for another profile. Check paths only."""
+        if self.path.exists() or self.path != default_path():
+            return None
+        root = host.hermes_root() / "plugin-data" / PLUGIN_ID / "inventory.yaml"
+        if root.is_file():
+            return sharing_hint(host.profile_home().name, root)
+        process = host.process_home()
+        old = process / "plugin-data" / PLUGIN_ID / "inventory.yaml"
+        if process.parent.name == "profiles" and old.is_file():
+            return (f"Inventories are per profile since 2.5.0. The old gateway inventory is at {old}. "
+                    f"The operator can copy it to {root} or set plugins.entries.{PLUGIN_ID}.settings.inventory_path "
+                    "to the old file in this profile's config.yaml.")
+        return None
+
     # -- file io -----------------------------------------------------
     @contextlib.contextmanager
     def _locked(self):
@@ -391,7 +427,8 @@ class Inventory:
         for rec in records:
             if rec.get("machine") == machine:
                 return rec
-        raise HorosError(f"unknown machine {machine!r}")
+        hint = self.upgrade_hint()
+        raise HorosError(f"unknown machine {machine!r}" + (f". {hint}" if hint else ""))
 
     # -- queries -----------------------------------------------------
     def list(self, board=None, type=None, watched=None, contact=None) -> list:

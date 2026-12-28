@@ -96,6 +96,30 @@ class ThroughHermesBaseEnvironment(unittest.TestCase):
 
 
 class TerminalBoundary(unittest.TestCase):
+    def test_existing_binding_gets_upgrade_guidance_on_startup_and_in_the_worker(self):
+        class Backend:
+            def open(self, **kwargs):
+                return self
+
+        sdk = SimpleNamespace(ScriptBackend=Backend, TerminalEnvironmentProvider=object)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"HERMES_HOME": tmp}), \
+                mock.patch.dict(sys.modules, {"hermes_sdk.terminal": sdk}):
+            root = Inventory()
+            root.add("box-b", "lab")
+            served = activate(self, {"terminal_machine": "box-a"}, profile="coder", profile_home=Path(tmp) / "profiles/coder")
+            provider = horos._terminal(served.services.to_services())
+            with self.assertRaises(horos.store.HorosError) as error:
+                provider.create_environment(cwd="~", timeout=5)
+            env = provider.create_environment(cwd="/tmp", timeout=5)
+            proc = env.start(SimpleNamespace(script="id", login=False, timeout=5, stdin=None))
+            with proc.stdout:
+                self.assertEqual(proc.wait(5), terminal_backend.NOT_RUN_EXIT)
+                output = proc.stdout.read()
+            for text in (str(error.exception), output):
+                self.assertIn(str(root.path), text)
+                self.assertIn("plugins.entries.horos.settings.shared_with", text)
+                self.assertNotIn("box-b", text)
+
     def test_redirect_after_job_start_never_polls_the_replacement(self):
         from tests.test_long_calls import LongDaemon
         from tests.test_agent_client import agent_block, SHA

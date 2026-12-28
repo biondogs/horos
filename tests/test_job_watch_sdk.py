@@ -6,15 +6,18 @@ Run: python3 -m unittest tests.test_job_watch_sdk (hermes_sdk on PYTHONPATH)
 import contextvars
 import queue
 import sys
+import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hermes_sdk.testing import FakeSession  # noqa: E402
 
-from horos import health, job_watch  # noqa: E402
+from horos import health, host, job_watch, store  # noqa: E402
 
 WAIT = 10
 TURN = contextvars.ContextVar("turn", default="")  # stands for what Hermes binds to a call
@@ -69,7 +72,28 @@ class Watching(unittest.TestCase):
 
     def watched(self):
         with self.watch._lock:
-            return [handle for _machine, handle in self.watch._jobs]
+            return [key[1] for key in self.watch._jobs]
+
+    def test_equal_handles_poll_the_starting_profiles_inventory(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(host.bind, None)
+        sessions = (Session("s1"), Session("s2"))
+        ready = threading.Event()
+
+        def poll(machine, handle):
+            if not ready.is_set():
+                return {"running": True}
+            return {"exit_code": int(store.Inventory().get(machine)["board"])}
+
+        self.watch = job_watch.JobWatch(poll, 0.01)
+        for i, session in enumerate(sessions, 1):
+            host.bind(SimpleNamespace(profile_home=Path(tmp.name) / str(i)))
+            store.Inventory().add("box-a", str(i))
+            self.start(session, "exec-1")
+        ready.set()
+        for i, session in enumerate(sessions, 1):
+            self.assertIn(f"exit code {i}", session.injected.get(timeout=WAIT)[0])
 
     def test_a_message_that_meets_a_plugin_reload_waits_for_a_live_session(self):
         old, new = Session("s1", "chat-1"), Session("any", "chat-9")

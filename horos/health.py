@@ -25,6 +25,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import host
 from .agent import AgentRefused, destination, mux_options
 from .console import spawn_env, ssh_config_aliases, valid_alias_syntax
 from .store import HorosError, Inventory, data_dir
@@ -44,7 +45,7 @@ BACKOFF_MAX_S = 300.0
 DEFAULT_STATS_INTERVAL_S = 15  # stats_interval_s default (8.4) when the daemon does not report one
 _KEEP = object()  # set_connected: no latency measured on this write
 SERIES_MAX = 240  # 9.3 charts: CPU/memory points per connected machine, 1 h at the 15 s default
-_inflight: dict = {}  # machine -> last check thread: a hung transport must not stack a thread per sweep
+_inflight: dict[tuple[Path, str], threading.Thread] = {}  # a hung check blocks only this store's next sweep of the machine
 
 
 def default_path() -> Path:
@@ -210,7 +211,7 @@ def no_transport_runner(machine, access):
     raise NoTransport("no probe transport installed (set settings.probe_runner)")
 
 
-def _call_with_deadline(runner, rec: dict, timeout: float):
+def _call_with_deadline(runner, rec: dict, timeout: float, store: HealthStore):
     """Run the transport under a hard deadline; a hung transport is ``down`` (timeout), never a stalled sweep.
 
     A runner with ``wants_record`` gets the whole effective record (it needs the console alias);
@@ -227,8 +228,8 @@ def _call_with_deadline(runner, rec: dict, timeout: float):
         except BaseException as exc:  # noqa: BLE001 - handed back to the caller's thread
             box["err"] = exc
 
-    t = threading.Thread(target=go, name="horos-check", daemon=True)
-    _inflight[rec["machine"]] = t
+    t = host.worker("horos-check", go)
+    _inflight[store.path, rec["machine"]] = t
     t.start()
     t.join(timeout)
     if t.is_alive():
@@ -308,7 +309,7 @@ def check(rec: dict, store: HealthStore, runner=None, trigger="manual", clock=ti
     runner = runner or no_transport_runner
     t0 = clock()
     try:
-        _call_with_deadline(runner, rec, timeout)
+        _call_with_deadline(runner, rec, timeout, store)
         status, error = "up", None
     except NoTransport as exc:
         status, error = "unknown", str(exc)[:ERR_MAX]
@@ -332,7 +333,7 @@ def sweep(inv: Inventory, store: HealthStore, runner, interval: int, clock=time.
     done = []
     data = store.load()
     for rec in inv.list():
-        prev = _inflight.get(rec["machine"])
+        prev = _inflight.get((store.path, rec["machine"]))
         if prev is not None and prev.is_alive():
             continue  # previous check still running: skip rather than stack another thread
         if due(rec, data.get(rec["machine"], {}), interval, clock()):

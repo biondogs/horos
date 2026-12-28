@@ -42,6 +42,10 @@ provides_tools:
 provides_hooks:
   - pre_tool_call
 config_schema:
+  shared_with:
+    type: list
+    label: Profiles that share the root Horos state (only the root config.yaml decides)
+    default: []
   inventory_path:
     type: str
     label: Inventory file (empty = <plugin data dir>/inventory.yaml)

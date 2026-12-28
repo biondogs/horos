@@ -8,20 +8,25 @@ no direct write to a profile's config. The runner is injectable; the default is 
 
 from __future__ import annotations
 
+import os
 import subprocess
+from functools import partial
 from pathlib import Path
 
 import yaml
 
-from . import host
+from . import host, teams
 from .console import AuditError
-from .store import HorosError
+from .store import HorosError, data_dir, sharing_hint
 
 BACKEND = "horos"
 BACKEND_KEY = "terminal.backend"
 MACHINE_KEY = "plugins.entries.horos.settings.terminal_machine"
 DEFAULT = "default"
 TIMEOUT_S = 30
+_CLI_ENV = ("PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "HERMES_DATA_DIR_SUFFIX", "LANG", "LANGUAGE", "LC_ALL",
+            "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "LC_ADDRESS",
+            "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE")
 
 
 def _names(root: Path) -> list:
@@ -73,9 +78,11 @@ def bound_agents(machine: str, root=None) -> list:
     return [b["profile"] for b in list_bindings(root) if b["bound"] and b["machine"] == machine]
 
 
-def run_hermes(argv: list):
-    """The default runner: argv only (never a shell), captured output, a timeout."""
-    return subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT_S, shell=False, check=False)
+def run_hermes(argv: list[str], *, root: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """Start at the root we listed. Only -p selects the profile."""
+    env = {key: os.environ[key] for key in _CLI_ENV if key in os.environ}
+    env["HERMES_HOME"] = str(root or host.hermes_root())
+    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=TIMEOUT_S, shell=False, check=False)
 
 
 def _hermes(profile: str, *args: str) -> list:
@@ -107,11 +114,10 @@ def _known(profile: str, root):
 def _change(now, machine: str | None, runner) -> None:
     """Hermes changes one setting per command. Undo the backend change if the machine write fails."""
     profile = now["profile"]
-    run = runner or run_hermes
 
     def write(key: str, value: str | None) -> None:
         args = ("unset", key) if value is None else ("set", key, value)
-        _run(run, _hermes(profile, *args))
+        _run(runner, _hermes(profile, *args))
 
     backend = BACKEND if machine is not None else None
     write(BACKEND_KEY, backend)
@@ -134,20 +140,32 @@ def _audit(audit, event: str, **fields):
 
 
 def bind(inv, profile: str, machine: str, *, audit, who: dict, runner=None, root=None) -> dict:
-    """Point the profile's terminal at the machine. The machine must be in the inventory, the profile one list() knows."""
-    inv.get(machine)  # unknown machine -> HorosError
-    _change(_known(profile, root), machine, runner)
+    """A name in another inventory may point to a different machine. Check before either write."""
+    rec = inv.get(machine)
+    root = Path(root) if root else host.hermes_root()
+    now = _known(profile, root)
+    home = _profile_dir(root, profile)
+    data = data_dir(home=home, root=root)
+    path = _dig(_read(home / "config.yaml"), "plugins", "entries", BACKEND, "settings", "inventory_path")
+    target = Path(path) if isinstance(path, str) and path else data / "inventory.yaml"
+    if target.resolve() != inv.path.resolve():
+        raise HorosError(f"Profile {profile!r} cannot see {machine!r} in this inventory. {sharing_hint(profile)}")
+    scope = teams.scope(teams.Caller(profile, ""), teams.Teams(data / "teams.yaml").load())
+    if why := teams.refusal(scope, rec):
+        raise HorosError(f"Profile {profile!r} cannot see {machine!r}: {why}. {sharing_hint(profile)}")
+    _change(now, machine, runner or partial(run_hermes, root=root))
     _audit(audit, "agent_bound", profile=profile, machine=machine, who=who)
     return {"profile": profile, "machine": machine, "backend": BACKEND, "bound": True}
 
 
 def unbind(profile: str, *, audit, who: dict, runner=None, root=None, machine=None) -> dict:
     """Unset both keys. With ``machine`` given, refuse a profile that is not bound to that machine."""
+    root = Path(root) if root else host.hermes_root()
     now = _known(profile, root)
     if not now["bound"]:
         raise HorosError(f"profile {profile!r} is not bound to horos")
     if machine is not None and now["machine"] != machine:
         raise HorosError(f"profile {profile!r} is not bound to {machine!r}")
-    _change(now, None, runner)
+    _change(now, None, runner or partial(run_hermes, root=root))
     _audit(audit, "agent_unbound", profile=profile, machine=now["machine"], who=who)
     return {"profile": profile, "machine": None, "backend": None, "bound": False}

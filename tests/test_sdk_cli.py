@@ -262,6 +262,10 @@ class Base(unittest.TestCase):
         (self.tmp / "seed.yaml").write_text("records:\n  - {id: box-c, machine: box-c, board: lab}\n")
         (self.tmp / "policy.json").write_text(json.dumps(agent_policy.preset_named("operate")))
         self.inv = Inventory(self.tmp / "inventory.yaml")
+        coder = self.tmp / "profiles/coder"
+        coder.mkdir(parents=True)
+        (coder / "config.yaml").write_text(json.dumps({"plugins": {"entries": {"horos": {
+            "settings": {"inventory_path": str(self.inv.path)}}}}}))
         cfg = {**horos._CFG, "inventory_path": str(self.inv.path), "notify_target": "https://notify.example.test/"}
         rotated = {"outcome": "rotated", "machine": "box-a", "cred": "key", "state": "active", "old_fp": None,
                    "new_fp": "SHA256:n", "failed_step": None, "error": None}

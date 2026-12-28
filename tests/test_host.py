@@ -1,7 +1,11 @@
 """host.py: the profile rule (access control), homes, settings and secrets, bound to Services and not; and the report POST."""
 
+import contextlib
+import contextvars
 import http.server
 import importlib.util
+import io
+import json
 import os
 import sys
 import tempfile
@@ -17,7 +21,9 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hermes_sdk.testing import FakeServices  # noqa: E402
-from horos import host, report, settings, store, teams  # noqa: E402
+from horos import host, report, settings, store, teams, tools  # noqa: E402
+from tests.activated import activate  # noqa: E402
+from tests.test_sdk_cli import hw  # noqa: E402
 
 CONFIG = """
 terminal: {backend: horos}
@@ -177,6 +183,86 @@ class Profile(Base):
 
 
 class Homes(Base):
+    def test_upgrade_hint_on_both_lists_without_creating_a_private_inventory(self):
+        root = store.Inventory()
+        root.add("box-a", "lab")
+        before = root.path.read_bytes()
+        self.serve("coder")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(hw("list"), 0)
+        result = json.loads(tools.hw_list({}))
+        self.assertEqual(result["machines"], [])
+        for text in (err.getvalue(), result["hint"]):
+            self.assertIn("2.5.0", text)
+            self.assertIn("plugins.entries.horos.settings.shared_with", text)
+            self.assertIn("coder", text)
+            self.assertIn(str(root.path), text)
+            self.assertNotIn("box-a", text)
+        self.assertEqual(root.path.read_bytes(), before)
+        self.assertFalse(store.default_path().exists())
+        store.Inventory().save([])
+        self.assertNotIn("hint", json.loads(tools.hw_list({})))
+
+    def test_named_gateway_upgrade_points_default_and_other_profiles_to_the_old_file(self):
+        self.env(HERMES_HOME=str(self.home("work")))
+        old = store.Inventory()
+        old.add("box-a", "lab")
+        before = old.path.read_bytes()
+        target = self.root / "plugin-data/horos/inventory.yaml"
+        for name in ("default", "coder"):
+            with self.subTest(name=name):
+                self.serve(name)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(hw("list"), 0)
+                result = json.loads(tools.hw_list({}))
+                self.assertEqual(result["machines"], [])
+                for text in (result["hint"], err.getvalue()):
+                    self.assertIn(str(old.path), text)
+                    self.assertIn(str(target), text)
+                    self.assertIn("copy", text)
+                    self.assertIn("plugins.entries.horos.settings.inventory_path", text)
+                    self.assertNotIn("box-a", text)
+                self.assertFalse(store.default_path().exists())
+        self.assertEqual(old.path.read_bytes(), before)
+        self.assertFalse(target.exists())
+
+    def test_first_machine_call_gets_the_upgrade_hint_without_reading_the_old_inventory(self):
+        old = store.default_path()
+        old.parent.mkdir(parents=True)
+        old.write_text("records: [")  # only the path should matter
+        served = activate(self, profile="coder", profile_home=self.home("coder"))
+        error = json.loads(served.call_tool("hw_exec", {"machine": "box-a", "argv": ["id"]}))["error"]
+        self.assertIn("unknown machine 'box-a'", error)
+        self.assertIn(str(old), error)
+        self.assertIn("plugins.entries.horos.settings.shared_with", error)
+        self.assertFalse(store.default_path().exists())
+
+    def test_copied_worker_keeps_its_profile_and_explicit_inventory(self):
+        path = self.root / "custom.yaml"
+        self.serve("coder", settings={"inventory_path": str(path)})
+        worker = contextvars.copy_context()
+        self.serve("ops")
+        worker.run(settings._inv).add("box-a", "lab")
+        self.assertEqual(store.Inventory(path).get("box-a")["board"], "lab")
+        self.assertEqual(settings._inv().list(), [])
+        self.assertEqual(worker.run(host.profile), "coder")
+
+    def test_dashboard_monitor_and_nonce_do_not_follow_a_sharing_change(self):
+        from horos.dashboard.plugin_api import Runtime
+
+        self.env(HERMES_HOME=str(self.home("coder")))
+        runtime = Runtime()
+        first = runtime.connected_monitor()
+        nonce = runtime.registry().issue(user_id="op", provider="test", entity_id="box-a", destination="same")
+        (self.root / "config.yaml").write_text("plugins: {entries: {horos: {settings: {shared_with: [coder]}}}}")
+        second = runtime.connected_monitor()
+        self.assertEqual(first.store.path, self.home("coder") / "plugin-data/horos/health.json")
+        self.assertEqual(second.store.path, self.root / "plugin-data/horos/health.json")
+        self.assertIsNot(first.pool, second.pool)
+        self.assertIsNone(runtime.registry().claim(nonce, user_id="op", provider="test"))
+
     def test_root_strips_the_profile_and_keeps_the_native_home(self):
         self.assertEqual(host.hermes_root(), self.root)
         self.env(HERMES_HOME=str(self.home("coder")))
@@ -187,10 +273,41 @@ class Homes(Base):
         self.env(HERMES_HOME="")
         self.assertEqual((host.hermes_root(), host.profile_home()), (native, native))
 
-    def test_a_served_profile_has_its_own_home_and_the_process_keeps_one_inventory(self):
+    def test_served_profiles_keep_separate_files_in_one_gateway(self):
         self.serve("coder")
         self.assertEqual(host.profile_home(), self.home("coder"))
-        self.assertEqual(store.data_dir(), self.root / "plugin-data" / "horos")
+        self.assertEqual(store.data_dir(), self.home("coder") / "plugin-data" / "horos")
+        store.Inventory().add("box-a", "lab")
+        self.serve("ops")
+        self.assertEqual(store.Inventory().list(), [])
+        self.serve("coder")
+        self.assertEqual(store.Inventory().get("box-a")["board"], "lab")
+
+    def test_only_a_valid_root_list_can_share_state(self):
+        home = self.home("coder")
+        home.mkdir(parents=True)
+        cfg = "plugins: {entries: {horos: {settings: {shared_with: %s}}}}"
+        (home / "config.yaml").write_text(cfg % "[coder]")
+        self.serve("coder", settings={"shared_with": ["coder"]})
+        private = home / "plugin-data/horos"
+        self.assertEqual(store.data_dir(), private)
+        for bad in ("coder", "[coder, 1]", "[coder, '']", "[coder, ../ops]", "[coder", "[coder], shared_with: [coder]"):
+            with self.subTest(bad=bad):
+                (self.root / "config.yaml").write_text(cfg % bad)
+                self.assertEqual(store.data_dir(), private)
+        (self.root / "config.yaml").write_text(cfg % "[coder]")
+        self.assertEqual(store.data_dir(), self.root / "plugin-data/horos")
+        self.serve("ops")
+        self.assertEqual(store.data_dir(), self.home("ops") / "plugin-data/horos")
+
+    def test_dashboard_and_cli_follow_the_same_root_list(self):
+        self.env(HERMES_HOME=str(self.home("coder")))
+        for names, home in (("[]", self.home("coder")), ("[coder]", self.root)):
+            (self.root / "config.yaml").write_text("plugins: {entries: {horos: {settings: {shared_with: %s}}}}" % names)
+            host.bind(None)
+            dashboard = store.data_dir()
+            self.serve("coder", process_role="cli")
+            self.assertEqual((dashboard, store.data_dir()), (home / "plugin-data/horos",) * 2)
 
 
 class Values(Base):

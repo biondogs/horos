@@ -7,6 +7,7 @@ A fake Hermes root with a default profile and named profiles; bind/unbind go thr
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -71,12 +72,13 @@ class Base(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.root = self.tmp / "hermes root"
-        write_profile(self.root, "default", BOUND)
+        write_profile(self.root, "default", {**BOUND, "plugins": {"entries": {"horos": {"settings": {
+            "terminal_machine": "box-a", "shared_with": ["coder", "noconfig"]}}}}})
         write_profile(self.root, "coder", {"terminal": {"backend": "local"}})
         write_profile(self.root, "ops", {**BOUND, "plugins": {"entries": {"horos": {"settings": {"terminal_machine": "box-w"}}}}})
         write_profile(self.root, "noconfig", {})
         (self.root / "profiles" / "ghost").mkdir()  # a dir without a config.yaml is no profile
-        self.inv = Inventory(self.tmp / "inv" / "inventory.yaml")
+        self.inv = Inventory(self.root / "plugin-data/horos/inventory.yaml")
         self.inv.add("box-a", "board-x", "ssh")
         self.inv.add("box-w", "board-x", "ssh")
         self.audit = Audit(self.tmp / "audit.jsonl")
@@ -122,6 +124,15 @@ class Listing(Base):
 
 
 class BindUnbind(Base):
+    def test_child_gets_only_cli_environment_and_root(self):
+        keep = {"PATH": "/bin", "HOME": str(self.tmp), "LANG": "C", "LC_ALL": "C", "LC_MESSAGES": "C",
+                "TMPDIR": str(self.tmp), "USER": "op", "LOGNAME": "op", "HERMES_DATA_DIR_SUFFIX": "-test"}
+        private = dict.fromkeys(("BW_SESSION", "HERMES_PROFILE", "HERMES_PROFILE_NAME", "HERMES_KANBAN_TASK",
+                                 "HERMES_KANBAN_BOARD", "API_TOKEN", "LC_SECRET"), "private")
+        with mock.patch.dict(os.environ, {**keep, **private, "HERMES_HOME": str(self.root / "profiles/coder")}, clear=True):
+            child = bindings.run_hermes(["/usr/bin/env"])
+        self.assertEqual(dict(line.split("=", 1) for line in child.stdout.splitlines()), {**keep, "HERMES_HOME": str(self.root)})
+
     def test_failed_second_write_restores_the_original_backend(self):
         for name, operation in (("coder", lambda: self.bind("coder", "box-a")),
                                 ("noconfig", lambda: self.bind("noconfig", "box-w")),
@@ -204,6 +215,7 @@ class BindUnbind(Base):
             self.assertIsInstance(call.args[0], list)
             self.assertIs(call.kwargs["shell"], False)
             self.assertEqual(call.kwargs["timeout"], bindings.TIMEOUT_S)
+            self.assertEqual(call.kwargs["env"]["HERMES_HOME"], str(self.root))
 
 
 def hw_cli(case, inv_path):
@@ -219,6 +231,31 @@ def hw_cli(case, inv_path):
 
 
 class Cli(Base):
+    def test_shared_profiles_bind_and_see_only_their_teams_boards(self):
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(self.root), "HERMES_KANBAN_BOARD": ""}):
+            activate(self, profile_home=self.root)
+            self.assertEqual(self.cli("board", "box-w", "board-y")[0], 0)
+            for name, board in (("coder", "board-x"), ("noconfig", "board-y")):
+                self.assertEqual(self.cli("team", "add", name, "--board", board, "--agent", name)[0], 0)
+            rc, out = self.cli("bind", "coder", "box-w")
+            self.assertEqual(rc, 1)
+            self.assertIn("team scope", out)
+            self.assertEqual(self.hermes.calls, [])
+            self.assertEqual(self.cli("bind", "coder", "box-a")[0], 0)
+            for name, visible in (("coder", "box-a"), ("noconfig", "box-w")):
+                served = activate(self, profile=name, profile_home=self.root / "profiles" / name)
+                rows = json.loads(served.call_tool("hw_list", {}))["machines"]
+                self.assertEqual([row["machine"] for row in rows], [visible])
+            self.assertEqual(bindings.bound_agents("box-a", self.root), ["default", "coder"])
+
+    def test_bind_refuses_a_private_inventory_even_with_the_same_machine_name(self):
+        write_profile(self.root, "default", BOUND)
+        Inventory(self.root / "profiles/coder/plugin-data/horos/inventory.yaml").add("box-a", "other")
+        rc, out = self.cli("bind", "coder", "box-a")
+        self.assertEqual(rc, 1)
+        self.assertIn("plugins.entries.horos.settings.shared_with", out)
+        self.assertEqual(self.hermes.calls, [])
+
     def test_unbind_cannot_erase_an_unrelated_terminal_backend(self):
         rc, out = self.cli("unbind", "coder")
         self.assertEqual(rc, 1, out)

@@ -229,6 +229,8 @@ def cli(args) -> int:
             w = {"yes": True, "no": False, None: None}[args.watched]
             rows = inv.list(args.board, args.type, w, args.contact)
             if not rows:
+                if hint := inv.upgrade_hint():
+                    print(f"hw: {hint}", file=sys.stderr)
                 print("hw: no machine matches" if inv.list() else
                       "hw: no machines yet; add one: hw add <machine> <board> ssh --type dev", file=sys.stderr)
             for r in rows:

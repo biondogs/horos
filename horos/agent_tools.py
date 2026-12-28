@@ -25,7 +25,7 @@ from .store import HorosError, Inventory, data_dir
 
 log = logging.getLogger("horos.agent")
 
-_state = {"inventory": None, "env": None, "pool": None, "binding": None, "watch": None}
+_state = {"inventory": None, "env": None, "pools": {}, "binding": None, "watch": None}
 _pool_lock = threading.Lock()
 HANDLE_RE = re.compile(r"exec-[0-9a-f]{1,64}")
 BACKGROUND_AFTER_S = 20  # hw_exec/hw_script stop waiting here; Hermes itself gives a tool call up after 420 s
@@ -46,9 +46,9 @@ def configure(inventory=None, env=None, binding=None):
     elif _state["watch"] is None:
         _state["watch"] = job_watch.JobWatch(_job, job_watch.POLL_S)
     with _pool_lock:
-        old, _state["pool"] = _state["pool"], None
-    if old:
-        old.close()
+        old, _state["pools"] = _state["pools"], {}
+    for pool in old.values():
+        pool.close()
 
 
 def _inventory() -> Inventory:
@@ -67,12 +67,15 @@ def _bridge_env() -> agent.BridgeEnv:
     return agent.BridgeEnv(lc.cfg, lc.aliases)
 
 
-def _pool() -> agent.Pool:
+def _pool(inventory: Inventory | None = None) -> agent.Pool:
+    """A retained session re-reads its record in the inventory it started in."""
+    inv = inventory or _inventory()
+    key = data_dir(), inv.path
     with _pool_lock:
-        if _state["pool"] is None:
-            # both are read again on each use: the pool outlives edits of the ssh config and of the record
-            _state["pool"] = agent.Pool(_bridge_env, lambda machine: _inventory().get(machine))
-        return _state["pool"]
+        pools = _state["pools"]
+        if key not in pools:
+            pools[key] = agent.Pool(_bridge_env, inv.get)
+        return pools[key]
 
 
 def _caller(kwargs, tool):

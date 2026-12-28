@@ -3,6 +3,8 @@
 Synthetic hosts only; sockets and subprocesses are blocked; the transport is always a fake callable.
 """
 
+import contextvars
+import hashlib
 import json
 import os
 import pwd
@@ -223,6 +225,17 @@ class Scheduling(Base):
 
 
 class Deadline(Base):
+    def test_deadline_worker_uses_the_calling_profile(self):
+        from tests.activated import activate
+
+        home = self.tmp / "home/profiles/coder"
+        activate(self, profile_home=home)
+        caller = contextvars.copy_context()
+        activate(self, profile_home=self.tmp / "home/profiles/ops")
+        seen = []
+        caller.run(health.check, self.rec("m-up"), self.store, lambda *_: seen.append(horos.host.profile_home()))
+        self.assertEqual(seen, [home])
+
     def test_hung_runner_is_down_timeout_and_the_sweep_goes_on(self):
         import threading
         gate = threading.Event()
@@ -233,6 +246,9 @@ class Deadline(Base):
 
         out = health.check(self.rec("m-up"), self.store, hang, "scheduled", time.time, timeout=0.05)
         self.assertEqual((out["status"], out["error"]), ("down", "timeout"))
+        other = health.HealthStore(self.tmp / "other/health.json")
+        self.assertIn("m-up", health.sweep(self.inv, other, Runner(), 60, self.clock))
+        self.assertNotIn("m-up", health.sweep(self.inv, self.store, Runner(), 60, lambda: out["at"] + 61))
 
     def test_record_runner_gets_the_whole_record(self):
         seen = []
@@ -275,7 +291,8 @@ class Ssh(Base):
         return health.check(self.rec(name), self.store, runner, "manual", self.clock)
 
     def test_up_runs_exactly_one_batchmode_ssh_to_the_alias(self):
-        key = agent.destination(self.home / ".ssh" / "config", "box-ok")[:12]
+        target = agent.destination(self.home / ".ssh" / "config", "box-ok")
+        key = hashlib.sha256(os.fsencode(health.data_dir().resolve()) + b"\0" + target.encode()).hexdigest()[:12]
         mux = ["-o", "ControlMaster=auto", "-o", f"ControlPath=/m/{key}-%C", "-o", "ControlPersist=60s"]
         with mock.patch.object(agent, "mux_dir", return_value=Path("/m")):  # 9.1 mux: a fixed control dir
             out = self.chk("box-ok", self.fake(0))

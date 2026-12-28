@@ -5,7 +5,7 @@ from __future__ import annotations
 from . import console as console_mod
 from . import health as health_mod
 from . import host, terminal_backend
-from .store import PLUGIN_ID, Inventory, default_path
+from .store import PLUGIN_ID, Inventory
 
 # Neutral defaults: inventory under the plugin data dir, discovery off, nothing notified.
 # (probe_runner and health_interval_s are read by the dashboard half from the same settings, system_service by each install;
@@ -99,7 +99,7 @@ def console_limits(get=None):
 
 
 def _inv() -> Inventory:
-    return Inventory(_state["cfg"]["inventory_path"] or default_path())
+    return Inventory(host.inventory_path(_state["cfg"]["inventory_path"]))
 
 
 def _health() -> health_mod.HealthStore:

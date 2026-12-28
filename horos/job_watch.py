@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from . import host
 from .agent import AgentRefused, RpcFailure
 from .health import Backoff
 from .store import HorosError
@@ -80,10 +81,11 @@ class JobWatch:
         session = current_session.get()
         if session is None:
             return False
+        key = machine, handle, host.profile_home()
         with self._lock:
-            self._jobs[machine, handle] = Watch(tool, session, _conversation(session), contextvars.copy_context())
+            self._jobs[key] = Watch(tool, session, _conversation(session), host.call_context())
             if self._thread is None:
-                self._thread = threading.Thread(target=self._loop, name="horos-job-watch", daemon=True)
+                self._thread = host.worker("horos-job-watch", self._loop)
                 self._thread.start()
         return True
 
@@ -93,10 +95,11 @@ class JobWatch:
         if session is None:
             return
         conversation = _conversation(session)
+        key = machine, handle, host.profile_home()
         with self._lock:
-            held = self._jobs.get((machine, handle))
+            held = self._jobs.get(key)
             if held and held.conversation == conversation:
-                del self._jobs[machine, handle]
+                del self._jobs[key]
 
     def _loop(self):
         while True:
@@ -125,8 +128,9 @@ class JobWatch:
                 if job.news is None:
                     return
         with self._lock:
-            if self._jobs.pop(key, None) is None:
+            if self._jobs.get(key) is not job:
                 return
+            del self._jobs[key]
         if self._tell(key, job):
             return
         if overdue:
@@ -154,7 +158,7 @@ class JobWatch:
 
     def _news(self, key, job):
         """What to tell the session, None while the job runs. Raises when the machine could not be asked."""
-        machine, handle = key
+        machine, handle, _home = key
         try:
             state = self._poll(machine, handle)
         except AgentRefused as exc:

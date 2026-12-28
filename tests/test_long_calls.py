@@ -12,7 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from horos import agent, agent_tools, health, job_watch  # noqa: E402
+from horos import agent, agent_tools, health, host, job_watch  # noqa: E402
 from horos.store import Inventory  # noqa: E402
 from tests.fake_agentd import FakeDaemon  # noqa: E402
 from tests.test_agent_tools_m5 import ALIAS, SHA, agent_block  # noqa: E402
@@ -104,7 +104,7 @@ class LongCalls(unittest.TestCase):
         return json.loads(agent_tools.HANDLERS[name]({"machine": "box-a", **args}))
 
     def watched(self):
-        return list(agent_tools._state["watch"]._jobs)
+        return [(machine, handle) for machine, handle, _home in agent_tools._state["watch"]._jobs]
 
     def end(self, **job):
         self.Daemon.job = job
@@ -205,7 +205,7 @@ class LongCalls(unittest.TestCase):
         self.dial = dial
         for _ in range(3):
             fails.get(timeout=WAIT)
-        job = agent_tools._state["watch"]._jobs["box-a", "exec-1"]
+        job = agent_tools._state["watch"]._jobs["box-a", "exec-1", host.profile_home()]
         self.assertGreaterEqual(job.backoff.attempts, 2)
         self.dial = lambda argv: None
         self.polls(2)
@@ -215,7 +215,8 @@ class LongCalls(unittest.TestCase):
 
     def test_an_upgrade_is_waited_out_and_then_says_that_the_job_is_gone(self):
         self.call("hw_exec", argv=["make"])
-        backoff, refused = agent_tools._state["watch"]._jobs["box-a", "exec-1"].backoff, threading.Event()
+        backoff = agent_tools._state["watch"]._jobs["box-a", "exec-1", host.profile_home()].backoff
+        refused = threading.Event()
         with mock.patch.object(backoff, "fail", refused.set):
             self.inv.set_agent("box-a", {"state": "installing"})
             self.assertTrue(refused.wait(WAIT))

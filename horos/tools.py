@@ -93,7 +93,11 @@ def _guarded(machine):
 
 @_tool
 def hw_list(a):
-    return {"machines": _scoped_inv().list(a.get("board"), a.get("type"), a.get("watched"), a.get("contact"))}
+    scoped = _scoped_inv()
+    machines = scoped.list(a.get("board"), a.get("type"), a.get("watched"), a.get("contact"))
+    if not machines and (hint := scoped.inv.upgrade_hint()):
+        return {"machines": machines, "hint": hint}
+    return {"machines": machines}
 
 
 @_tool

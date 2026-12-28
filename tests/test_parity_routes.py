@@ -40,7 +40,8 @@ class Base(test_console.Env):
         self.c = self.client()
         self.hroot = self.tmp / "hermes root"  # a space in the path on purpose
         test_bindings.write_profile(self.hroot, "default", test_bindings.BOUND)
-        test_bindings.write_profile(self.hroot, "coder", {"terminal": {"backend": "local"}})
+        test_bindings.write_profile(self.hroot, "coder", {"terminal": {"backend": "local"}, "plugins": {
+            "entries": {"horos": {"settings": {"inventory_path": str(self.inv.path)}}}}})
         self.hermes = test_bindings.FakeHermes(self.hroot)
         self.rt.hermes_root, self.rt.hermes_runner = self.hroot, self.hermes
 
@@ -210,6 +211,19 @@ class AgentSsh(Base):
 
 
 class Bindings(Base):
+    def test_old_binding_can_be_removed_without_sharing_the_inventory(self):
+        test_bindings.write_profile(self.hroot, "coder", test_bindings.BOUND)
+        r = self.c.delete(API + "/machines/box-a/bindings/coder")
+        self.assertEqual((r.status_code, r.json()["bound"]), (200, False))
+        self.assertEqual(self.entity("box-a")["bound_agents"], ["default"])
+
+    def test_profile_cannot_share_itself_for_a_bind_click(self):
+        test_bindings.write_profile(self.hroot, "coder", {"plugins": {"entries": {"horos": {
+            "settings": {"shared_with": ["coder"]}}}}})
+        detail = self.refused(self.c.put(API + "/machines/box-a/bindings/coder"))
+        self.assertIn("plugins.entries.horos.settings.shared_with", detail)
+        self.assertEqual(self.hermes.calls, [])
+
     def test_get_lists_every_profile_and_entities_carry_bound_agents(self):
         r = self.c.get(API + "/bindings")
         self.assertEqual(r.status_code, 200, r.text)

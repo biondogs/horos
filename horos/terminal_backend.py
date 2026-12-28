@@ -14,7 +14,6 @@ server), and only Hermes ever builds an environment.
 from __future__ import annotations
 
 import base64
-import contextvars
 import os
 import threading
 from pathlib import Path
@@ -23,7 +22,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from hermes_sdk.terminal import ShellScript, TerminalEnvironment
 
-from . import agent, agent_tools
+from . import agent, agent_tools, host
 from .agent import AgentError, RpcFailure
 from .store import HorosError
 
@@ -57,8 +56,7 @@ class _Handle:
                 os.close(self._w)
                 self._done.set()
 
-        context = contextvars.copy_context()
-        threading.Thread(target=context.run, args=(work,), name="horos-terminal", daemon=True).start()
+        host.worker("horos-terminal", work).start()
 
     @property
     def stdout(self):

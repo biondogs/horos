@@ -133,8 +133,9 @@ class Runtime:
         self.interval = None         # scheduled-check seconds; None -> settings
         self.tick = 15.0             # scheduler wake-up (tests shorten it)
         self._sched = None
-        self.monitor = None          # 9.1 connected-machine monitor; None -> built on first use
+        self._monitors = {}
         import threading
+        self._cache_lock = threading.Lock()
         self._stop = threading.Event()
 
     def stop_scheduler(self):
@@ -159,11 +160,13 @@ class Runtime:
         return con.effective_limits({**raw, **{k[len("console."):]: v for k, v in s.items() if k.startswith("console.")}})
 
     def registry(self):
-        _p, con, _s = _mods()
-        if self._registry is None:
-            kw = {"clock": self.clock} if self.clock else {}
-            self._registry = con.Registry(self.get_limits(), **kw)
-        return self._registry
+        _p, con, store = _mods()
+        key = self.data_dir or store.data_dir(), self.inventory().path
+        with self._cache_lock:
+            if self._registry is None or self._registry[0] != key:
+                kw = {"clock": self.clock} if self.clock else {}
+                self._registry = key, con.Registry(self.get_limits(), **kw)
+            return self._registry[1]
 
     def inventory(self):
         _p, _c, store = _mods()
@@ -171,8 +174,8 @@ class Runtime:
         return store.Inventory(path or (Path(self.data_dir) / "inventory.yaml" if self.data_dir else None))
 
     # -- health ------------------------------------------------------------
-    def health_store(self):
-        return _health_mod().HealthStore(self.inventory().path.with_name("health.json"))
+    def health_store(self, inventory=None):
+        return _health_mod().HealthStore((inventory or self.inventory()).path.with_name("health.json"))
 
     def health_runner(self):
         if self.runner is not None:
@@ -197,13 +200,12 @@ class Runtime:
             return
         if self.runner is None and (self.settings().get("probe_runner") or "").strip().lower() == "none":
             return  # transport switched off: nothing to schedule (Check now still answers 'unknown')
-        import threading
-
         def loop():
             h = _health_mod()
             while True:
                 try:
-                    done = h.sweep(self.inventory(), self.health_store(), self.health_runner(),
+                    inv = self.inventory()
+                    done = h.sweep(inv, self.health_store(inv), self.health_runner(),
                                    self.health_interval(), time.time)
                     connected = self.pump_connected()
                     _broadcast_health({"trigger": "scheduled", "machines": done, "connected": connected})
@@ -216,7 +218,7 @@ class Runtime:
                 if self._stop.wait(self.tick):
                     return
 
-        self._sched = threading.Thread(target=loop, name="horos-health", daemon=True)
+        self._sched = _pkg().host.worker("horos-health", loop)
         self._sched.start()
 
     def audit(self):
@@ -250,9 +252,10 @@ class Runtime:
     def cred_remote(self):
         """Spec 8.2: pinned agent transport only (no SSH fallback)."""
         remote, tools = importlib.import_module(f"{_PKG}.cred_remote"), _agent_tools_mod()
+        inv = self.inventory()
         return self.cred_remote_for or (
             lambda m, user, plan_id, confirmed=None: remote.for_machine(
-                m, tools._pool, user=user, plan_id=plan_id, confirmed=confirmed))
+                m, lambda: tools._pool(inv), user=user, plan_id=plan_id, confirmed=confirmed))
 
     def cred_env(self):
         """Spec 6.4 wiring: the agent transport, the verifier, the vault, audit, locks."""
@@ -264,22 +267,26 @@ class Runtime:
             verifier=self.cred_verifier or remote.SshVerifier(_ssh_cfg),
             locks_dir=d / "cred-locks", hook=self.cred_hook)
 
-    def connected_monitor(self):
+    def connected_monitor(self, inventory=None):
         """9.1: the gateway's connected-machine monitor: one bridge per machine, stats into health.json."""
-        if self.monitor is None:
-            self.monitor = _health_mod().ConnectedMonitor(self.health_store(), _agent_tools_mod()._pool())
-        return self.monitor
+        inv = inventory or self.inventory()
+        pool = _agent_tools_mod()._pool(inv)
+        with self._cache_lock:
+            if pool not in self._monitors:
+                self._monitors[pool] = _health_mod().ConnectedMonitor(self.health_store(inv), pool)
+            return self._monitors[pool]
 
     def pump_connected(self) -> list:
         """One scheduler pass over connected records; returns the machines whose status changed."""
-        mon, changed = self.connected_monitor(), []
+        inv = self.inventory()
+        mon, changed = self.connected_monitor(inv), []
         mon.history_every = self.health_interval()  # a steady machine logs one Recent checks row per interval
-        for rec in self.inventory().list():
+        for rec in inv.list():
             if rec.get("contact") != "connected":
                 continue
-            before = self.health_store().get(rec["machine"]).get("status")
+            before = mon.store.get(rec["machine"]).get("status")
             mon.update(rec)
-            if self.health_store().get(rec["machine"]).get("status") != before:
+            if mon.store.get(rec["machine"]).get("status") != before:
                 changed.append(rec["machine"])
 
 

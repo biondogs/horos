@@ -602,7 +602,7 @@ class Levels(Base):
     """R2 item 2: the level drives policy defaults through store.LEVEL_DEFAULTS; an explicit value wins."""
 
     def cli(self, *argv):
-        host = activate(self, {"inventory_path": str(self.path)})
+        host = activate(self, {"inventory_path": str(self.path)}, profile_home=self.tmp / "home")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             rc = hw(*argv)

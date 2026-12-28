@@ -104,7 +104,7 @@ class SdkTools(unittest.TestCase):
             agent_tools.configure(env=agent.BridgeEnv("/dev/null", frozenset({ALIAS}), spawn))
         self.assertIn("One message", self.call("hw_exec", machine="box-a", argv=["make"])["note"])
         jobs = agent_tools._state["watch"]._jobs
-        self.assertEqual(jobs["box-a", "exec-1"].session.session_id, "s1")
+        self.assertEqual(jobs["box-a", "exec-1", horos.host.profile_home()].session.session_id, "s1")
         self.assertIsNone(job_watch.current_session.get())
         self.call("hw_proc_poll", machine="box-a", handle="exec-1")  # this session has now seen the end
         self.assertEqual(jobs, {})

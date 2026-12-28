@@ -49,7 +49,7 @@ class Base(unittest.TestCase):
             self.addCleanup(target.stop)
 
     def cli(self, *argv, ui=None):
-        activate(self, {"inventory_path": str(self.path)})
+        activate(self, {"inventory_path": str(self.path)}, profile_home=self.tmp / "home")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             rc = hw(*argv, ui=ui)

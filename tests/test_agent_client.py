@@ -3,6 +3,7 @@
 One extra test runs the real agentd/target/release/horos-agentd on a temp socket (skipped if it is not built).
 """
 
+import contextvars
 import dataclasses
 import hashlib
 import itertools
@@ -22,7 +23,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from horos import agent, store  # noqa: E402
+from horos import agent, host, store  # noqa: E402
 from horos.agent_policy import PolicyDenied, check_policy, policy_sha256, preset_for, preset_named, preset_policy  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
 from tests.activated import activate  # noqa: E402
@@ -34,7 +35,8 @@ ALIAS = "m1-ssh"
 
 
 def mux(d="/m"):
-    key = agent.destination("/dev/null", ALIAS)[:12]
+    target = agent.destination("/dev/null", ALIAS)
+    key = hashlib.sha256(os.fsencode(store.data_dir().resolve()) + b"\0" + target.encode()).hexdigest()[:12]
     return ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/{key}-%C", "-o", "ControlPersist=60s"]
 
 
@@ -180,6 +182,24 @@ class ModelCase(unittest.TestCase):
         pool.session(entity)
         self.assertEqual(len(rig.argvs), 1)
         pool.close()
+
+    def test_bridge_worker_uses_the_served_home_after_another_activation(self):
+        rig, entity = Rig(), self.make()
+        home = self.inv.path.parent / "profiles/coder"
+        activate(self, profile_home=home)
+        caller = contextvars.copy_context()
+        activate(self, profile_home=self.inv.path.parent / "profiles/ops")
+        seen = []
+
+        def spawn(argv):
+            seen.append((host.profile_home(), agent._mux_candidates()[0]))
+            return rig.spawn(argv)
+
+        pool = agent.Pool(dataclasses.replace(rig.env(), spawn=spawn))
+        with mock.patch.object(agent, "mux_dir", return_value=Path("/m")):
+            caller.run(pool.open, entity, "tool").close()
+        self.assertIn(caller.run(mux)[3], rig.argvs[0])
+        self.assertEqual(seen, [(home, home / "plugin-data/horos/mux")])
 
     def test_ra17_bridge_argv_is_exactly_9_1(self):
         rig, entity = Rig(), self.make()
@@ -691,6 +711,19 @@ class MuxOptions(unittest.TestCase):
                 self.assertEqual(argv[i - 6:i], mux())
         with mock.patch.object(agent, "mux_dir", return_value=None):
             self.assertNotIn("ControlMaster=auto", agent.ssh_argv("/dev/null", ALIAS))
+
+    def test_same_destination_in_private_profiles_has_distinct_fallback_sockets(self):
+        cfg = self.tmp / "config"
+        cfg.write_text("Host box-a\n  HostName 192.0.2.1\n")
+        paths = []
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(self.tmp)}):
+            for name in ("coder", "ops", "coder"):
+                activate(self, profile_home=self.tmp / "profiles" / name)
+                path = agent.mux_options(agent.destination(cfg, "box-a"), [self.tmp])[3]
+                self.assertRegex(path, rf"^ControlPath={self.tmp}/[0-9a-f]{{12}}-%C$")
+                paths.append(path)
+        self.assertNotEqual(paths[0], paths[1])
+        self.assertEqual(paths[0], paths[2])
 
     def test_two_aliases_for_one_host_get_their_own_master(self):
         # %C alone hashes host, port and user: an alias with another IdentityFile/SetEnv would ride the first master
