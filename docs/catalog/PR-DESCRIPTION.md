@@ -1,6 +1,6 @@
 # feat(plugin-catalog): add horos plugin
 
-Adds `plugin-catalog/horos.yaml`: Horos 2.5.0, pinned to the commit in the entry, `subdir: horos` (46 files, MIT; the
+Adds `plugin-catalog/horos.yaml`: Horos 2.5.1, pinned to the commit in the entry, `subdir: horos` (46 files, MIT; the
 repo root holds tests, the e2e harness and the Rust daemon sources, none installed).
 
 ## What it does
@@ -48,7 +48,7 @@ the operator allows it for that machine (off by default; no agent tool can chang
     reads/writes of `~/.ssh` and `~/.gnupg` on managed machines.
   - `console.py:100` (`ssh_dir_access`): reads the gateway's ssh config to list Host aliases for the Console.
   - `skills/.../SKILL.md:75` (`ssh_dir_access`): the skill tells the agent those paths are refused.
-  - `cli.py:215`, `plugin.yaml:71` (`sudo_usage`): a hint and a setting's label that name the optional system-wide service. The
+  - `cli.py:223`, `plugin.yaml:71` (`sudo_usage`): a hint and a setting's label that name the optional system-wide service. The
     plugin itself runs no sudo; the daemon's installer does, only when the operator chose that service.
 - Private core imports (rule 9): none. Everything comes from `hermes_sdk` or from modules listed in `plugin_api.json`.
 - Tests: unit tests, an upgrade from 2.4.1 with data in it, 15 end-to-end suites on a real Hermes 1.1.1, and the tools, upgrades

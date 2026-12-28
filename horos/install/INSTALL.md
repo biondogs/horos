@@ -226,7 +226,9 @@ In `background` mode:
 - If it does not start, the bridge names `~/.horos/agentd/hosts/<hostname>/log/background.log` and quotes its last line.
 
 After an uninstall the record's contact
-drops to `on-request`; `--force-forget` drops the agent block even when the box cannot be reached.
+drops to `on-request`; `--force-forget` drops the agent block even when the box cannot be reached. That includes a machine whose
+entry is gone from the ssh config: nothing is contacted then, and a helper left on it goes on running. `hw retire <machine>
+--force-forget` does the same and removes the machine too. A frozen machine must be unlocked first.
 
 **What the operator sees on a connected machine.** The page's health column reads `up` while the daemon's
 heartbeat arrives (within 3 x the health interval), `degraded` when heartbeats go stale or the daemon is not

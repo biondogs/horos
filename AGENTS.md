@@ -52,6 +52,8 @@ If `hermes plugins enable` hangs in every container, a released version included
 
 - They are equipment added to a test inventory, nothing more: build and run containers elsewhere.
 - Push only the helper build their own gateway pins, and check first that no job or terminal runs. Save the policy before a test and put it back.
+- Their own gateway reconnects after a helper restart and puts its stored policy in force. Wait for that (`policy_change` in the helper's
+  `agentd.jsonl`) before a check that needs another policy.
 - Test install, uninstall and key rotation under a temporary login without admin rights. Compare the account files before and after.
 - Name them `box-a` and `box-b` in this public repo, and keep their result files out of it.
 

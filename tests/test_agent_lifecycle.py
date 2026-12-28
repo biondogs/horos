@@ -447,6 +447,51 @@ class RA30FailedUninstall(Live):
         self.assertNotIn("agent", rec)
 
 
+class ForgetWithoutAnSshEntry(Live):
+    """The operator took the machine out of the ssh config, so no ssh command to it can be made."""
+
+    def setUp(self):
+        super().setUp()
+        self.machine()
+        self.inv.set_agent("box", {"state": "installed", "bin": "/home/tester/.horos/agentd/0.1.0-aa/horos-agentd"})
+        self.inv.set_contact("box", "connected", operator=True)
+
+    def life_without(self, confirmed=None):
+        return lc.Lifecycle(self.inv, dataclasses.replace(self.env, aliases=frozenset()), confirmed=confirmed)
+
+    def test_only_force_forget_drops_the_agent_and_nothing_is_contacted(self):
+        life = self.life_without("")
+        for op in (life.uninstall, life.retire):
+            with self.assertRaisesRegex(lc.LifecycleError, "no ssh alias"):
+                op("box")
+        self.assertEqual(self.inv.get("box")["contact"], "connected")
+        out = life.uninstall("box", force_forget=True)
+        self.assertTrue(out["forgotten"])
+        self.assertIn("may still run", out["warning"])
+        rec = self.inv.get("box")
+        self.assertEqual((rec["contact"], "agent" in rec), (lc.LEFT_CONNECTED, False))
+        self.assertEqual(self.calls, [])
+
+    def test_retire_removes_the_machine(self):
+        self.assertTrue(self.life_without("").retire("box", force_forget=True)["uninstall"]["forgotten"])
+        with self.assertRaises(HorosError):
+            self.inv.get("box")
+        self.assertEqual(self.calls, [])
+
+    def test_an_alias_ssh_cannot_resolve_counts_too(self):
+        env = dataclasses.replace(self.env, cfg=str(self.tmp / "gone"))
+        self.assertTrue(lc.Lifecycle(self.inv, env, confirmed="").uninstall("box", force_forget=True)["forgotten"])
+        self.assertEqual(self.calls, [])
+
+    def test_a_frozen_machine_and_one_that_leads_elsewhere_are_still_refused(self):
+        with self.assertRaisesRegex(lc.AgentError, "destination_changed"):
+            lc.Lifecycle(self.inv, self.env, confirmed="another").uninstall("box", force_forget=True)
+        self.inv.set_lock("box", "frozen")
+        with self.assertRaisesRegex(lc.LifecycleError, "frozen"):
+            self.life_without("").retire("box", force_forget=True)
+        self.assertEqual(self.inv.get("box")["agent"]["state"], "installed")
+
+
 class RA31Retire(Live):
     def test_retire_is_uninstall_plus_retire(self):
         self.machine()

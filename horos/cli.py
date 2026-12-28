@@ -36,11 +36,19 @@ def _says_y(ui, question) -> bool:
     return ui is not None and (ui.ask(f"{question} [y/N]") or "").strip().lower() == "y"
 
 
-def _confirmed(args, what, life) -> bool:
+def _confirmed(args, what, life, ends=False) -> bool:
     """9.3: ending a daemon ends its running jobs and PTY sessions; they are named, also with --yes, then the operator
-    confirms (or passed --yes)."""
-    preview = life.preview(args.machine)
+    confirms (or passed --yes). ``ends``: --force-forget may drop a machine that can no longer be reached."""
+    try:
+        preview = life.preview(args.machine, ends and args.force_forget)
+    except AgentError as exc:
+        if not ends:
+            raise
+        raise AgentError(f"{exc}. If the machine is gone, --force-forget drops its agent without contacting it") from exc
     life.confirmed = preview["destination"]
+    if lost := preview.get("unreachable"):
+        print(f"hw: {args.machine} cannot be reached: {lost}", file=sys.stderr)
+        return args.yes or _says_y(args.ui, f"{what} {args.machine} without contacting it? Its helper is not removed and may still run.")
     state = (life.inv.get(args.machine).get("agent") or {}).get("state", "none")
     if state in AGENT_LIVE:
         for line in _what_ends(life.inv, args.machine, life.env):
@@ -196,7 +204,7 @@ def _agent_cli(args, inv) -> int:
         for key in now["hidden"]:
             print(f"hw: the policy of {args.machine} turns {key} off, so they are not listed", file=sys.stderr)
         return 0
-    if not _confirmed(args, f"{args.action} the agent on", life):
+    if not _confirmed(args, f"{args.action} the agent on", life, args.action == "uninstall"):
         print("hw: not confirmed; nothing changed", file=sys.stderr)
         return 1
     if args.action == "uninstall":
@@ -247,10 +255,12 @@ def cli(args) -> int:
             life = _lifecycle(inv)
             life.confirmed = ""  # no agent now: a concurrent install has no uninstall confirmation
             if (inv.get(args.machine).get("agent") or {}).get("state", "none") != "none" and not _confirmed(
-                    args, "uninstall the agent and retire", life):
+                    args, "uninstall the agent and retire", life, True):
                 print("hw: not confirmed; nothing changed", file=sys.stderr)
                 return 1
-            life.retire(args.machine, args.force_forget); _health().forget(args.machine)
+            res = life.retire(args.machine, args.force_forget); _health().forget(args.machine)
+            if warning := (res.get("uninstall") or {}).get("warning"):
+                print(warning)
             print(f"retired {args.machine}")
         elif cmd == "type":
             inv.set_type(args.machine, args.type, operator=True, changed=agent_ssh_audit(args.machine, *_operator())); print("ok")

@@ -248,7 +248,7 @@ ROWS = [
     ('agent install box-a --yes', 0, 'installed box-a: 0.3.0 (auto unit, run as u)\n'),
     ('agent uninstall box-a --yes --force-forget', 0, ENDS + 'forgot box-a\n'),
     ('agent install box-a --yes', 0, 'installed box-a: 0.3.0 (auto unit, run as u)\n'),
-    ('retire box-a --yes --force-forget', 0, ENDS + 'retired box-a\n'),
+    ('retire box-a --yes --force-forget', 0, ENDS + 'forgot box-a\nretired box-a\n'),
 ]
 
 
@@ -335,6 +335,23 @@ class Commands(Base):
             if line.startswith("agent install") and rc == 0:  # what a real install leaves in the record
                 self.inv.set_agent("box-a", {"state": "installed", "version": "0.3.0"})
                 self.inv.set_contact("box-a", "connected", operator=True)
+
+    def test_a_machine_gone_from_the_ssh_config_is_only_forgotten_when_forced(self):
+        self.run_hw("add box-a lab ssh --type dev")
+        self.run_hw("console box-a --kind ssh --ssh-alias box-a")
+        self.inv.set_agent("box-a", {"state": "installed", "version": "0.3.0"})
+        self.inv.set_contact("box-a", "connected", operator=True)
+        (self.tmp / ".ssh/config").write_text("")
+        for line in ("agent uninstall box-a --yes", "retire box-a --yes"):
+            rc, _out, err = self.run_hw(line)
+            self.assertEqual(rc, 1)
+            self.assertIn("--force-forget", err)
+        prompts = []
+        rc, out, err = self.run_hw("retire box-a --force-forget", terminal("n", prompts))
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("nothing changed", err)
+        self.assertIn("without contacting it", prompts[0])
+        self.assertEqual(self.run_hw("retire box-a --force-forget", terminal("y", []))[:2], (0, "forgot box-a\nretired box-a\n"))
 
     def test_an_empty_inventory_says_how_to_add_a_machine(self):
         self.inv.save([])

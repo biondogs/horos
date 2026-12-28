@@ -83,15 +83,29 @@ class Lifecycle:
     def __init__(self, inv: Inventory, env: LifecycleEnv, *, confirmed=None):
         self.inv, self.env, self.confirmed = inv, env, confirmed
 
-    def preview(self, machine):
-        """What to show before asking the operator, from one inventory read."""
+    def preview(self, machine, force_forget=False):
+        """What to show before asking the operator, from one inventory read. ``unreachable``: why a forced uninstall will
+        contact nothing."""
         rec = self.inv.get(machine)
         alias = (rec.get("console") or {}).get("ssh_alias")
+        if force_forget and (lost := self._no_way(rec)):
+            return {"ssh_alias": alias, "address": None, "destination": "", "unreachable": lost}
         why = alias_refusal(alias, self.env.aliases)
         if why:
             raise LifecycleError(why)
         resolved = resolve_destination(self.env.cfg, alias)
         return {"ssh_alias": alias, "address": resolved.address, "destination": resolved.digest}
+
+    def _no_way(self, rec):
+        """Why no ssh command to this machine can be made at all, or None."""
+        alias = (rec.get("console") or {}).get("ssh_alias")
+        if why := alias_refusal(alias, self.env.aliases):
+            return why
+        try:
+            destination(self.env.cfg, alias)
+        except DestinationRefused as exc:
+            return str(exc)
+        return None
 
     def _target(self, alias):
         target = destination(self.env.cfg, alias)
@@ -112,13 +126,14 @@ class Lifecycle:
         self._audit("refused", rec, operation=op, refusal_reason=reason)
         raise LifecycleError(reason)
 
-    def _checked(self, machine, op, states=None):
-        """7.1 step 1: valid record, access ssh, a literal alias, not frozen; plus the states this operation needs."""
+    def _checked(self, machine, op, states=None, lost=None):
+        """7.1 step 1: valid record, access ssh, a literal alias, not frozen; plus the states this operation needs. ``lost``:
+        the operation contacts nothing, for this reason, so neither the alias nor its destination counts."""
         rec = self.inv.get(machine)
         why = access_refusal(rec, self.env.aliases, op)
-        if why:
+        if why and why != lost:
             self._refuse(rec, op, why)
-        if self.confirmed is not None:
+        if self.confirmed is not None and not lost:
             if not self.confirmed:
                 self._refuse(rec, op, "destination_changed")
             try:
@@ -373,13 +388,16 @@ class Lifecycle:
 
     # -- uninstall / retire -----------------------------------------------------
     def uninstall(self, machine, force_forget=False):
-        rec = self._checked(machine, "uninstall", ("installed", "update-available", "failed", "removing", "installing"))
-        alias, agent = rec["console"]["ssh_alias"], rec["agent"]
+        lost = self._no_way(self.inv.get(machine)) if force_forget else None
+        rec = self._checked(machine, "uninstall", ("installed", "update-available", "failed", "removing", "installing"), lost)
+        agent = rec["agent"]
         result = {"removed": [], "binary_removed": False, "refs_left": 0, "forgotten": False}
-        if agent.get("bin"):
+        if lost:
+            result.update(forgotten=True, warning=f"agent block dropped, {machine} was not contacted; the daemon may still run on it")
+        elif agent.get("bin"):
             self.inv.set_agent(machine, {"state": "removing"})
             try:
-                out = self._json_step(alias, [agent["bin"], "uninstall", "--json"])
+                out = self._json_step(rec["console"]["ssh_alias"], [agent["bin"], "uninstall", "--json"])
                 result.update({k: out[k] for k in ("removed", "binary_removed", "refs_left") if k in out})
             except AgentError as exc:
                 if not force_forget:
