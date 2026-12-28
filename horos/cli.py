@@ -529,6 +529,8 @@ def _cred_apply(args, inv) -> int:
     print(f"{res['outcome']} {res['machine']}/{res['cred']} state={res['state']} old={res['old_fp'] or '-'} "
           f"new={res['new_fp'] or '-'}" + (f" failed_step={res['failed_step']} error={res['error']}"
                                            if res["failed_step"] else ""))
+    if res.get("vault_note"):
+        print(f"note: {res['vault_note']}")
     return APPLY_EXIT[res["outcome"]]
 
 

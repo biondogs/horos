@@ -13,6 +13,7 @@ import datetime
 import hashlib
 import io
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -33,7 +34,7 @@ from horos.agent_policy import preset_policy  # noqa: E402
 from horos.console import Audit, AuditError  # noqa: E402
 from horos.store import Inventory  # noqa: E402
 from tests.fake_agentd import FakeDaemon  # noqa: E402
-from tests.fake_vault import FakeVault, assert_no_secret  # noqa: E402
+from tests.fake_vault import FakeVault, assert_no_secret, forms  # noqa: E402
 from tests import test_cred_routes as routes  # noqa: E402  (a module: its cases are not re-collected here)
 
 AK_NAME = "authorized_keys"
@@ -257,6 +258,20 @@ class CR39Keygen(unittest.TestCase):
         with self.assertRaises(cred_keys.KeyFailure):
             cred_keys.generate("bad comment; rm", run=lambda *a, **k: self.fail("no subprocess"))
 
+    def test_the_key_is_closed_when_its_dir_cannot_be_removed(self):
+        read, real = [], cred_keys._read_private
+
+        def keep(path):
+            read.append(real(path))
+            return read[-1]
+
+        with mock.patch.object(cred_keys, "_read_private", keep), \
+                mock.patch.object(cred_keys, "_remove_dir", side_effect=[OSError("busy"), True]) as remove:
+            with self.assertRaises(OSError):
+                cred_keys.generate("horos:x")
+        shutil.rmtree(remove.call_args.args[0])
+        self.assertTrue(read[0].closed)
+
     def test_private_agent_holds_the_key_and_its_dir_goes_on_exit(self):
         key = cred_keys.generate("horos:x")
         with cred_keys.private_agent(key.private) as ak:
@@ -291,6 +306,142 @@ class CR40VaultFirst(UnitBase):
         res = self.apply()
         self.assertEqual((res["outcome"], res["state"], res["failed_step"]), ("rolled_back", "active", 3))
         self.assertEqual(self.mutations(), [])
+
+
+class KeyLifetime(UnitBase):
+    """The new key, in any form, is held only while the operation that needs it runs."""
+
+    def setUp(self):
+        super().setUp()
+        self.machine("m1")
+        self.cred()
+        self.keys, self.values, self.runs = [], [], []
+        close = credentials._Run.close
+
+        def closed(run):
+            close(run)
+            self.runs.append(run)
+
+        patch = mock.patch.object(credentials._Run, "close", closed)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def keygen(self, comment):
+        self.keys.append(cred_keys.generate(comment))
+        self.values.append(self.keys[-1].private.reveal())
+        return self.keys[-1]
+
+    def held(self):
+        return [f for value in self.values for f in forms(value) if f in cred_vault.REDACTOR._forms]
+
+    def assert_nothing_left(self):
+        self.assertTrue(self.values)
+        self.assertEqual(self.held(), [])
+        self.assertTrue(all(k.private.closed for k in self.keys))
+        self.assertTrue(self.runs)
+        self.assertTrue(all(r.key is None and r.secret is None for r in self.runs))
+
+    def test_no_form_of_the_key_remains_after_a_rotation_that_succeeds_or_fails(self):
+        real, at_end = self.audit.write, []
+
+        def write(event, **kw):
+            if event == "cred_end":
+                at_end.append(len(self.held()))
+            return real(event, **kw)
+
+        with mock.patch.object(self.audit, "write", side_effect=write):
+            for step in (5, None):
+                res = self.apply(keygen=self.keygen, hook=step and fail_at(step))
+                self.assertEqual(res["outcome"], "rolled_back" if step else "rotated")
+                self.assert_nothing_left()
+        self.assertEqual(len(at_end), 2)
+        self.assertTrue(all(at_end), "still masked when the last line of the operation is written")
+
+    def test_no_form_of_the_key_remains_after_a_refusal(self):
+        real = self.audit.write
+
+        def write(event, **kw):
+            if event == "cred_apply_start":
+                raise AuditError("disk full")
+            return real(event, **kw)
+
+        with mock.patch.object(self.audit, "write", side_effect=write), \
+                self.assertRaises(credentials.ApplyRefused):
+            self.apply(keygen=self.keygen)
+        self.assert_nothing_left()
+
+    def interrupted(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.apply(keygen=self.keygen, hook=fail_at(5, exc=KeyboardInterrupt))
+
+    def test_no_form_of_the_key_remains_after_an_interrupt_and_a_resume(self):
+        self.interrupted()
+        self.assert_nothing_left()
+        rec, cred, _o = self.view()
+        self.assertEqual(credentials.recover(rec, cred, OP, self.env(), "resume")["outcome"], "rotated")
+        self.assert_nothing_left()
+
+    def test_a_key_read_for_a_resume_is_closed_when_the_agent_does_not_take_it(self):
+        self.interrupted()
+        got = []
+
+        @contextlib.contextmanager
+        def no_agent(secret):
+            got.append(secret)
+            raise cred_keys.KeyFailure("agent_failed")
+            yield
+
+        rec, cred, _o = self.view()
+        res = credentials.recover(rec, cred, OP, self.env(agent_key=no_agent), "resume")
+        self.assertEqual((res["outcome"], res["error"]), ("rolled_back", "agent_failed"))
+        self.assertTrue(got and all(s.closed for s in got))
+        self.assert_nothing_left()
+
+
+class UnusedVaultKey(UnitBase):
+    """A rollback leaves the vault alone; the result says so once step 3 stored the new key."""
+
+    def setUp(self):
+        super().setUp()
+        self.machine("m1")
+        self.cred()
+
+    def test_a_rolled_back_result_names_the_unused_key_only_after_step_3(self):
+        old = self.vault.items[REF]
+        for step in (2, 3):
+            self.assertIsNone(self.apply(hook=fail_at(step))["vault_note"])
+            self.assertEqual(self.vault.items[REF], old)
+        res = self.apply(hook=fail_at(4))
+        self.assertEqual((res["outcome"], res["vault_note"]), ("rolled_back", credentials.VAULT_UNUSED))
+        self.assertNotEqual(self.vault.items[REF], old)
+        self.assertEqual(self.vault.versions[REF], 1, "the rollback does not write the vault")
+        self.assertIsNone(self.apply()["vault_note"])
+
+    def test_a_write_the_vault_did_not_confirm_is_named_as_such(self):
+        for exc, note in ((cred_vault.WriteUnconfirmed(), credentials.VAULT_UNCONFIRMED), (cred_vault.VaultLocked(), None)):
+            with mock.patch.object(self.vault, "_put", side_effect=exc):
+                res = self.apply()
+            self.assertEqual((res["outcome"], res["failed_step"], res["vault_note"]), ("rolled_back", 3, note))
+
+    def test_an_operators_rollback_reads_it_from_the_trail(self):
+        for step, note in ((2, None), (3, credentials.VAULT_UNCONFIRMED), (6, credentials.VAULT_UNUSED)):
+            with self.assertRaises(KeyboardInterrupt):
+                self.apply(hook=fail_at(step, exc=KeyboardInterrupt))
+            rec, cred, _o = self.view()
+            res = credentials.recover(rec, cred, OP, self.env(), "rollback")
+            self.assertEqual((res["outcome"], res["vault_note"]), ("rolled_back", note))
+
+    def test_the_command_line_prints_it(self):
+        from tests.activated import activate
+        from tests.test_sdk_cli import hw
+        activate(self, {"inventory_path": str(self.inv.path)})
+        state = {"cred_vault": self.vault, "cred_remote_for": lambda m, user, plan_id: self.remotes[m["machine"]],
+                 "cred_verifier": FakeVerifier(self.log), "cred_hook": fail_at(5)}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(self.tmp / "hermes")}), \
+                mock.patch.dict(horos._state, state), contextlib.redirect_stdout(out):
+            self.assertEqual(hw("cred", "rotate", "m1", "login-key", "--yes"), 4)
+        self.assertIn(f"note: {credentials.VAULT_UNUSED}\n", out.getvalue())
 
 
 class CR52AuditTrail(UnitBase):
@@ -530,13 +681,7 @@ class PageApplyRoute(routes.CredEnv):
         self.rt.cred_remote_for = lambda m, user, plan_id: self.remote
         self.rt.cred_verifier = FakeVerifier(self.log)
         cv = self.api._cred_vault_mod()  # plugin_api's second package: its SecretBytes is a look-alike class
-
-        class PkgVault(FakeVault):
-            def put_new_version(self, ref, value):
-                cv.REDACTOR.register(value)
-                return self._call(self._put, ref, value)
-
-        self.rt.cred_vault = PkgVault(self.rt.cred_vault.items)
+        self.rt.cred_vault = FakeVault(self.rt.cred_vault.items, redactor=cv.REDACTOR)
         self.url = "/api/plugins/horos/machines/box-a/credentials/login-key/apply"
 
     def test_apply_rotates_and_the_nonce_stays_single_use(self):
@@ -549,6 +694,35 @@ class PageApplyRoute(routes.CredEnv):
         self.scan(r)
         self.assertEqual(c.post(self.url, json=body).json()["detail"], "nonce_invalid")
         self.assertEqual(self.inv.get("box-a")["credentials"][0]["fingerprint"], r.json()["new_fp"])
+
+    def test_log_lines_of_a_rotation_are_masked_with_both_copies_of_the_package_loaded(self):
+        self.addCleanup(logging.setLogRecordFactory, logging.getLogRecordFactory())
+        logging.setLogRecordFactory(logging.LogRecord)
+        copies = (cred_vault.REDACTOR, self.rt.cred_vault.redactor)
+        self.assertIsNot(*copies)
+        shown = []
+
+        def hook(step, machine):
+            if step == 5:
+                shown.append(self.rt.cred_vault.items[routes.REF])
+                with self.assertLogs("horos.rotation") as cap:
+                    logging.getLogger("horos.rotation").info("key %s", forms(shown[0])[1])
+                shown.extend(cap.output)
+
+        self.rt.cred_hook = hook
+        c = self.client()
+        plan_id, nonce = routes.CR30Apply.plan_nonce(self, c)
+        self.assertEqual(c.post(self.url, json={"plan_id": plan_id, "nonce": nonce, "confirm_id": "box-a"}).status_code, 200)
+        assert_no_secret(self, shown[0], shown[1])
+        self.assertIn("<redacted>", shown[1])
+        for redactor in copies * 3:
+            with redactor.scope():
+                redactor.register("some-value")
+        chain, factory = [], logging.getLogRecordFactory()
+        while factory is not logging.LogRecord:
+            chain.append(factory.redactor)
+            factory = factory.__wrapped__
+        self.assertEqual(chain, list(copies), "one factory for each copy, however often a value is registered")
 
     def test_a_failed_apply_answers_409_with_its_outcome(self):
         self.rt.cred_hook = fail_at(5)
@@ -919,7 +1093,7 @@ class CR44To47Rollback(LiveBase):
         self.assertEqual((res["outcome"], res["failed_step"], res["error"]), ("rolled_back", 4, "remote_unreachable"))
         self.assert_unchanged()
 
-    def test_cr45_new_key_not_accepted_rolls_back_and_the_vault_keeps_its_version(self):
+    def test_cr45_new_key_not_accepted_rolls_back_and_the_vault_holds_the_unused_key(self):
         self.machine("m1")
         self.cred()
         poison = keygen(self.root / "keys" / "poison", "poison")
@@ -934,6 +1108,7 @@ class CR44To47Rollback(LiveBase):
         self.assertEqual((res["outcome"], res["failed_step"], res["error"]), ("rolled_back", 5, "verify_failed"))
         self.assert_unchanged()
         self.assertEqual(self.vault.versions[REF], 1)
+        self.assertEqual(res["vault_note"], credentials.VAULT_UNUSED)
         self.assertEqual(cred_keys.fingerprint(cred_keys.public_of(self.vault_key())), res["new_fp"])
         self.assertEqual([(v["which"], v["ok"]) for v in self.events("cred_verify")], [("new", False), ("old", True)])
 

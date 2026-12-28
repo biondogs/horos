@@ -45,6 +45,54 @@ DIRECT = ("from horos import agent,agent_tools\ns=agent.open_session(agent_tools
           "        fn('cred.ak_add',{'pubkey':sys.argv[2],'marker':'horos:e2e-direct','if_sha256':'0'*64},caller=agent.AGENT)\n"
           "        out[label]='ACCEPTED'\n    except Exception as e:\n        out[label]=getattr(e,'code',type(e).__name__)\n"
           "print('RESULT'+json.dumps(out))")
+KEYS_GONE = """
+import base64, gc, io, logging
+from horos import cli, cred_vault as v, credentials as cm
+from horos.settings import _inv
+
+inv, out, log = _inv(), {}, io.StringIO()
+logging.getLogger().addHandler(logging.StreamHandler(log))
+
+
+def held():
+    return {"forms": len(v.REDACTOR._forms),
+            "open": sum(not o.closed for o in gc.get_objects() if type(o) is v.SecretBytes)}
+
+
+def rotate(fail_at):
+    rec = inv.get(sys.argv[1])
+    cred = next(c for c in rec["credentials"] if c["id"] == sys.argv[2])
+    actor, env, keys, during = {"kind": "operator", "user_id": "e2e", "provider": "cli"}, cli._cred_env(inv), [], {}
+    keygen = env.keygen
+
+    def generate(marker):
+        key = keygen(marker)
+        keys.append(key.private.reveal())
+        return key
+
+    def hook(step, machine):
+        if step == 6:
+            during.update(held())
+            logging.getLogger("horos.e2e").warning("in use: %s", base64.b64encode(keys[0]).decode())
+        if step == fail_at:
+            raise RuntimeError("injected")
+
+    env.keygen, env.hook = generate, hook
+    plan = cm.issue_plan(rec, cred, actor, audit=env.audit, plans_dir=env.locks_dir.with_name("cred-plans"))
+    res = cm.apply(rec, cred, actor, plan, env, confirm="cli")
+    with env.vault.get(cred["vault_ref"]) as s:
+        in_vault = s.reveal() == keys[0]
+    gc.collect()
+    text = log.getvalue()
+    clear = [f for f in (keys[0].decode(), base64.b64encode(keys[0]).decode(), keys[0].hex()) if f in text]
+    return {"outcome": res["outcome"], "note": bool(res["vault_note"]), "during": during, "after": held(),
+            "new_key_in_vault": in_vault, "masked": v.MASK in text, "clear": len(clear)}
+
+
+out["failed"] = rotate(6)
+out["rotated"] = rotate(None)
+print("RESULT" + json.dumps(out))
+"""
 SCAN = ("import os,sys,json\nc=json.load(sys.stdin);out={}\nfor root in c['roots']:\n for d,_,fs in os.walk(root):\n"
         "  for f in fs:\n   p=os.path.join(d,f)\n   try:\n    b=open(p,'rb').read()\n   except OSError:\n    continue\n"
         "   n=sum(b.count(x.encode()) for x in c['canaries'])\n   if n:\n    out[p]=n\nprint('RESULT'+json.dumps(out))")
@@ -173,6 +221,7 @@ class Suite:
                 ("CE8 failure injection: vault locked -> refused, nothing changes", self.ce8_locked),
                 ("CE8 failure injection: delivery path unwritable -> rolled back, old key works", self.ce8_rollback),
                 ("CE8 poisoned new key (verify fails)", self.ce8_poison),
+                ("CE8 a failed and a finished rotation leave no key material in the process", self.ce8_keys_gone),
                 ("CE10 agent tool registry has no credential tool", self.ce10_registry),
                 ("CE10 hw_cred_plan returns bindable false", self.ce10_tool),
                 ("CE10 a direct cred.ak_add as the agent caller is refused", self.ce10_direct),
@@ -376,6 +425,26 @@ class Suite:
         raise Skip("a poisoned new key cannot be driven from a real surface: the ed25519 key is generated inside the plugin "
                    "(cred_keys.generate) and the remote accepts what the daemon adds. The step 4-7 rollback is exercised by "
                    "the unwritable delivery path above.")
+
+    def ce8_keys_gone(self):
+        self.need("plan_id")
+        got = self.py(KEYS_GONE, MACHINE, CID, session=True)
+        k3 = self.blob(DELIVERY)
+        self.blobs.append(k3)
+        self.st.update(k2_fp=self.fp(DELIVERY), k2_sha=self.safe.sha())
+        failed, rotated = got["failed"], got["rotated"]
+        assert (failed["outcome"], rotated["outcome"]) == ("rolled_back", "rotated"), got
+        for run in (failed, rotated):
+            assert run["during"]["forms"] and run["during"]["open"], "the check saw no key in use: %s" % got
+            assert run["after"] == {"forms": 0, "open": 0}, "key material left after the rotation: %s" % got
+            assert run["masked"] and not run["clear"], "a log line showed the key: %s" % got
+            assert run["new_key_in_vault"], "the vault item is not what the docs say: %s" % got
+        assert failed["note"] and not rotated["note"], "the vault note is wrong: %s" % got
+        rc, out, _ = self.ssh_with(DELIVERY)
+        assert rc == 0 and out and self.safe.count(k3) == 1
+        return ev("real vault and helper, one rotation failed at step 6 and one finished: a log line with the key was masked in "
+                  "both, no masked form and no open key was left, and after the rollback the vault held the new, unused key "
+                  "and the result said so:", got, limit=900)
 
     def ce10_registry(self):
         names = self.py(REGISTRY)

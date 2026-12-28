@@ -187,12 +187,10 @@ def _run(proc, argv, env, **kw):
 
 def _load_ca(resolver, ref, work, env, proc):
     """CA key -> the private agent over stdin; returns the CA public line from the agent. Never a file."""
-    secret = resolver.get(ref)
-    try:
+    with resolver.get(ref) as secret:
         key = secret.reveal()
         added = _run(proc, ["ssh-add", "-"], env, input=key if key.endswith(b"\n") else key + b"\n")  # a pasted note may lose it
-    finally:
-        secret.close()
+        del key
     if added.returncode != 0:
         raise HorosError("ca key was refused by the private agent")
     listed = _run(proc, ["ssh-add", "-L"], env)
@@ -209,7 +207,7 @@ def ca_public_line(cred, resolver, proc=subprocess):
         return " ".join(ca["public_key"].split()[:2])
     if ca.get("signer") != "vault":
         raise HorosError("ca.public_key is not set")
-    with private_agent(proc) as (work, env):
+    with resolver.redactor.scope(), private_agent(proc) as (work, env):
         return _load_ca(resolver, cred["vault_ref"], work, env, proc)
 
 
@@ -318,39 +316,40 @@ def issue(rec, cred, actor, *, resolver, inv, audit, certs_dir, host=False, plan
     counted = inv.cred_edit(rec["machine"], cred["id"], {}, ca=lambda ca: {"serial": int(ca.get("serial") or 0) + 1})
     serial = counted["credential"]["ca"]["serial"]
     kid = key_id(rec, cred, serial)
-    text = (_sign_vault(cfg, cred, resolver, subject, kid, serial, proc) if cfg["signer"] == "vault"
-            else _sign_command(cfg, subject, kid, serial, proc))
-    info = inspect_cert(text, proc)
-    limit = cfg["seconds"] + BACKDATE_S + 60
-    if (info["type"] != ("host" if host else "user") or info["key_id"] != kid or info["serial"] != serial
-            or info["fingerprint"] != subject_fp or sorted(info["principals"]) != sorted(cfg["principals"])
-            or not 0 < (info["not_after"] - info["not_before"]).total_seconds() <= limit):
-        raise HorosError("signer returned a certificate that does not match the request")
-    rec_now = inv.get(rec["machine"])
-    now = next((c for c in rec_now.get("credentials") or [] if c.get("id") == cred["id"]), {})
-    if rec_now.get("lock") == "frozen":
-        raise HorosError(f"{rec['machine']!r} was frozen while its certificate was signed")
-    if now.get("state") != cred.get("state") or ca_config(rec_now, now, host) != cfg:
-        raise HorosError("the credential was changed while its certificate was signed: issue it again")
-    path = cert_path(certs_dir, rec, cred, host)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(info["line"] + "\n")
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, path)
-    after = {}
-    if host:
-        ca = {"host_not_after": info["not_after"].isoformat()}
-    else:
-        ca = {"not_after": info["not_after"].isoformat()}
-        after = {"expires": info["not_after"].date().isoformat(), "fingerprint": subject_fp,
-                 "last_rotated": datetime.datetime.fromtimestamp(clock(), datetime.timezone.utc).date().isoformat()}
-    inv.cred_edit(rec["machine"], cred["id"], after, ca=ca)
-    audit.write("cred_issue", machine=rec["machine"], cred=cred["id"], serial=serial, principals=cfg["principals"],
-                not_after=info["not_after"].isoformat(), signer=cfg["signer"], actor=credentials.actor_view(actor),
-                type="host" if host else "user")
-    return {"machine": rec["machine"], "cred": cred["id"], "serial": serial, "principals": cfg["principals"],
-            "not_after": info["not_after"].isoformat(), "type": "host" if host else "user", "signer": cfg["signer"]}
+    with resolver.redactor.scope():  # a resolved CA key stays masked until the issue ends, however it ends
+        text = (_sign_vault(cfg, cred, resolver, subject, kid, serial, proc) if cfg["signer"] == "vault"
+                else _sign_command(cfg, subject, kid, serial, proc))
+        info = inspect_cert(text, proc)
+        limit = cfg["seconds"] + BACKDATE_S + 60
+        if (info["type"] != ("host" if host else "user") or info["key_id"] != kid or info["serial"] != serial
+                or info["fingerprint"] != subject_fp or sorted(info["principals"]) != sorted(cfg["principals"])
+                or not 0 < (info["not_after"] - info["not_before"]).total_seconds() <= limit):
+            raise HorosError("signer returned a certificate that does not match the request")
+        rec_now = inv.get(rec["machine"])
+        now = next((c for c in rec_now.get("credentials") or [] if c.get("id") == cred["id"]), {})
+        if rec_now.get("lock") == "frozen":
+            raise HorosError(f"{rec['machine']!r} was frozen while its certificate was signed")
+        if now.get("state") != cred.get("state") or ca_config(rec_now, now, host) != cfg:
+            raise HorosError("the credential was changed while its certificate was signed: issue it again")
+        path = cert_path(certs_dir, rec, cred, host)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(info["line"] + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        after = {}
+        if host:
+            ca = {"host_not_after": info["not_after"].isoformat()}
+        else:
+            ca = {"not_after": info["not_after"].isoformat()}
+            after = {"expires": info["not_after"].date().isoformat(), "fingerprint": subject_fp,
+                     "last_rotated": datetime.datetime.fromtimestamp(clock(), datetime.timezone.utc).date().isoformat()}
+        inv.cred_edit(rec["machine"], cred["id"], after, ca=ca)
+        audit.write("cred_issue", machine=rec["machine"], cred=cred["id"], serial=serial, principals=cfg["principals"],
+                    not_after=info["not_after"].isoformat(), signer=cfg["signer"], actor=credentials.actor_view(actor),
+                    type="host" if host else "user")
+        return {"machine": rec["machine"], "cred": cred["id"], "serial": serial, "principals": cfg["principals"],
+                "not_after": info["not_after"].isoformat(), "type": "host" if host else "user", "signer": cfg["signer"]}
 
 
 def describe(rec, cred, host=False):

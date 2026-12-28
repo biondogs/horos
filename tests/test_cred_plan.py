@@ -180,6 +180,12 @@ class CR22Offline(Base):
         self.assertEqual((p["online"], p["bindable"]), (False, False))
         self.assertEqual(vault.calls, [])
 
+    def test_only_a_key_rotation_plan_describes_a_rollback(self):
+        self.setup_cred(type="staging", contact="on-request")
+        rec, cred = self.view()
+        self.assertEqual(credentials.plan(rec, cred, OP)["rollback"], credentials._ROLLBACK)
+        self.assertEqual(credentials.plan(rec, {**cred, "kind": "password"}, OP)["rollback"], credentials._NO_ROLLBACK)
+
     def test_plan_is_deterministic_apart_from_id_and_time(self):
         self.setup_cred(type="staging", contact="on-request", cred=self.cred(delivery={"mode": "file", "path": "~/.ssh/k"}))
         rec, cred = self.view()

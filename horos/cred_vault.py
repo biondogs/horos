@@ -1,21 +1,23 @@
 """Horos vault resolver and redaction core (R2-03 spec 4, 14).
 
 ``SecretBytes`` holds a resolved value in memory only; ``Resolver`` is the interface a backend implements;
-the redaction core (``Redactor`` + log filter) masks every secret a resolver has handled, in plain, base64
-and hex form, and any PEM block, from log lines and exception text. Errors carry a code and fixed text,
-never a value. ``BwResolver`` is the real backend (the Bitwarden ``bw`` CLI, plan Q1); ``BackendNotConfigured``
-is the default and fails closed on every operation. The fake backend lives in ``tests/fake_vault.py``.
+the redaction core (``Redactor`` + the log filter it installs with its first value) masks a secret in log lines and
+exception text, in plain, base64 and hex form, while the operation that uses it runs, and any PEM block from then on.
+Errors carry a code and fixed text, never a value. ``BwResolver`` is the real backend (the Bitwarden ``bw`` CLI, plan
+Q1); ``BackendNotConfigured`` is the default and fails closed on every operation. The fake backend lives in ``tests/fake_vault.py``.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import json
 import logging
 import os
 import re
 import subprocess
+import threading
 
 from . import host
 from .credentials import check_ref
@@ -33,6 +35,7 @@ _PEM_MARKER = re.compile(r"-----(?:BEGIN|END)[A-Z0-9 ]*-----")
 class VaultError(HorosError):
     """Base of the vault errors; ``code`` is the stable token, the text is fixed (never a value)."""
     code = "vault_error"
+    write_sent = False  # True: a write had been sent, so the item may hold the new value
 
     def __init__(self, text=None):
         super().__init__(text or self.code.replace("_", " "))
@@ -44,6 +47,15 @@ class VaultLocked(VaultError):
 
 class VaultUnreachable(VaultError):
     code = "vault_unreachable"
+
+
+class BwNotRun(VaultUnreachable):
+    """``bw`` did not start: nothing was sent."""
+
+
+class WriteUnconfirmed(VaultUnreachable):
+    """The write was sent; the vault did not confirm it."""
+    write_sent = True
 
 
 class ItemMissing(VaultError):
@@ -66,8 +78,9 @@ class VaultNotConfigured(VaultError):
 
 # -- SecretBytes -------------------------------------------------------------
 class SecretBytes:
-    """A secret value in memory: never printed, formatted, serialised or pickled; ``close()`` zeroes it."""
-    __slots__ = ("_buf",)
+    """A secret value in memory: never printed, formatted, serialised or pickled. ``close()`` zeroes its own buffer
+    only: the copies ``reveal()`` handed out stay in memory until Python frees them."""
+    __slots__ = ("_buf", "_release")
 
     def __init__(self, value=b""):
         if isinstance(value, str):
@@ -75,6 +88,7 @@ class SecretBytes:
         elif not isinstance(value, (bytes, bytearray, memoryview)):
             raise TypeError("SecretBytes takes bytes or str")
         object.__setattr__(self, "_buf", bytearray(value))
+        object.__setattr__(self, "_release", None)
 
     def __setattr__(self, name, value):
         raise AttributeError("SecretBytes is immutable")
@@ -90,6 +104,10 @@ class SecretBytes:
         if buf is not None:
             buf[:] = bytes(len(buf))
             object.__setattr__(self, "_buf", None)
+        release = self._release
+        if release is not None:
+            object.__setattr__(self, "_release", None)
+            release()
 
     @property
     def closed(self):
@@ -124,78 +142,114 @@ class SecretBytes:
 
 # -- redaction ---------------------------------------------------------------
 class Redactor:
-    """Masks registered secret values (plain, base64, hex) and PEM material in text."""
+    """Masks registered secret values (plain, base64, hex) and PEM material in text. The forms are counted: they are
+    dropped when the last operation using the value ends."""
 
     def __init__(self):
-        self._forms: set[str] = set()
+        self._forms: dict[str, int] = {}
+        self._lock = threading.RLock()
+        self._local = threading.local()  # .held: the forms this thread's open scope registered
+
+    @contextlib.contextmanager
+    def scope(self):
+        """One operation in this thread: what it registers stays masked until the outermost scope ends."""
+        if getattr(self._local, "held", None) is not None:
+            yield
+            return
+        held = self._local.held = []
+        try:
+            yield
+        finally:
+            self._local.held = None
+            for forms in held:
+                self._drop(forms)
 
     def register(self, value):
+        """Mask ``value`` until the open scope ends. Outside a scope: until the returned function is called."""
         raw = value.reveal() if isinstance(value, SecretBytes) else value.encode() if isinstance(value, str) else bytes(value)
         if len(raw) < MIN_MASKED_LEN:
-            return
-        forms = {raw, base64.b64encode(raw), base64.urlsafe_b64encode(raw), raw.hex().encode(), raw.hex().upper().encode()}
-        for form in forms:
-            self._forms.add(form.decode("latin-1"))
-            self._forms.add(form.rstrip(b"=").decode("latin-1"))
+            return None
+        install(self)
+        encoded = {raw, base64.b64encode(raw), base64.urlsafe_b64encode(raw), raw.hex().encode(),
+                   raw.hex().upper().encode()}
+        forms = {f.decode("latin-1") for form in encoded for f in (form, form.rstrip(b"="))
+                 if len(f) >= MIN_MASKED_LEN}
+        with self._lock:
+            for form in forms:
+                self._forms[form] = self._forms.get(form, 0) + 1
+        held = getattr(self._local, "held", None)
+        if held is None:
+            return lambda: self._drop(forms)
+        held.append(forms)
+        return None
 
-    def clear(self):
-        self._forms.clear()
+    def _drop(self, forms):
+        with self._lock:
+            for form in forms:
+                self._forms[form] -= 1
+                if not self._forms[form]:
+                    del self._forms[form]
 
     def scrub(self, text) -> str:
         text = str(text)
-        text = _PEM_BLOCK.sub(MASK, text)
-        for form in sorted(self._forms, key=len, reverse=True):
-            if form and form in text:
+        pem = "-----" in text
+        if pem:
+            text = _PEM_BLOCK.sub(MASK, text)
+        if self._forms:
+            with self._lock:
+                forms = sorted(self._forms, key=len, reverse=True)
+            for form in forms:
                 text = text.replace(form, MASK)
-        return _PEM_MARKER.sub(MASK, text)
+        return _PEM_MARKER.sub(MASK, text) if pem else text
 
 
 REDACTOR = Redactor()
 
 
 class RedactionFilter(logging.Filter):
-    """Masks the message, its arguments and the exception chain of a log record (spec 14.1)."""
+    """Masks the message, its arguments and the exception chain of a log record (spec 14.1). It sees every record of
+    the process, so it changes only what holds a secret: formatters may read ``args`` themselves."""
 
     def __init__(self, redactor=REDACTOR):
         super().__init__()
         self.redactor = redactor
 
     def filter(self, record):
-        record.msg = self.redactor.scrub(record.getMessage())
-        record.args = None
-        if record.exc_info and not record.exc_text:
-            record.exc_text = logging.Formatter().formatException(record.exc_info)
-        if record.exc_text:
-            record.exc_text = self.redactor.scrub(record.exc_text)
-        if record.stack_info:
-            record.stack_info = self.redactor.scrub(record.stack_info)
+        try:
+            text = record.getMessage()
+        except Exception:  # noqa: BLE001 - a bad format string is reported by the handler, as without this filter
+            pass
+        else:
+            clean = self.redactor.scrub(text)
+            if clean != text:
+                record.msg, record.args = clean, None
+        text = record.exc_text or (record.exc_info and logging.Formatter().formatException(record.exc_info))
+        if text and (clean := self.redactor.scrub(text)) != text:
+            record.exc_text = clean
+        if record.stack_info and (clean := self.redactor.scrub(record.stack_info)) != record.stack_info:
+            record.stack_info = clean
         return True
 
 
-_prior_factory = None
+def install(redactor):
+    """Mask every log record process-wide, at creation (a filter on one logger would miss children). Does nothing when
+    this redactor's factory is in the chain already; ``__wrapped__`` shows the one under it, also to the second copy of
+    this module that the dashboard loads."""
+    with logging._lock:  # the one lock both copies share
+        prior = factory = logging.getLogRecordFactory()
+        while factory is not None:
+            if getattr(factory, "redactor", None) is redactor:
+                return
+            factory = getattr(factory, "__wrapped__", None)
+        flt = RedactionFilter(redactor)
 
+        def masking(*args, **kwargs):
+            record = prior(*args, **kwargs)
+            flt.filter(record)
+            return record
 
-def install(redactor=REDACTOR):
-    """Mask every log record process-wide, at creation (a filter on one logger would miss children)."""
-    global _prior_factory
-    if _prior_factory is not None:
-        return
-    _prior_factory = logging.getLogRecordFactory()
-    prior, flt = _prior_factory, RedactionFilter(redactor)
-
-    def factory(*args, **kwargs):
-        record = prior(*args, **kwargs)
-        flt.filter(record)
-        return record
-
-    logging.setLogRecordFactory(factory)
-
-
-def uninstall():
-    global _prior_factory
-    if _prior_factory is not None:
-        logging.setLogRecordFactory(_prior_factory)
-        _prior_factory = None
+        masking.redactor, masking.__wrapped__ = redactor, prior
+        logging.setLogRecordFactory(masking)
 
 
 def select_meta(stdout) -> dict:
@@ -225,21 +279,24 @@ def child_env(environ=None, extra=None) -> dict:
 
 # -- resolver ----------------------------------------------------------------
 class Resolver:
-    """Spec 4 interface. Backends implement ``_get``, ``_put``, ``_exists`` and ``check``; every value passing
-    through is registered with the redactor, refs are validated, and unexpected backend failures become a
-    fixed-text ``vault_unreachable`` (the backend's own text could carry a value)."""
+    """Spec 4 interface. Backends implement ``_get``, ``_put``, ``_exists`` and ``check``; every value
+    got or put is registered with the redactor for the operation (its ``redactor.scope()``; outside one, a got value
+    until it is closed and a put value until the call returns), refs are validated, and unexpected backend failures
+    become a fixed-text ``vault_unreachable`` (the backend's own text could carry a value)."""
 
     def __init__(self, redactor=REDACTOR):
         self.redactor = redactor
 
     def get(self, ref) -> SecretBytes:
         value = self._call(self._get, check_ref(ref))
-        self.redactor.register(value)
+        object.__setattr__(value, "_release", self.redactor.register(value))
         return value
 
     def put_new_version(self, ref, value: SecretBytes) -> dict:
-        self.redactor.register(value)
-        return self._call(self._put, check_ref(ref), value)
+        """Write ``value`` to the item. It replaces the stored one: Horos keeps no older version and promises none."""
+        with self.redactor.scope():
+            self.redactor.register(value)
+            return self._call(self._put, check_ref(ref), value)
 
     def exists(self, ref) -> bool:
         return self._call(self._exists, check_ref(ref))
@@ -324,8 +381,10 @@ class BwResolver(Resolver):
         try:
             p = subprocess.run([self.bw, *args, "--nointeraction"], input=stdin, capture_output=True,
                                env=child_env(environ, extra), timeout=BW_TIMEOUT, check=False)
-        except (OSError, subprocess.SubprocessError):
-            raise VaultUnreachable("bw could not be run") from None
+        except OSError:
+            raise BwNotRun("bw could not be run") from None
+        except subprocess.SubprocessError:
+            raise VaultUnreachable("bw did not answer") from None
         return p.returncode, p.stdout, p.stderr
 
     def check(self):
@@ -388,7 +447,7 @@ class BwResolver(Resolver):
         return True
 
     def _put(self, ref, value):
-        """Spec 6.4 step 3: a new version of the item (``bw edit item``), or the item itself (``bw create item``)."""
+        """Spec 6.4 step 3: ``bw edit item`` replaces the field in place, ``bw create item`` makes a missing item."""
         name, field = self._split(ref)
         secret = value.reveal().decode()
         try:
@@ -403,10 +462,16 @@ class BwResolver(Resolver):
         else:
             item.setdefault("login", {})["password"] = secret
         body = base64.b64encode(json.dumps(item).encode())
-        rc, out, _err = self._run([verb, "item", *args], stdin=body)
-        if rc != 0:
-            raise VaultUnreachable("vault write failed")
-        return select_meta(out)
+        del secret, item  # only the request is needed while bw runs
+        try:
+            rc, out, _err = self._run([verb, "item", *args], stdin=body)
+            if rc == 0:
+                return select_meta(out)
+        except BwNotRun:
+            raise
+        except VaultError:  # no answer in time, or one that cannot be read
+            pass
+        raise WriteUnconfirmed("vault write failed")
 
 
 def from_settings(settings) -> Resolver:

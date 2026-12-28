@@ -146,13 +146,12 @@ def generate(comment, *, run=subprocess.run, tmp_root=None) -> NewKey:
             raise KeyFailure("keygen_failed")
         private = _read_private(path)
         public = Path(path + ".pub").read_text().strip()
-        fp = fingerprint(public)
+        return NewKey(private, public, fingerprint(public), _remove_dir(d))
     except BaseException:
         if private is not None:
             private.close()
         _remove_dir(d)
         raise
-    return NewKey(private, public, fp, _remove_dir(d))
 
 
 def public_of(path, *, run=subprocess.run):

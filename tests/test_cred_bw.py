@@ -9,10 +9,12 @@ import json
 import logging
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -54,6 +56,7 @@ class Base(unittest.TestCase):
         self.environ = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.dir), "BW_SESSION": self.session,
                         "OTHER_SECRET": canary()}
         self.redactor = Redactor()
+        self.addCleanup(logging.setLogRecordFactory, logging.getLogRecordFactory())
         self.table({})
 
     def table(self, rows):
@@ -162,6 +165,32 @@ class CR15Writes(Base):
             self.resolver().put_new_version("horos/k", SecretBytes(c))
         assert_no_secret(self, c, str(cm.exception), repr(cm.exception))
 
+    def test_a_failed_write_says_whether_it_was_sent(self):
+        from horos.cred_vault import SecretBytes
+        self.table({"status": status(), "get item horos/k": {"rc": 1, "err": "Not found."}, "create item": {"rc": 1}})
+        real = subprocess.run
+
+        def bw(create):
+            def run(argv, **kw):
+                return create(argv) if "create" in argv else real(argv, **kw)
+            return mock.patch.object(cred_vault.subprocess, "run", run)
+
+        def raises(exc):
+            def create(argv):
+                raise exc
+            return create
+
+        for create, sent in ((lambda argv: subprocess.CompletedProcess(argv, 1, b"", b""), True),
+                             (lambda argv: subprocess.CompletedProcess(argv, 0, b"not json", b""), True),
+                             (raises(subprocess.TimeoutExpired("bw", 60)), True), (raises(FileNotFoundError("bw")), False)):
+            with bw(create), self.assertRaises(VaultUnreachable) as cm:
+                self.resolver().put_new_version("horos/k", SecretBytes(canary()))
+            self.assertIs(cm.exception.write_sent, sent)
+        self.table({"status": status("locked")})
+        with self.assertRaises(VaultError) as cm:
+            self.resolver().put_new_version("horos/k", SecretBytes(canary()))
+        self.assertIs(cm.exception.write_sent, False)
+
 
 class CR16Errors(Base):
     def test_locked_stops_before_any_item_call(self):
@@ -228,8 +257,6 @@ class CR17Canary(Base):
         root.addHandler(h)
         root.setLevel(logging.DEBUG)
         self.addCleanup(lambda: (root.removeHandler(h), root.setLevel(old)))
-        cred_vault.install(self.redactor)
-        self.addCleanup(cred_vault.uninstall)
         self.table({"status": status(), "get item horos/k": self.item(c),
                     "get item horos/bad": {"rc": 1, "err": f"oops {c}"}})
         r = self.resolver()

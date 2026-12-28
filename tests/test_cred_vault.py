@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 import unittest
 from pathlib import Path
@@ -45,8 +46,8 @@ class Base(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.redactor = Redactor()
-        cred_vault.install(self.redactor)
-        self.addCleanup(cred_vault.uninstall)
+        self.factory = logging.getLogRecordFactory()
+        self.addCleanup(logging.setLogRecordFactory, self.factory)
 
     def tree_bytes(self):
         return [p.read_bytes() for p in self.home.rglob("*") if p.is_file()]
@@ -244,18 +245,76 @@ class CR18Filter(Base):
         assert_no_secret(self, c, handler_out, "\n".join(cap.output))
         self.assertIn("ValueError", handler_out)
 
-    def test_filter_works_standalone_and_uninstalls(self):
+    def test_a_record_without_a_secret_is_left_as_it_was(self):
+        self.redactor.register(canary())
+        args = ("127.0.0.1:1", "GET", "/", "1.1", 200)
+        try:
+            raise ValueError("plain")
+        except ValueError:
+            info = sys.exc_info()
+        rec = logging.getLogRecordFactory()("x", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d', args, info,
+                                            None, "stack")
+        self.assertEqual((rec.msg, rec.args), ('%s - "%s %s HTTP/%s" %d', args))
+        self.assertEqual((rec.exc_info, rec.exc_text, rec.stack_info), (info, None, "stack"))
+
+    def test_a_bad_format_string_does_not_raise_in_the_caller(self):
+        self.redactor.register(canary())
+        rec = logging.getLogRecordFactory()("x", logging.INFO, __file__, 1, "%d of %d", ("one",), None)
+        self.assertEqual((rec.msg, rec.args), ("%d of %d", ("one",)))
+
+    def test_filter_works_standalone(self):
         c = canary()
         self.redactor.register(c)
         rec = logging.LogRecord("x", logging.INFO, __file__, 1, "v=%s", (c,), None)
         cred_vault.RedactionFilter(self.redactor).filter(rec)
         assert_no_secret(self, c, rec.getMessage())
-        cred_vault.uninstall()
+        logging.setLogRecordFactory(self.factory)
         rec = logging.getLogRecordFactory()("x", logging.INFO, __file__, 1, "v=%s", (c,), None)
         self.assertIn(c, rec.getMessage())
 
+    def test_a_value_stays_masked_until_its_operation_ends_then_no_form_is_left(self):
+        c = canary()
+        v = FakeVault({"horos/k": c.encode()}, redactor=self.redactor)
+        with self.assertRaises(RuntimeError), self.redactor.scope():
+            with self.redactor.scope():  # a nested operation belongs to the outer one
+                v.get("horos/k").close()
+            try:
+                raise RuntimeError(c)
+            except RuntimeError:
+                assert_no_secret(self, c, *(self.redactor.scrub(f) for f in forms(c)))
+                raise
+        self.assertEqual(self.redactor._forms, {})
+
+    def test_two_operations_with_the_same_value_stay_masked_until_both_end(self):
+        c = canary()
+        v = FakeVault({"horos/k": c.encode()}, redactor=self.redactor)
+        holds, end = threading.Event(), threading.Event()
+
+        def other():
+            with self.redactor.scope(), v.get("horos/k"):
+                holds.set()
+                end.wait(30)
+
+        t = threading.Thread(target=other)
+        with self.redactor.scope(), v.get("horos/k"):
+            t.start()
+            self.assertTrue(holds.wait(30))
+        assert_no_secret(self, c, *(self.redactor.scrub(f) for f in forms(c)))
+        end.set()
+        t.join(30)
+        self.assertEqual(self.redactor._forms, {})
+
+    def test_outside_an_operation_a_value_is_masked_until_closed_and_a_write_until_it_returns(self):
+        c, new = canary(), canary()
+        v = FakeVault({"horos/k": c.encode()}, redactor=self.redactor)
+        with v.get("horos/k"):
+            v.put_new_version("horos/k", SecretBytes(new))
+            self.assertEqual(self.redactor.scrub(f"{c} {new}"), f"<redacted> {new}")
+        self.assertEqual(self.redactor._forms, {})
+
     def test_short_values_are_not_registered(self):
         self.redactor.register("ab")
+        self.redactor.register("ab==")  # nor is what is left of a longer one without its padding
         self.assertEqual(self.redactor.scrub("ab cab"), "ab cab")
 
 

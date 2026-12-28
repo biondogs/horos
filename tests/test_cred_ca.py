@@ -27,7 +27,7 @@ import horos  # noqa: E402
 from horos import cli, cred_ca, credentials  # noqa: E402
 from horos.console import Audit  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
-from tests.fake_vault import FakeVault, assert_no_secret, canary  # noqa: E402
+from tests.fake_vault import FakeVault, assert_no_secret, canary, forms  # noqa: E402
 from tests.test_cred_model import Base as ModelBase  # noqa: E402
 from tests.test_cred_routes import CredEnv, assert_no_secret_shape  # noqa: E402
 from tests.test_sdk_cli import hw, terminal  # noqa: E402
@@ -661,6 +661,32 @@ class CR73HostCerts(CA):
         self.add("h-long", host_certs=True, host_validity="400d")
         with self.assertRaises(HorosError):
             self.issue("h-long", host=True)
+
+
+class KeyLifetime(CA):
+    """The CA key, in any form, is masked while an issue runs and gone when it ends."""
+
+    def test_no_form_of_the_ca_key_remains_after_an_issue_that_succeeds_or_fails(self):
+        self.add()
+        during, real = [], cred_ca.inspect_cert
+
+        def inspect(text, proc):  # runs after the key was closed: the operation is not over yet
+            during.append(set(forms(CA_PEM)) <= set(self.vault.redactor._forms))
+            return real(text, proc)
+
+        with mock.patch.object(cred_ca, "inspect_cert", inspect):
+            self.issue()
+        self.assertEqual(during, [True])
+        self.assertFalse(set(forms(CA_PEM)) & set(self.vault.redactor._forms))
+        self.vault.items[CA_REF] = b"not a key"
+        with self.assertRaises(HorosError):
+            self.issue()
+        self.assertFalse(set(forms("not a key")) & set(self.vault.redactor._forms))
+
+    def test_no_form_of_the_ca_key_remains_after_its_public_line_was_read(self):
+        self.add()
+        cred_ca.ca_public_line(self.view()[1], self.vault)
+        self.assertFalse(set(forms(CA_PEM)) & set(self.vault.redactor._forms))
 
 
 class CR74Canary(CA):

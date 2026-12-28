@@ -165,8 +165,7 @@ class LiveVaultwarden(unittest.TestCase):
         root.addHandler(h)
         root.setLevel(logging.DEBUG)
         self.addCleanup(lambda: (root.removeHandler(h), root.setLevel(old)))
-        cred_vault.install(self.redactor)
-        self.addCleanup(cred_vault.uninstall)
+        self.addCleanup(logging.setLogRecordFactory, logging.getLogRecordFactory())
 
     def resolver(self, server=None):
         return BwResolver("vaultwarden", server=server or self.url, bw=str(self.bw), environ=self.environ,

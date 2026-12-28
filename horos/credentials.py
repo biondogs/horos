@@ -139,7 +139,7 @@ def credential_problems(cred, owner_id=None):
             problems.append("rotation.warn_days must be an int >= 0")
         elif interval is not None and warn >= interval:
             problems.append("rotation.warn_days must be below interval_days")
-        grace = rot.get("grace_days")
+        grace = rot.get("grace_days")  # accepted in stored records; it has no effect
         if grace is not None and (not isinstance(grace, int) or isinstance(grace, bool) or grace < 0):
             problems.append("rotation.grace_days must be an int >= 0")
         if "auto" in rot and (not isinstance(rot["auto"], bool) or (kind != "ssh-cert" and rot["auto"])):
@@ -214,17 +214,24 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GATED_LEVELS = ("production", "restricted")  # spec 6.3: typed machine id and a green preflight
 _REMOTE_STEPS = (
     "revalidate gates, plan revision and preflight; write the fsynced cred_apply_start line",
-    "snapshot the remote authorized_keys (sha256 and bytes held in memory for rollback)",
-    "create the new key and store it in the vault first (new item version; the old version stays)",
+    "record the sha256 of the remote authorized_keys (the machine's helper saves the file before each change to it)",
+    "create the new key and store it in the vault first (replaces the item's value in place; Horos keeps no older one)",
     "add the new public key to the remote authorized_keys with marker horos:{id}:{plan_id}",
     "verify the new key logs in on a fresh connection that uses only it",
-    "install the new private key at {delivery} (atomic, 0600) and update the record",
+    "install the new private key at {delivery} (atomic, 0600), keep the old one only as {delivery}.horos-prev, "
+    "and update the record",
     "verify again through the normal alias path",
     "revoke the old public key (Horos-marked lines carrying the old fingerprint); verify old rejected, new accepted",
-    "write cred_end; set state active",
+    "overwrite and unlink {delivery}.horos-prev; set state active; write cred_end",
 )
-_ROLLBACK = ("restore the authorized_keys snapshot on every touched machine; the old key stays valid until step 8 "
-             "and the vault keeps the previous item version for rotation.grace_days")
+_ROLLBACK = ("up to step 7: restore authorized_keys on every touched machine and the old private key at the delivery path; "
+             "the old key stays valid until step 8. The vault is not rolled back: from step 3 on its item holds the new "
+             "key, which no machine accepts after a rollback")
+_NO_ROLLBACK = "none: Horos changes nothing on the machine for this kind of credential"
+VAULT_UNUSED = ("the vault item holds the new key, which no machine accepts; the key in use is the old one at the delivery "
+                "path, and the next rotation replaces the vault item")
+VAULT_UNCONFIRMED = ("the vault did not confirm step 3, so its item may hold the new key, which no machine accepts; the key "
+                     "in use is the old one at the delivery path, and the next rotation replaces the vault item")
 
 
 def actor_view(actor):
@@ -322,7 +329,8 @@ def plan(rec, cred, actor, *, others=(), vault=None, preflight=None, clock=time.
             "cred": cred["id"], "kind": cred.get("kind"), "level": rec.get("level"), "actor": actor_view(actor),
             "online": online, "verified": online, "findings": findings, **facts,
             "bindable": actor.get("kind") == "operator", "old_fp": cred.get("fingerprint"),
-            "steps": _steps(rec["machine"], cred, plan_id), "rollback": _ROLLBACK,
+            "steps": _steps(rec["machine"], cred, plan_id),
+            "rollback": _ROLLBACK if cred.get("kind") == "ssh-key" else _NO_ROLLBACK,
             "gates": gates(rec, cred, actor, others=others), "revision": revision(rec, cred),
             "created_at": now, "expires_at": now + PLAN_TTL_S}
 
@@ -506,6 +514,7 @@ class _Run:
         self.remotes, self.users, self.pre = {}, {}, {}
         self.sha0, self.sha1, self.added, self.done4 = {}, {}, [], set()
         self.installed, self.mutex, self.ended = False, False, False
+        self.vault_note = None  # what a rollback leaves in the vault item
         self.t0 = env.clock()
         self.before = self.after = None
 
@@ -619,15 +628,18 @@ class _Run:
         return None
 
     def private(self):
-        """The new private key: the generated one, or (resume) the vault's new version, checked by fingerprint."""
+        """The new private key: the generated one, or (resume) the vault item's value, checked by fingerprint."""
         if self.key is not None:
             return self.key.private
         if self.secret is None:
             secret = self.env.vault.get(self.cred["vault_ref"])
-            with self.env.agent_key(secret) as ak:
-                if ak.fingerprint != self.new_fp:
-                    secret.close()
-                    raise StepFailed("vault_mismatch")
+            try:
+                with self.env.agent_key(secret) as ak:
+                    if ak.fingerprint != self.new_fp:
+                        raise StepFailed("vault_mismatch")
+            except BaseException:
+                secret.close()
+                raise
             self.secret = secret
         return self.secret
 
@@ -642,7 +654,13 @@ class _Run:
         self.sha0[machine] = sha
 
     def s3(self, machine):
-        self.env.vault.put_new_version(self.cred["vault_ref"], self.private())
+        try:
+            self.env.vault.put_new_version(self.cred["vault_ref"], self.private())
+        except Exception as exc:
+            if getattr(exc, "write_sent", False):
+                self.vault_note = VAULT_UNCONFIRMED
+            raise
+        self.vault_note = VAULT_UNUSED
 
     def s4(self, machine):
         self.before = self.sha0[machine]
@@ -793,7 +811,7 @@ class _Run:
     def settle(self, failure):
         """Map a failed step to the spec 8.4 matrix -> (outcome, state)."""
         n, _machine, code = failure
-        if n <= 3:  # nothing changed remotely; the vault keeps both versions
+        if n <= 3:  # no machine was changed
             return "rolled_back", "active"
         if n <= 7:
             return ("rolled_back", "active") if self.roll_back(code) else ("failed", "failed:rollback")
@@ -802,15 +820,18 @@ class _Run:
         return "failed", "failed:finish"
 
     def close(self):
-        for s in (self.key.private if self.key else None, self.secret):
+        """The session is over: close the private key and drop it."""
+        for s in (self.key, self.secret):
             if s is not None:
                 s.close()
+        self.key = self.secret = None
 
     def result(self, outcome, state, failure=None):
         return {"outcome": outcome, "state": state, "plan_id": self.plan_id, "machine": self.owner,
                 "cred": self.cid, "machines": [m["machine"] for m in self.machines], "old_fp": self.old_fp,
                 "new_fp": self.new_fp, "failed_step": failure[0] if failure else None,
-                "error": failure[2] if failure else None}
+                "error": failure[2] if failure else None,
+                "vault_note": self.vault_note if outcome == "rolled_back" else None}
 
     def drive(self, first):
         """Run the loop, settle a failure by the matrix, always end. An interrupt (KeyboardInterrupt, SystemExit)
@@ -844,8 +865,9 @@ def _admit(run, plan, others, confirm_id, gate_cred):
 
 def apply(rec, cred, actor, plan, env, *, others=(), confirm_id=None, confirm="page"):
     """Spec 6.4: the nine steps, all-or-nothing across ``also_on`` (8.7). Raises ApplyRefused before any change;
-    otherwise returns ``{outcome: rotated|rolled_back|failed, state, ...}`` with exactly one cred_end written."""
-    with _cred_lock(env.locks_dir, rec["id"], cred["id"]):
+    otherwise returns ``{outcome: rotated|rolled_back|failed, state, ...}`` with exactly one cred_end written.
+    ``vault_note`` says so when a rollback left the new, unused key in the vault item, or may have."""
+    with env.vault.redactor.scope(), _cred_lock(env.locks_dir, rec["id"], cred["id"]):
         run = _Run(env, rec, cred, actor, plan["plan_id"], [rec, *others], "apply", confirm)
         if plan.get("machine") != rec["machine"] or plan.get("cred") != cred["id"] \
                 or plan.get("machines") != [m["machine"] for m in run.machines]:
@@ -859,8 +881,8 @@ def apply(rec, cred, actor, plan, env, *, others=(), confirm_id=None, confirm="p
             run.key = env.keygen(run.marker)
         except HorosError:
             run.refuse("keygen_failed")
-        run.new_fp = run.key.fingerprint
         try:
+            run.new_fp = run.key.fingerprint
             run.start(("active",))
             return run.drive(1)
         finally:
@@ -877,7 +899,7 @@ def recover(rec, cred, actor, env, mode, *, others=(), confirm_id=None, confirm=
         state = trail["state"]
     if state not in ("rotating", *FAILED_STATES):
         raise ApplyRefused("not_interrupted")
-    with _cred_lock(env.locks_dir, rec["id"], cred["id"]):
+    with env.vault.redactor.scope(), _cred_lock(env.locks_dir, rec["id"], cred["id"]):
         if trail is None:
             raise ApplyRefused("no_trail")
         by_name = {m["machine"]: m for m in [rec, *others]}
@@ -896,6 +918,8 @@ def recover(rec, cred, actor, env, mode, *, others=(), confirm_id=None, confirm=
             if not all((n, m) in ok for m in (names if n in PER_MACHINE_STEPS else [run.owner])):
                 break
             last = n
+        if last >= 2:  # a trail that stops before step 3 passed does not tell whether the write was sent
+            run.vault_note = VAULT_UNUSED if last >= 3 else VAULT_UNCONFIRMED
         for s in trail["steps"]:
             m, after = s.get("machine"), s.get("remote_sha256_after")
             if s.get("step") == 2 and s.get("ok"):
@@ -920,7 +944,7 @@ def recover(rec, cred, actor, env, mode, *, others=(), confirm_id=None, confirm=
             if state == "failed:rollback":
                 run.refuse("rollback_failed")
             if last < 3:
-                run.refuse("restart")  # nothing changed and the key was never stored: roll back, plan again
+                run.refuse("restart")  # no machine changed, no proof that the key was stored: roll back, plan again
             for m in names:
                 want = run.sha1.get(m, run.sha0.get(m)) if m not in revoked else current[m]["sha256"]
                 if current[m]["sha256"] != want:
