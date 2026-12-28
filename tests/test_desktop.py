@@ -787,6 +787,19 @@ class DesktopConfirmPlacement(unittest.TestCase):
         self.assertTrue(probe("creds", "creds")["creds"]["rotatePlaced"])
 
 
+class DesktopMessageLine(unittest.TestCase):
+    """The message line sits under the toolbar. An error is brought into view: a click whose confirm has gone leaves
+    nothing else on screen to say how it ended. A form that repeats the refusal ends with its own line in view. The fake
+    DOM has no layout, so 'in view' is the recorded scrollIntoView call."""
+
+    def test_an_error_is_brought_into_view_and_a_result_that_went_well_moves_nothing(self):
+        self.assertTrue(probe("target-changed", "agent")["agent"]["msg_in_view"])   # a refused install
+        self.assertFalse(probe("ok", "agent")["agent"]["msg_in_view"])              # an install that went through
+
+    def test_a_form_that_repeats_a_refusal_ends_with_its_own_line_in_view(self):
+        self.assertTrue(probe("parity", "bound")["bound"]["bind"]["unseen"]["line_last_in_view"])
+
+
 class DesktopTeams(unittest.TestCase):
     """R2-04 T1 page side: the Teams panel. It is closed on load behind a toolbar button that carries the team count; open,
     it lists each team and adds, edits (in a row under the team) and removes (after a confirm) through GET /teams,
@@ -1087,7 +1100,8 @@ class DesktopAliasPicker(unittest.TestCase):
     def test_cancelling_the_install_keeps_the_alias_that_was_written_and_reports_it(self):
         i = probe("parity", "alias-install-cancel")["alias"]
         self.assertEqual((i["sent"], i["form_left"]), ([], True))               # no install, and no later PATCH
-        self.assertEqual((i["console"], i["msg"]["kind"]), ("box-b", "info"))   # the list shows the stored alias; a line says so
+        self.assertEqual((i["console"], i["msg"]["kind"]), ("box-b", "info"))   # the list shows the stored alias; a line says so,
+        self.assertTrue(i["msg_in_view"])                                       # where it is seen: something was saved
 
 
 class DesktopCredentialForms(unittest.TestCase):

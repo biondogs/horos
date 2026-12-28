@@ -443,8 +443,12 @@ const press = (k) => {
     const rowOf = (id) => findAll(mount, "tr").filter((r) => r.attrs["data-entity"] === id)[0] || null;
     const chev = (id) => findAllId(mount, "horos-expand").filter((b) => b.attrs["data-entity"] === id)[0] || null;
     const tap = async (c) => { if (c) click(c); await settle(); };
-    const shot = (extra) => Object.assign({ calls: calls.slice(seen).map((c) => c.method + " " + c.url), bodies: calls.slice(seen).map((c) => c.body),
-      msg: (find(mount, "horos-msg") || { textContent: null }).textContent }, extra || {});
+    // msg_in_view: the message line was scrolled into view (the fake DOM has no layout: 'in view' is that recorded call)
+    const shot = (extra) => {
+      const m = find(mount, "horos-msg");
+      return Object.assign({ calls: calls.slice(seen).map((c) => c.method + " " + c.url), bodies: calls.slice(seen).map((c) => c.body), msg: m ? m.textContent : null,
+        msg_in_view: !!m && scrolls.some((s) => s.el === m.parentNode && s.opts && s.opts.block === "nearest") }, extra || {});
+    };
     await tap(chev("box-a"));
     if (step === "retire-connected" || step === "retire") {
       await tap(find(mount, "horos-retire"));
@@ -935,7 +939,9 @@ const press = (k) => {
     find(form(), "horos-f-contact").value = "connected"; find(form(), "horos-f-notes").value = "typed with the install";
     const before = await P.submit(form()), box = find(mount, "horos-agent-install"), from = calls.length;
     await P.tap(find(mount, step === "alias-install-cancel" ? "horos-agent-install-cancel" : "horos-agent-install-ok"));
+    const said = find(mount, "horos-msg");
     alias = { before, confirm_text: box ? box.textContent : null, sent: P.sent(from), msg: P.msg(), refused: REFUSED.alias, form_left: !!form(),
+              msg_in_view: !!said && scrolls.some((s) => s.el === said.parentNode && s.opts && s.opts.block === "nearest"),
               console: (find(P.row("box-a"), "horos-console-ssh") || { attrs: {} }).attrs["data-alias"] || null };
   }
   let credForms = null;
@@ -1044,7 +1050,8 @@ const press = (k) => {
       const was = page();
       bind.refused = Object.assign({ sent: await P.submit(form()), kept: typed().value, same: page() === was }, refusal("horos-bind-refused", form));
       typed().value = "outsider";                                                       // a profile that cannot see this machine
-      bind.unseen = Object.assign({ sent: await P.submit(form()), same: page() === was }, refusal("horos-bind-refused", form));
+      bind.unseen = Object.assign({ sent: await P.submit(form()), same: page() === was }, refusal("horos-bind-refused", form),
+        { line_last_in_view: scrolls.length > 0 && scrolls[scrolls.length - 1].el === find(mount, "horos-bind-refused") });
       typed().value = "";
       tick("coder", true); down = true;
       bind.failed = Object.assign({ sent: (await P.submit(form())).length, kept: picker().ticks.filter((t) => t[1] && !t[2]).map((t) => t[0]), same: page() === was }, refusal("horos-bind-refused", form));

@@ -252,17 +252,19 @@ function dialPluginSocket(WS, loc, ticket) {
 function makePane(ent, sid, full) {
   const short = sid.slice(0, 8)
   const c = { pane: st('div', S.term + (full ? ';flex:1 1 auto;min-height:0' : ''), null, { class: 'horos-term', role: 'tabpanel', 'data-testid': 'horos-term', 'data-session': sid }) }
-  const label = el('span', { title: sid }, 'Terminal: ' + ent.machine + ' \u2014 session ' + short + ' \u2014 ')
+  // The title and its status wrap beside the buttons, which keep their row at the trailing edge. Where the pane is too narrow
+  // for both (a phone; a refusal's sentence in a narrow dock) the buttons go under the text.
+  const label = st('span', 'flex:1 1 6rem;min-width:0', 'Terminal: ' + ent.machine + ' \u2014 session ' + short + ' \u2014 ', { title: sid })
   c.status = el('span', { 'data-testid': 'horos-status' }, 'connecting\u2026')
   label.appendChild(c.status)
   c.closeBtn = st('button', S.btnGhost, 'Close', { type: 'button', 'data-testid': 'horos-term-close', 'aria-label': 'Close console ' + ent.machine + ' session ' + short })
-  const btns = st('div', S.actions)
+  const btns = st('div', S.actions + ';flex:0 0 auto;margin-left:auto')
   if (!full) {
     c.popBtn = st('button', S.btnGhost, 'Pop out', { type: 'button', 'data-testid': 'horos-term-popout', 'aria-label': 'Pop out console ' + ent.machine + ' session ' + short + ' to a new tab' })
     btns.appendChild(c.popBtn)
   }
   btns.appendChild(c.closeBtn)
-  const tb = st('div', S.termBar + ';display:flex;align-items:center;justify-content:space-between;gap:12px')
+  const tb = st('div', S.termBar + ';display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px')
   tb.appendChild(label); tb.appendChild(btns)
   c.out = st('pre', full ? S.termFullOut : S.termOut, null, { 'data-testid': 'horos-out', tabindex: '0', 'aria-label': 'Terminal output for ' + ent.machine + ' session ' + short + '; type here to send input' })
   c.pane.appendChild(tb); c.pane.appendChild(c.out)
@@ -728,7 +730,13 @@ async function start(list, dock, g, ctx) {
   toolbar.appendChild(addBtn); toolbar.appendChild(refreshBtn); toolbar.appendChild(teamsBtn)
   search.addEventListener('input', () => { state.q = search.value || ''; renderTable() })
 
-  function say(kind, text) { state.msg = text ? { kind: kind, text: text } : null; renderMsg() }
+  // The message line sits under the toolbar, so an error is brought into view: a click whose confirm has gone leaves nothing
+  // else on screen to say how it ended. A form that repeats the refusal brings its own line back into view (refuse).
+  function say(kind, text) {
+    state.msg = text ? { kind: kind, text: text } : null
+    renderMsg()
+    if (kind === 'error') msgBox.scrollIntoView({ block: 'nearest' })
+  }
   function renderMsg() {
     msgBox.textContent = ''
     if (state.msg) msgBox.appendChild(st('p', S.notice, state.msg.text, { role: 'status', 'data-testid': 'horos-msg', 'data-kind': state.msg.kind }))
@@ -1160,7 +1168,11 @@ async function start(list, dock, g, ctx) {
       }
       const t = await agentTarget(ent)
       if (!t.destination) { await stop('error', 'Agent install not started: ' + t.why); return }
-      if (state.selected !== ent.id || !await agentInstallConfirm(ent, t)) { if (kept) await stop('info', 'Agent install cancelled'); return }
+      if (state.selected !== ent.id || !await agentInstallConfirm(ent, t)) {
+        // not an error, and still to be seen: the alias was saved although nothing was installed
+        if (kept) { await stop('info', 'Agent install cancelled'); msgBox.scrollIntoView({ block: 'nearest' }) }
+        return
+      }
       say('info', 'Installing agent on ' + ent.machine + '\u2026')
       const r = await call('POST', path + '/agent/install', confirmed(t))
       if (!r.ok) { await stop('error', 'Agent install failed: ' + agentReason(r)); return }
@@ -1922,7 +1934,7 @@ async function start(list, dock, g, ctx) {
   // A refusal is said in the message line, as everything on this page is, and repeated in the open form or confirm: a team
   // far down the list is not next to that line.
   function refusedLine(testid) { return st('p', 'display:none', null, { 'data-testid': testid }) } // R2-04 P1: the details' forms have one too
-  function refuse(line, text) { say('error', text); line.textContent = text; line.setAttribute('style', S.refused) }
+  function refuse(line, text) { say('error', text); line.textContent = text; line.setAttribute('style', S.refused); line.scrollIntoView({ block: 'nearest' }) }
 
   // one cell of names as chips; mark(name) adds a note in words (a board that no machine is on)
   function chipCell(list, mark) {
