@@ -4,6 +4,8 @@ Inventory, levels, restricted rules, migrate-contact and import run here; health
 and MCP/skill in core_mcp.py. The suite owns its machines (e2e-* names), runs them in one order, and the last check
 retires them and proves the inventory, plugin-data files, ssh config and remote home are back to the start.
 """
+import json
+
 from e2e import core_health, core_mcp
 from e2e.core_support import BOARD, DATA_DIR, DOWN, INVENTORY, NEVER, NEVER_ALIAS, REMOTE, RESTRICTED, SENTINEL, Core, ev
 from e2e.lib import HOME, PLUGIN_DIR, PYTHON
@@ -186,8 +188,13 @@ def cleanup(k):
     now = k.snapshot()
     assert now["inventory"] == k.base["inventory"], "inventory differs:\n%s\nvs\n%s" % (now["inventory"], k.base["inventory"])
     assert now["remote_home"] == k.base["remote_home"], "remote home changed: %s -> %s" % (k.base["remote_home"], now["remote_home"])
-    created = {"inventory.yaml", "inventory.yaml.lock", "health.json", "health.json.lock"}  # the plugin's own first-write files
+    created = {"inventory.yaml", "inventory.yaml.lock", "health.json", "health.json.lock",  # the plugin's own first-write files
+               "console-audit.jsonl"}
     assert not set(now["data_files"]) - set(k.base["data_files"]) - created, now["data_files"]
+    audited = [json.loads(line) for line in k.root("cat", DATA_DIR + "/console-audit.jsonl").splitlines()]
+    refused = {line["tool"] for line in audited}
+    assert {line["event"] for line in audited} == {"operator_only"}, audited
+    assert refused == {"hw_add", "hw_lock", "hw_type", "hw_board", "hw_retire", "hw_contact", "hw_watch"}, refused
     health = k.root("sh", "-c", "cat %s/health.json 2>/dev/null || echo {}" % DATA_DIR)
     assert not [m for m in (SENTINEL, REMOTE, DOWN, NEVER, RESTRICTED) if '"%s"' % m in health], "health.json keeps %s" % health[:200]
     assert k.c.exec(["test", "!", "-e", "/usr/local/bin/ssh"])[0] == 0, "ssh wrapper left behind"
