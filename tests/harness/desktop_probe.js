@@ -15,6 +15,13 @@
 //        steps "reconnect" (a dropped socket schedules its retry through ctx.setTimeout; closing the pane cancels it)
 //        and "dispose" (running the ctx.onDispose callbacks closes every open pane's socket)
 //        | agent-fail (the agent/install POST answers 500 needs_a_login_shell)
+//        | target-unresolved (GET agent/status answers 409 destination_unresolved) | target-changed (the ssh config is edited
+//          after the first status read: the digest that read gave is refused with destination_changed, later reads give the new one)
+//        | retire-helper (box-a is not connected and its record still has a helper, as a failed install leaves one)
+//        | policy-dev (a connected dev machine: its level leaves agents what their policy allows)
+//        | creds-rolled-back / creds-changed (the apply route answers a rolled-back rotation with its vault note / destination_changed)
+//        steps "retire" (Retire on a machine that is not connected) and "refused-socket" (the server closes a console's socket
+//        with 4403 destination_changed) and "alias-install-cancel" (an alias picked in the Save that enters connected, then Cancel)
 //        | decom (the machine is already connected; leaving connected drives the decommission confirm)
 //        | retire-connected (a connected machine's Retire confirm is the decommission confirm)
 //        | policy (a connected machine; expanding its row GETs /agent/policy and renders the editor)
@@ -52,6 +59,7 @@
 "use strict";
 const fs = require("fs");
 const vm = require("vm");
+const crypto = require("crypto");
 const [file, mode = "ok", step = "confirm"] = process.argv.slice(2);
 const doc = { activeElement: null, listeners: {}, addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); },
   removeEventListener(t, f) { this.listeners[t] = (this.listeners[t] || []).filter((x) => x !== f); } }, scrolls = [];
@@ -129,9 +137,11 @@ const press = (k) => {
   rootEl = mount;
   const NOW = 1700000600;   // the page's clock (Date.now), so a sample's age is exact
   class Clock extends Date { static now() { return NOW * 1000; } }
-  const entity = { id: "box-a", machine: "box-a", board: "b", type: "staging", lock: "none", contact: "on-request", buttons: [{ kind: "ssh", alias: "box-a", enabled: true }] };
+  const entity = { id: "box-a", machine: "box-a", board: "b", type: "staging", agent_actions: "observe", lock: "none", contact: "on-request", ssh_alias: "box-a",
+    buttons: [{ kind: "ssh", alias: "box-a", enabled: true }] };
   const connected = Object.assign({}, entity, { contact: "connected" });
-  const restricted = Object.assign({}, entity, { type: "restricted", buttons: [], console_mode: "disabled" });
+  const connectedDev = Object.assign({}, connected, { type: "dev", agent_actions: "propose" });
+  const restricted = Object.assign({}, entity, { type: "restricted", agent_actions: "none", buttons: [], console_mode: "disabled" });
   const operate = { preset: "operate", groups: { stats: true, fs_read: true, fs_write: true, exec: true, script: true, proc: true, pty: false, sudo: false },
     paths: { read: ["/"], write: ["~", "/tmp", "/var/tmp"], deny: ["~/.ssh", "~/.horos", "~/.gnupg"] },
     limits: { exec_timeout_s: 600, max_output_bytes: 1048576, max_procs: 8, max_pty_sessions: 4, pty_idle_timeout_s: 14400 }, tools: {}, profiles: {} };
@@ -157,7 +167,11 @@ const press = (k) => {
   const CRED_B = { machine: "box-f", id: "pw", kind: "password", purpose: null, vault_ref: "horos/pw", login_user: null, expires: "2027-01-01", last_rotated: null, state: "rotating", fingerprint: null, level: "production", status: "expiring" };
   const PLAN = { plan_id: "p".repeat(32), machine: "box-a", machines: ["box-a"], cred: "login-key", kind: "ssh-key", level: "production", actor: { kind: "operator" }, online: false, verified: false, findings: [], bindable: true, old_fp: "SHA256:old", steps: ["step one", "step two"], rollback: "restore snapshot", gates: { allowed: true, reason: null, confirm: "typed_id" }, revision: "r", created_at: 1, expires_at: 601 };
   const frozenEnt = Object.assign({}, entity, { id: "box-f", machine: "box-f", lock: "frozen", buttons: [] });
-  const many = Array.from({ length: 32 }, (_, i) => Object.assign({}, entity, { id: "box-" + i, machine: "box-" + i, type: "dev", lock: "none" }));
+  // a rotation that ran and was rolled back: the apply route's 409 body, with what it says the vault item then holds
+  const VAULT_NOTE = "the vault item holds a key that no machine accepts";
+  const ROLLED_BACK = { detail: "rolled_back:conflict", outcome: "rolled_back", state: "active", plan_id: PLAN.plan_id, machine: "box-a", cred: "login-key", machines: ["box-a"],
+    old_fp: "SHA256:old", new_fp: "SHA256:new", failed_step: 4, error: "conflict", vault_note: VAULT_NOTE };
+  const many = Array.from({ length: 32 }, (_, i) => Object.assign({}, entity, { id: "box-" + i, machine: "box-" + i, type: "dev", agent_actions: "propose", lock: "none" }));
   // R2-04 T1: the team routes' in-memory list, and the machines of the teams and notes modes
   const TEAM_REFUSAL = "a team needs at least one hardware board", TEAMS_BROKEN = "teams.yaml: 'teams' must be a list", PATCH_REFUSAL = "'box-a' is frozen; notes change refused";
   const teamsDb = mode === "teams" ? [{ name: "ops", hardware_boards: ["b", "gone"], kanban_boards: ["ops-board"], profiles: ["ops-agent"] }] : [];
@@ -175,17 +189,33 @@ const press = (k) => {
     Object.assign({}, connected, { id: "box-e", machine: "box-e", health: health("up", { ts: NOW - 5, cpu: { total_pct: 69.94 }, mem: { used: 5, total: 0 }, disks: [] }, 5) }),
     Object.assign({}, entity, { id: "box-n", machine: "box-n", health: health("up", null, 5) })];
   const panelEnt = Object.assign({}, connected, { health: health(mode === "panel-stale" ? "degraded" : "up", statsSample, 600) });
+  // the machines /entities lists in this mode (the parity modes keep their own, below)
+  const ents = mode === "empty" ? [] : mode === "teams" ? teamEnts : mode.indexOf("notes") === 0 ? noteEnts : mode === "many" ? many : mode === "meters" ? meterEnts
+    : mode.indexOf("panel") === 0 ? [panelEnt] : mode === "decom" || mode === "retire-connected" || mode === "policy" ? [connected] : mode === "policy-dev" ? [connectedDev]
+      : mode.indexOf("creds") === 0 ? [entity, frozenEnt] : mode === "restricted" ? [restricted] : [entity];
   const json = (status, o) => ({ ok: status < 400, status, json: async () => o });
   // R2-04 P1: the parity modes' in-memory backend: the gateway's ssh hosts, Hermes' profiles, machines and credentials. A
   // refusal is the route's own text. `down` makes every write throw, as a network failure does.
   const parity = mode.indexOf("parity") === 0;
   const REFUSED = { alias: "'gone-host' is not a Host in the ssh config", dup: "credential 'login-key' already exists on 'box-a'", days: "rotation.warn_days must be below interval_days",
-    ref: "vault ref must be a non-empty reference name", profile: "unknown hermes profile 'nope'", unbound: "profile 'default' is not bound to 'box-a'" };
+    ref: "vault ref must be a non-empty reference name", profile: "unknown hermes profile 'nope'", unbound: "profile 'default' is not bound to 'box-a'",
+    unseen: "Profile 'outsider' cannot see 'box-a' in this inventory. Inventories are per profile since 2.5.0. To share the root inventory, add 'outsider' to plugins.entries.horos.settings.shared_with in the root config.yaml." };
   let down = false;
   const hostsDb = ["box-a", "box-b", "gone-host"];   // gone-host is still listed, but no longer a Host when a route checks it
   const profilesDb = [{ profile: "default", backend: "horos", machine: "box-a", bound: true }, { profile: "coder", backend: null, machine: null, bound: false },
     { profile: "reviewer", backend: "horos", machine: "box-n", bound: true }, { profile: "sandbox", backend: "docker", machine: null, bound: false }];
   const aliasOf = { "box-a": "box-a", "box-n": "box-b" };   // contact never hides the button, not the stored alias
+  // 2.5.0: where a machine's ssh alias leads, as GET agent/status answers it: the address ssh resolves and the digest of that
+  // lookup, which the lifecycle routes demand back (stale). `moved` is an ssh config edited since: another address and digest.
+  const ADDRESS = { "box-a": "operator@192.0.2.1:2201", "box-b": "operator@192.0.2.2:22" }, statusReads = [];
+  let moved = false;
+  const targetOf = (alias) => {
+    const address = moved ? "other@192.0.2.9:22" : ADDRESS[alias];
+    return { ssh_alias: alias, address, destination: crypto.createHash("sha256").update(alias + "\0" + address).digest("hex") };
+  };
+  const idOf = (url) => decodeURIComponent(url.split("/machines/")[1].split("/")[0]);
+  const leads = (url) => targetOf(parity ? aliasOf[idOf(url)] : "box-a");
+  const stale = (url, body) => (JSON.parse(body).destination === leads(url).destination ? null : json(409, { detail: "destination_changed" }));
   const parityEnts = [Object.assign({}, entity, { vault: ["login-key", "deploy-token"] }), Object.assign({}, entity, { id: "box-n", machine: "box-n", contact: "never", vault: [] }),
     Object.assign({}, frozenEnt, { vault: ["pw-ref"] })];
   const credsDb = [Object.assign({}, CRED_A, { vault_ref: "login-key" }), Object.assign({}, CRED_B)];
@@ -212,6 +242,7 @@ const press = (k) => {
       return json(200, {});
     }
     if (p[2] === "bindings") {
+      if (p[3] === "outsider") return no(REFUSED.unseen);   // a profile whose own inventory does not hold this machine
       const prof = profilesDb.filter((x) => x.profile === p[3])[0];
       if (!prof) return no("unknown hermes profile '" + p[3] + "'");
       if (method === "DELETE" && !(prof.bound && prof.machine === e.machine)) return no("profile '" + p[3] + "' is not bound to '" + e.machine + "'");
@@ -269,19 +300,28 @@ const press = (k) => {
           if (at < 0) teamsDb.push(team); else teamsDb[at] = team;
           return json(200, { team, created: at < 0 });
         }
-        if (url.endsWith("/entities")) return mode === "no-backend" ? json(404, { detail: "Not Found" }) : json(200, { entities: mode === "empty" ? [] : mode === "teams" ? teamEnts : mode.indexOf("notes") === 0 ? noteEnts : mode === "many" ? many : mode === "meters" ? meterEnts : mode.indexOf("panel") === 0 ? [panelEnt] : mode === "decom" || mode === "retire-connected" || mode === "policy" ? [connected] : mode === "creds" ? [entity, frozenEnt] : mode === "restricted" ? [restricted] : [entity], gated: true });
+        if (url.endsWith("/entities")) return mode === "no-backend" ? json(404, { detail: "Not Found" }) : json(200, { entities: ents, gated: true });
+        if (url.endsWith("/agent/status")) {   // the record's contact and helper, and where its alias leads now
+          if (mode === "target-unresolved") return json(409, { detail: "destination_unresolved" });
+          const e = (parity ? parityEnts : ents).filter((x) => x.id === idOf(url))[0];
+          const body = Object.assign({ machine: e.machine, contact: e.contact, pinned_sha256: null,
+            agent: { state: mode === "retire-helper" ? "failed" : e.contact === "connected" ? "installed" : "none" } }, leads(url));
+          statusReads.push(body);
+          if (mode === "target-changed") moved = true;
+          return json(200, body);
+        }
         if (url.endsWith("/agent/policy")) return opts.method === "PUT" ? json(200, { saved: true, pushed: true }) : json(200, policyGet);
         if (url.endsWith("/agent/stats")) return json(200, statsFor(mode));
         if (url.indexOf("/agent/log") >= 0) return json(200, { lines: [{ ts: 1, method: "exec.run" }, { ts: 2, method: "fs.read" }] });
         if (url.endsWith("/agent/jobs")) return json(200, { running: ["make all"], terminals: ["build"], hidden: [] });
-        if (url.endsWith("/agent/upgrade")) return json(200, { ok: true, version: "0.1.1" });
-        if (url.endsWith("/agent/install")) return mode === "agent-fail" ? json(500, { detail: "needs_a_login_shell" }) : json(200, { ok: true, unit: "user" });
-        if (url.endsWith("/agent/uninstall")) return json(200, { ok: true, removed: [], binary_removed: true, refs_left: 0 });
+        if (url.endsWith("/agent/upgrade")) return stale(url, opts.body) || json(200, { ok: true, version: "0.1.1" });
+        if (url.endsWith("/agent/install")) return stale(url, opts.body) || (mode === "agent-fail" ? json(500, { detail: "needs_a_login_shell" }) : json(200, { ok: true, unit: "user" }));
+        if (url.endsWith("/agent/uninstall")) return stale(url, opts.body) || json(200, { ok: true, removed: [], binary_removed: true, refs_left: 0 });
         if (url.endsWith("/vault/status")) return json(200, { vault: "ready" });
         if (url.indexOf("/machines/") >= 0 && (url.endsWith("/credentials") || url.endsWith("/credentials/"))) return json(200, { credentials: url.indexOf("box-a") >= 0 ? [CRED_A] : [CRED_B] });
         if (url.endsWith("/credentials")) return json(200, mode === "empty" ? { credentials: [], counts: { overdue: 0, expiring: 0, expired: 0, due: 0 } } : { credentials: [CRED_A, CRED_B], counts: { overdue: 1, expiring: 1, expired: 0, due: 0 } });
         if (url.endsWith("/plan")) return json(200, PLAN);
-        if (url.endsWith("/apply")) return json(501, { detail: "not_implemented" });
+        if (url.endsWith("/apply")) return mode === "creds-rolled-back" ? json(409, ROLLED_BACK) : mode === "creds-changed" ? json(409, { detail: "destination_changed" }) : json(501, { detail: "not_implemented" });
         if (opts.method === "PATCH") {   // the notes modes write notes back to the machine, so the next list read carries them
           if (mode === "notes-refuse") return json(409, { detail: PATCH_REFUSAL });
           const b = JSON.parse(opts.body), ent = mode === "notes" && noteEnts.filter((e) => url.endsWith("/machines/" + e.id))[0];
@@ -289,7 +329,7 @@ const press = (k) => {
           if (ent && "agent_ssh" in b) ent.agent_ssh = b.agent_ssh;
           return json(200, { ok: true });
         }
-        if (url.endsWith("/retire")) return json(200, { ok: true });
+        if (url.endsWith("/retire")) return (mode === "retire-helper" && stale(url, opts.body)) || json(200, { ok: true });   // a retire that uninstalls checks too
         if (url.endsWith("/nonce")) {
           nonceN += 1;
           if ((mode === "limit" && nonceN > 2) || mode === "limit1") return json(429, { detail: "too_many_sessions" });
@@ -351,10 +391,10 @@ const press = (k) => {
              meters: findAllId(cell || {}, "horos-meter").map((m) => Object.assign({ label: m.children[0].textContent, fill: m.children[1].children[0].attrs.style }, m.attrs)) };
   });
   const callsOnLoad = calls.map((c) => c.method + " " + c.url);
-  const agentSteps = ["agent", "agent-cancel", "decom", "retire-connected"];
-  const paritySteps = ["alias", "alias-open", "alias-install", "alias-install-refused", "cred-forms", "bound", "bound-open"];
+  const agentSteps = ["agent", "agent-cancel", "decom", "retire-connected", "retire"];
+  const paritySteps = ["alias", "alias-open", "alias-install", "alias-install-refused", "alias-install-cancel", "cred-forms", "bound", "bound-open"];
   const policySteps = ["policy", "policy-save", "policy-cancel"];
-  if (agentSteps.indexOf(step) < 0 && policySteps.indexOf(step) < 0 && step !== "load" && step !== "agent-ssh" && step !== "inline" && step !== "multi" && step !== "reconnect" && step !== "dispose" && step !== "dock" && step !== "refresh" && step !== "popin" && step.indexOf("teams") !== 0 && step.indexOf("notes") !== 0 && paritySteps.indexOf(step) < 0 && !isConsole) {
+  if (agentSteps.indexOf(step) < 0 && policySteps.indexOf(step) < 0 && step !== "load" && step !== "agent-ssh" && step !== "inline" && step !== "multi" && step !== "reconnect" && step !== "dispose" && step !== "refused-socket" && step !== "dock" && step !== "refresh" && step !== "popin" && step.indexOf("teams") !== 0 && step.indexOf("notes") !== 0 && paritySteps.indexOf(step) < 0 && !isConsole) {
     const b = find(mount, "horos-console-ssh");
     if (b && !b.disabled) {
       click(b); await settle();
@@ -406,7 +446,7 @@ const press = (k) => {
     const shot = (extra) => Object.assign({ calls: calls.slice(seen).map((c) => c.method + " " + c.url), bodies: calls.slice(seen).map((c) => c.body),
       msg: (find(mount, "horos-msg") || { textContent: null }).textContent }, extra || {});
     await tap(chev("box-a"));
-    if (step === "retire-connected") {
+    if (step === "retire-connected" || step === "retire") {
       await tap(find(mount, "horos-retire"));
       const box = find(mount, "horos-retire-confirm");
       await tap(find(mount, "horos-retire-ok")); await settle();
@@ -426,6 +466,13 @@ const press = (k) => {
         const box = find(mount, "horos-agent-install"), placed = nextTo(box, "horos-f-save");
         await tap(find(mount, step === "agent-cancel" ? "horos-agent-install-cancel" : "horos-agent-install-ok")); await settle();
         agent = shot({ options, placed, confirm_text: box ? box.textContent : null, dialog_left: !!find(mount, "horos-agent-install") });
+        if (mode === "target-changed") {   // started again by the operator: a new read, and the confirm shows where the alias leads now
+          (form.listeners.submit || []).forEach((f) => f({ preventDefault() {} }));
+          await settle();
+          const again = find(mount, "horos-agent-install");
+          await tap(find(mount, "horos-agent-install-ok")); await settle();
+          agent.again = shot({ confirm_text: again ? again.textContent : null });
+        }
       }
     }
   }
@@ -465,12 +512,12 @@ const press = (k) => {
     if (step === "panel") {
       click(find(mount, "horos-agent-upgrade")); await settle();
       const upDialog = !!find(mount, "horos-agent-upgrade-confirm"), upPlaced = nextTo(find(mount, "horos-agent-upgrade-confirm"), "horos-agent-upgrade");
-      const upJobs = txt("horos-agent-upgrade-jobs");
+      const upJobs = txt("horos-agent-upgrade-jobs"), upText = txt("horos-agent-upgrade-confirm");
       click(find(mount, "horos-agent-upgrade-ok")); await settle();
       click(find(mount, "horos-agent-uninstall")); await settle();
-      const decomDialog = !!find(mount, "horos-decom"), decomPlaced = nextTo(find(mount, "horos-decom"), "horos-agent-uninstall");
+      const decomDialog = !!find(mount, "horos-decom"), decomPlaced = nextTo(find(mount, "horos-decom"), "horos-agent-uninstall"), decomText = txt("horos-decom");
       click(find(mount, "horos-decom-ok")); await settle();
-      panel = Object.assign({ section, disks, log: logText, upDialog, upJobs, upPlaced, decomDialog, decomPlaced, text: box ? box.textContent : null,
+      panel = Object.assign({ section, disks, log: logText, upDialog, upJobs, upText, upPlaced, decomDialog, decomText, decomPlaced, text: box ? box.textContent : null,
                 calls: calls.slice(seen).map((c) => c.method + " " + c.url),
                 bodies: calls.slice(seen).map((c) => c.body) }, stats);
     } else {
@@ -490,7 +537,8 @@ const press = (k) => {
     const puts = () => calls.slice(seen).filter((c) => c.method === "PUT");
     if (step === "policy") {
       click(find(mount, "horos-pol-reset")); await settle();
-      policy = { section, differs, calls: calls.slice(seen).map((c) => c.method + " " + c.url), bodies: calls.slice(seen).map((c) => c.body) };
+      policy = { section, differs, level: (find(mount, "horos-pol-level") || { textContent: null }).textContent,
+                 calls: calls.slice(seen).map((c) => c.method + " " + c.url), bodies: calls.slice(seen).map((c) => c.body) };
     } else if (step === "policy-save") {
       const exec = findAllId(mount, "horos-pol-group-exec")[0];
       if (exec) exec.checked = false;
@@ -528,10 +576,13 @@ const press = (k) => {
     multi = { dialogs, after_two, after_third, after_close: shot() };
   }
   let life = null;
-  if (step === "reconnect" || step === "dispose") {
+  if (step === "reconnect" || step === "dispose" || step === "refused-socket") {
     const openOne = async () => { click(find(mount, "horos-console-ssh")); await settle(); click(find(mount, "horos-confirm-ok")); await settle(); };
     await openOne(); await openOne();
-    if (step === "reconnect") {
+    if (step === "refused-socket") {   // the server refuses the nonce: its alias leads elsewhere than when it was confirmed
+      sockets[0].onclose({ code: 4403, reason: "destination_changed" });
+      life = { status: findAllId(mount, "horos-status")[0].textContent, retries: timers.filter((t) => t.ms === 2000).length, dials: sockets.length };
+    } else if (step === "reconnect") {
       sockets[0].onclose({ code: 1006 });
       const retry = timers.filter((t) => t.ms === 2000).map((t) => ({ ms: t.ms, cancelled: t.cancelled }));
       click(findAllId(mount, "horos-term-close")[0]); await settle();
@@ -635,7 +686,7 @@ const press = (k) => {
     const fz = findAllId(mount, "horos-cred-rotate").filter((b) => b.title && /frozen/i.test(b.title));
     const stSel = find(mount, "horos-cred-filter-status");
     if (stSel) { stSel.value = "expiring"; (stSel.listeners.change || []).forEach((f) => f({})); await settle(); }
-    creds = { panel, vault: txt("horos-vault"), plan: planText, msg: txt("horos-msg"), panel_text: panelText, overview,
+    creds = { panel, vault: txt("horos-vault"), plan: planText, msg: txt("horos-msg"), vault_note: VAULT_NOTE, panel_text: panelText, overview,
               chips: [chip("horos-cred-chip-overdue"), chip("horos-cred-chip-expiring")],
               rotate_id_field, rotatePlaced,
               interrupted: !!find(mount, "horos-interrupted"),
@@ -877,14 +928,15 @@ const press = (k) => {
                 credentialed: calls.every((c) => c.credentials === "same-origin") };
     }
   }
-  if (step === "alias-install" || step === "alias-install-refused") {   // an alias picked in the Save that enters connected
+  if (step.indexOf("alias-install") === 0) {   // an alias picked in the Save that enters connected: written, then the install is asked
     const form = () => find(mount, "horos-form");
     await P.tap(P.chev("box-a")); await P.tap(find(mount, "horos-edit"));
-    find(form(), "horos-f-alias").value = step === "alias-install" ? "box-b" : "gone-host";
+    find(form(), "horos-f-alias").value = step === "alias-install-refused" ? "gone-host" : "box-b";
     find(form(), "horos-f-contact").value = "connected"; find(form(), "horos-f-notes").value = "typed with the install";
     const before = await P.submit(form()), box = find(mount, "horos-agent-install"), from = calls.length;
-    await P.tap(find(mount, "horos-agent-install-ok"));
-    alias = { before, confirm_text: box ? box.textContent : null, sent: P.sent(from), msg: P.msg(), refused: REFUSED.alias, form_left: !!form() };
+    await P.tap(find(mount, step === "alias-install-cancel" ? "horos-agent-install-cancel" : "horos-agent-install-ok"));
+    alias = { before, confirm_text: box ? box.textContent : null, sent: P.sent(from), msg: P.msg(), refused: REFUSED.alias, form_left: !!form(),
+              console: (find(P.row("box-a"), "horos-console-ssh") || { attrs: {} }).attrs["data-alias"] || null };
   }
   let credForms = null;
   if (step === "cred-forms") {
@@ -991,6 +1043,8 @@ const press = (k) => {
       typed().value = "nope";                                                           // a name the route does not know
       const was = page();
       bind.refused = Object.assign({ sent: await P.submit(form()), kept: typed().value, same: page() === was }, refusal("horos-bind-refused", form));
+      typed().value = "outsider";                                                       // a profile that cannot see this machine
+      bind.unseen = Object.assign({ sent: await P.submit(form()), same: page() === was }, refusal("horos-bind-refused", form));
       typed().value = "";
       tick("coder", true); down = true;
       bind.failed = Object.assign({ sent: (await P.submit(form())).length, kept: picker().ticks.filter((t) => t[1] && !t[2]).map((t) => t[0]), same: page() === was }, refusal("horos-bind-refused", form));
@@ -1036,6 +1090,6 @@ const press = (k) => {
     mode, step, inline, multi, life, dock, refresh, consolePage, opened, store, agent, policy, panel, creds, teams, notes, agentSsh, alias, credForms, bound, rows, registered: regs.map((r) => ({ id: r.id, area: r.area, data: r.data })), plugin_id: plugin.id,
     default_enabled: plugin.defaultEnabled === undefined ? null : plugin.defaultEnabled,
     navs, replaced, disposed: disposed.length, events: events.map((e) => e.type),
-    on_load: onLoad, calls_on_load: callsOnLoad, calls, sockets: sockets.map((s) => ({ url: s.url, protocols: s.protocols, closed: s.closed })), after: snap(),
+    on_load: onLoad, calls_on_load: callsOnLoad, calls, status_reads: statusReads, sockets: sockets.map((s) => ({ url: s.url, protocols: s.protocols, closed: s.closed })), after: snap(),
   }));
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -18,7 +18,10 @@
 //  - a surface that mints no plugin tickets shows a visible unsupported state and disables Console;
 //  - vault entries are shown as reference names only; no value is ever requested, typed in or rendered;
 //  - every confirm box renders next to the control that opened it; Pop out closes the pane (audited end) and the new
-//    tab confirms again, so a session, ticket or nonce is never handed from one tab to another.
+//    tab confirms again, so a session, ticket or nonce is never handed from one tab to another;
+//  - a confirm holds for the ssh destination it was made for: an agent install, upgrade or uninstall confirm shows the
+//    alias and the address ssh resolves it to (read before it, without contact) and sends that lookup's digest back; a
+//    route or the console socket that finds another destination by then refuses, which is said and never retried here.
 import { PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, host } from '@hermes/plugin-sdk'
 import { useEffect, useRef } from 'react'
 import { jsx } from 'react/jsx-runtime'
@@ -34,6 +37,10 @@ const NO_SOCKETS = 'Console sockets are not available on this surface'
 const NEED_SIGN_IN = 'Console needs a signed-in browser session'
 const AT_LIMIT = 'Console limit reached: close an open console to open another'
 const NO_BACKEND = 'Horos backend is not mounted here: enable the horos plugin and restart the gateway'
+// The two refusals about a machine's ssh destination get a sentence, as the operator has to act on them: the ssh config
+// changed after a confirm (the action is started again and shows where the alias leads now), or ssh cannot resolve it.
+const DEST_CHANGED = 'The machine\'s ssh destination changed after you confirmed. Start the action again.'
+const DEST_UNRESOLVED = 'ssh could not resolve the machine\'s alias from the gateway\'s ssh config. Check that file and its Includes.'
 const REFRESH_MS = 30000
 // R2-01 M6: the Agent panel's stats poll (host-tracked timer, stopped when the row closes or the page unloads).
 const AGENT_STATS_MS = 15000
@@ -42,7 +49,7 @@ const AGENT_LOG_LINES = 50
 const COLUMNS = ['Machine', 'Board', 'Type', 'Access', 'Lock', 'Contact', 'Watched', 'Health', 'Resources', 'Last check', 'Actions']
 // R2-01 6: the policy preset an install will apply, from the record's level (mirrors agent_policy.LEVEL_PRESET;
 // untagged is treated as production, so anything unmapped falls to observe).
-const AGENTD_PRESET = { restricted: 'observe', production: 'observe', staging: 'operate', test: 'full', dev: 'full', prototype: 'full' }
+const AGENTD_PRESET = { restricted: 'observe', production: 'observe', staging: 'observe', test: 'full', dev: 'full', prototype: 'full' }
 // R2-01 6: the policy editor's vocabulary (mirrors agent_policy.GROUPS / LIMIT_FIELDS / PRESET_GROUPS).
 const POLICY_GROUPS = ['stats', 'fs_read', 'fs_write', 'exec', 'script', 'proc', 'pty', 'sudo']
 const POLICY_LIMITS = ['exec_timeout_s', 'max_output_bytes', 'max_procs', 'max_pty_sessions', 'pty_idle_timeout_s']
@@ -351,6 +358,10 @@ function createSingleConsole(mount) {
   return { add(ent, sid) { const c = makePane(ent, sid, true); c.remove = () => c.pane.remove(); mount.appendChild(c.pane); return c } }
 }
 
+// What a refusal reads as. A sentence is the route's own text and is shown as it is; only a bare token (contact_never) is
+// spaced out, and the two destination tokens have their sentence.
+function reasonText(d) { return d === 'destination_changed' ? DEST_CHANGED : d === 'destination_unresolved' ? DEST_UNRESOLVED : /\s/.test(d) ? d : d.replace(/_/g, ' ') }
+
 // opts.prompts/opts.anchor place the Confirm next to its control; opts.popOut(entity) (docked panes only) opens the machine's
 // console route in a new tab. opts.consoles gets one pane per confirmed click; opts.onFreed() runs once when that session's slot is free again
 // (pane closed, or the session ended), so the page can lift a limit refusal. opts.later is ctx.setTimeout (returns its
@@ -384,7 +395,9 @@ async function openSsh(opts) {
   const teardown = () => { closed = true; if (cancelRetry) cancelRetry(); ws.close() }
   const untrack = opts.track(teardown)
   const free = () => { if (!freed) { freed = true; untrack(); opts.onFreed() } }
-  // Bounded reconnect: max 3 retries at 2s/4s/8s, only while this pane is still mounted and not closed by the user.
+  // Bounded reconnect: max 3 retries at 2s/4s/8s, only while this pane is still mounted and not closed by the user. A close
+  // with an application code is not a drop: the server refused this nonce (4403 destination_changed), which is said and
+  // never dialled again.
   let retries = 0
   function attach(sock) {
     sock.onopen = () => { sock.send(JSON.stringify({ nonce: nonce })); status.textContent = 'connected: ' + opts.entity.id }
@@ -398,6 +411,7 @@ async function openSsh(opts) {
     }
     sock.onclose = ev => {
       if (closed || /ended/.test(status.textContent)) return
+      if (ev.code >= 4000) { status.textContent = 'refused: ' + reasonText(ev.reason || String(ev.code)); free(); return }
       if (retries < 3 && sess.pane.isConnected) {
         const delay = 2000 * Math.pow(2, retries); retries += 1
         status.textContent = 'closed (' + ev.code + '), retrying\u2026'
@@ -443,7 +457,7 @@ function refusalText(res) {
   if (res.reason === 'sockets_unavailable') return NO_SOCKETS
   if (res.reason === 'nonce_429') return AT_LIMIT + ' (' + String(res.detail || 'too_many_sessions').replace(/_/g, ' ') + ')'
   if (res.reason === 'socket_failed') return 'Console could not open: the socket ticket was refused'
-  if (/^nonce_/.test(res.reason)) return 'Console refused: ' + String(res.detail || res.reason).replace(/_/g, ' ')
+  if (/^nonce_/.test(res.reason)) return 'Console refused: ' + reasonText(String(res.detail || res.reason))
   return null
 }
 
@@ -918,15 +932,23 @@ async function start(list, dock, g, ctx) {
     subOpeners.bind = act.appendChild(button('Bind profiles', S.btnGhost, 'horos-bind', () => bindAsk(ent)))
     if (state.creds != null) credTools(ent, frozen).forEach(b => act.appendChild(b))
     prompts.anchors['acts:' + ent.id] = act
-    act.appendChild(button('Retire', S.btnDanger, 'horos-retire', () => { state.retiring = ent.id; renderDetail() }, frozen ? 'Frozen: unlock it first' : null))
+    act.appendChild(button('Retire', S.btnDanger, 'horos-retire', () => retireAsk(ent), frozen ? 'Frozen: unlock it first' : null))
     p.appendChild(act)
-    if (state.retiring === ent.id) {
+    const asked = state.retiring && state.retiring.id === ent.id ? state.retiring : null
+    if (asked) {
+      const t = asked.helper
       const box = st('div', S.notice + ';display:flex;align-items:center;gap:12px;flex-wrap:wrap', null, { role: 'alertdialog', 'data-testid': 'horos-retire-confirm' })
-      // 7.3: retiring a connected machine is decommission + retire, so this confirm says so and names what ends.
-      box.appendChild(el('p', {}, ent.contact === 'connected'
-        ? 'Retire ' + ent.machine + ' and decommission its agent? Running jobs and PTY sessions on the machine end. This removes it from the inventory and its health history. It cannot be undone from this page.'
+      // 7.3: retiring a machine that has a helper is decommission + retire, so this confirm says so, shows where the
+      // uninstall goes and names what ends.
+      box.appendChild(el('p', {}, t
+        ? 'Retire ' + ent.machine + ' and decommission its agent (' + agentVia(t) + ')? Running jobs and PTY sessions on the machine end. This removes it from the inventory and its health history. It cannot be undone from this page.'
         : 'Retire ' + ent.machine + '? This removes it from the inventory and its health history. It cannot be undone from this page.'))
-      box.appendChild(button('Confirm retire', S.btnDanger, 'horos-retire-ok', () => ent.contact === 'connected' ? decomAndRetire(ent) : retire(ent)))
+      box.appendChild(button('Confirm retire', S.btnDanger, 'horos-retire-ok', () => {
+        if (!t) { retire(ent); return }
+        // a target is good for one click: the confirm closes, and a refused retire is asked again with a new read
+        state.retiring = null; renderDetail()
+        if (ent.contact === 'connected') decomAndRetire(ent, t); else retire(ent, t)
+      }))
       box.appendChild(button('Cancel', S.btnGhost, 'horos-retire-cancel', () => { state.retiring = null; renderDetail() }))
       p.appendChild(box)
     }
@@ -1041,24 +1063,58 @@ async function start(list, dock, g, ctx) {
   function refusal(r) {
     const d = r.body && r.body.detail
     if (r.status === 401) return 'Sign in to the webapp to change the inventory'
-    // R2-04 P1: a sentence is the route's own text and is shown as it is; only a bare token (contact_never) is spaced out
-    if (typeof d === 'string') return /\s/.test(d) ? d : d.replace(/_/g, ' ')
+    if (typeof d === 'string') return reasonText(d)
     if (r.status === 422) return 'The server refused that input'
     return 'Request refused (status ' + r.status + ')'
   }
 
   function setLock(ent, lock) { mutate('PATCH', '/machines/' + encodeURIComponent(ent.id), { lock: lock }, (lock === 'frozen' ? 'Locked ' : 'Unlocked ') + ent.machine) }
-  function retire(ent) { mutate('POST', '/machines/' + encodeURIComponent(ent.id) + '/retire', { confirm: true }, 'Retired ' + ent.machine).then(ok => { if (ok) { state.selected = null; renderDetail() } }) }
+  // a retire that uninstalls a helper carries the target its confirm showed; any other is the confirm alone
+  function retire(ent, t) {
+    mutate('POST', '/machines/' + encodeURIComponent(ent.id) + '/retire', t ? confirmed(t) : { confirm: true }, 'Retired ' + ent.machine)
+      .then(ok => { if (ok) { state.selected = null; renderDetail() } })
+  }
+  // Retire uninstalls a machine's helper first (7.3), which needs the target as every lifecycle click does. Whether there
+  // is a helper is the status read's to say: a failed install leaves one on a machine that is not connected. A machine
+  // with no ssh alias has none that could be removed, so it is asked at once.
+  async function retireAsk(ent) {
+    const live = ent.contact === 'connected'
+    const t = live || ent.ssh_alias ? await agentTarget(ent) : null
+    if (state.selected !== ent.id) return // its row closed while the target was read
+    if (live && !t.destination) { say('error', 'Retire not started: ' + t.why); return }
+    state.retiring = { id: ent.id, helper: t && t.destination && t.agent.state !== 'none' ? t : null }
+    renderDetail()
+  }
 
   // ---- R2-01 M3: agent install / decommission (7.1, 7.3) --------------------------------------------
   function agentPreset(ent) { return AGENTD_PRESET[ent.type] || 'observe' }
-  function agentAlias(ent) { return ent.ssh_alias || (ent.buttons || []).find(x => x.kind === 'ssh' && x.enabled)?.alias || '\u2014' }
-  function agentReason(r) { const d = r.body && (r.body.detail || r.body.error); return typeof d === 'string' ? d.replace(/_/g, ' ') : 'status ' + r.status }
+  function agentReason(r) { const d = r.body && (r.body.detail || r.body.error); return typeof d === 'string' ? reasonText(d) : 'status ' + r.status }
 
-  function agentInstallConfirm(ent, alias) {
+  // Where a lifecycle click will go, read once before its confirm (GET agent/status: the record and ssh's own lookup of its
+  // config, no contact): the machine's ssh alias, the address ssh resolves it to and the digest of that lookup. The confirm
+  // shows alias and address and the click sends the digest back, so a server that resolves anything else by then refuses.
+  // Without a target the answer is { why }.
+  async function agentTarget(ent) {
+    say('info', 'Reading the ssh destination of ' + ent.machine + '\u2026')
+    let r = null
+    try { r = await call('GET', '/machines/' + encodeURIComponent(ent.id) + '/agent/status') } catch (e) { /* network: the answer says so */ }
+    say('info', '')
+    return r && r.ok ? r.body : { why: r ? refusal(r) : 'could not reach the Horos backend (network error)' }
+  }
+  function agentVia(t) { return 'ssh alias ' + t.ssh_alias + ', ' + t.address }
+  function confirmed(t) { return { confirm: true, destination: t.destination } }
+  // One lifecycle click: read the target, ask with it shown, then run with it. Without a target, or once the machine's row
+  // has closed, nothing is asked.
+  async function agentClick(ent, what, ask, run) {
+    const t = await agentTarget(ent)
+    if (!t.destination) { say('error', what + ' not started: ' + t.why); return }
+    if (state.selected === ent.id && await ask(t)) await run(t)
+  }
+
+  function agentInstallConfirm(ent, t) {
     return new Promise(resolve => {
       const box = st('div', S.notice + ';display:flex;align-items:center;gap:12px;flex-wrap:wrap', null, { class: 'horos-dialog', role: 'dialog', 'data-testid': 'horos-agent-install' })
-      box.appendChild(el('p', {}, 'Install the agent on ' + ent.machine + ' (ssh alias ' + (alias === undefined ? agentAlias(ent) : alias || '\u2014') + ')? It runs as that login user. Policy preset: ' + agentPreset(ent) + '. It runs always-on under systemd where the login may set that up, otherwise in the background, started when Horos connects.'))
+      box.appendChild(el('p', {}, 'Install the agent on ' + ent.machine + ' (' + agentVia(t) + ')? It runs as that login user. Policy preset: ' + agentPreset(ent) + '. It runs always-on under systemd where the login may set that up, otherwise in the background, started when Horos connects.'))
       const ok = st('button', S.btn, 'Install', { type: 'button', 'data-testid': 'horos-agent-install-ok' })
       const no = st('button', S.btnGhost, 'Cancel', { type: 'button', 'data-testid': 'horos-agent-install-cancel' })
       ok.addEventListener('click', () => prompts.answer(box, resolve, true))
@@ -1067,10 +1123,10 @@ async function start(list, dock, g, ctx) {
     })
   }
 
-  function decomConfirm(ent, key) {
+  function decomConfirm(ent, key, t) {
     return new Promise(resolve => {
       const box = st('div', S.notice + ';display:flex;align-items:center;gap:12px;flex-wrap:wrap', null, { class: 'horos-dialog', role: 'dialog', 'data-testid': 'horos-decom' })
-      box.appendChild(el('p', {}, 'Decommission the agent on ' + ent.machine + '? Running jobs and PTY sessions on the machine end, and the daemon is uninstalled.'))
+      box.appendChild(el('p', {}, 'Decommission the agent on ' + ent.machine + ' (' + agentVia(t) + ')? Running jobs and PTY sessions on the machine end, and the daemon is uninstalled.'))
       const ok = st('button', S.btnDanger, 'Confirm', { type: 'button', 'data-testid': 'horos-decom-ok' })
       const no = st('button', S.btnGhost, 'Cancel', { type: 'button', 'data-testid': 'horos-decom-cancel' })
       ok.addEventListener('click', () => prompts.answer(box, resolve, true))
@@ -1079,35 +1135,35 @@ async function start(list, dock, g, ctx) {
     })
   }
 
-  async function agentUninstall(ent) { // 7.3: the POST is the decommission; refusal keeps the record connected
+  async function agentUninstall(ent, t) { // 7.3: the POST is the decommission; refusal keeps the record connected
     say('info', 'Decommissioning agent on ' + ent.machine + '\u2026')
     try {
-      const r = await call('POST', '/machines/' + encodeURIComponent(ent.id) + '/agent/uninstall', { confirm: true })
+      const r = await call('POST', '/machines/' + encodeURIComponent(ent.id) + '/agent/uninstall', confirmed(t))
       if (!r.ok) { say('error', 'Decommission failed: ' + agentReason(r) + ' (contact left at connected)'); return false }
       return true
     } catch (e) { say('error', 'Decommission failed (network error)'); return false }
   }
 
   async function agentInstall(ent, rest) {
-    // R2-04 P1: an alias picked in the same Save is written before the install, which reaches the machine through it
+    // R2-04 P1: an alias picked in the same Save is written first: the install reaches the machine through it, so its
+    // confirm shows where that alias leads. An install that then does not happen says that the alias was saved.
     const alias = rest.ssh_alias
     delete rest.ssh_alias
-    const go = await agentInstallConfirm(ent, alias)
-    if (!go) return
-    say('info', 'Installing agent on ' + ent.machine + '\u2026')
-    const path = '/machines/' + encodeURIComponent(ent.id)
+    const path = '/machines/' + encodeURIComponent(ent.id), kept = alias === undefined ? '' : ' (the ssh alias was saved)'
+    // what stopped the install; after a saved alias the list is read again, so it shows the alias that is stored
+    const stop = async (kind, text) => { say(kind, text + kept); if (kept) await reload() }
     let done = null, more = null
     try {
       if (alias !== undefined) {
         const a = await call('PATCH', path, { ssh_alias: alias })
         if (!a.ok) { say('error', 'Agent install not started, the ssh alias was refused: ' + refusal(a)); return }
       }
-      const r = await call('POST', path + '/agent/install', { confirm: true })
-      if (!r.ok) {
-        say('error', 'Agent install failed: ' + agentReason(r) + (alias === undefined ? '' : ' (the ssh alias was saved)'))
-        if (alias !== undefined) await reload() // the list then shows the alias that is stored
-        return
-      }
+      const t = await agentTarget(ent)
+      if (!t.destination) { await stop('error', 'Agent install not started: ' + t.why); return }
+      if (state.selected !== ent.id || !await agentInstallConfirm(ent, t)) { if (kept) await stop('info', 'Agent install cancelled'); return }
+      say('info', 'Installing agent on ' + ent.machine + '\u2026')
+      const r = await call('POST', path + '/agent/install', confirmed(t))
+      if (!r.ok) { await stop('error', 'Agent install failed: ' + agentReason(r)); return }
       done = 'Agent installed on ' + ent.machine + (r.body && r.body.unit ? (r.body.unit === 'background' ? ' (in the background)' : ' (' + r.body.unit + ' service)') : '')
       // R2-04 T1: the same Save's other fields (type, board, notes) follow the install in one PATCH
       if (Object.keys(rest).length) more = await call('PATCH', path, rest)
@@ -1118,16 +1174,16 @@ async function start(list, dock, g, ctx) {
     else say('error', done + ', but its other changes were not saved' + (more ? ': ' + refusal(more) : ' (network error)'))
   }
 
-  async function agentLeave(ent, body) { // 5.1: uninstall first; only then is the contact change written
-    const go = await decomConfirm(ent, 'form')
-    if (!go) return
-    if (!await agentUninstall(ent)) return
-    state.form = null
-    await mutate('PATCH', '/machines/' + encodeURIComponent(ent.id), body, 'Saved ' + ent.machine)
+  function agentLeave(ent, body) { // 5.1: uninstall first; only then is the contact change written
+    return agentClick(ent, 'Decommission', t => decomConfirm(ent, 'form', t), async t => {
+      if (!await agentUninstall(ent, t)) return
+      state.form = null
+      await mutate('PATCH', '/machines/' + encodeURIComponent(ent.id), body, 'Saved ' + ent.machine)
+    })
   }
 
-  async function decomAndRetire(ent) { // 7.3: retire = uninstall + retire; a failed uninstall retires nothing
-    if (!await agentUninstall(ent)) return
+  async function decomAndRetire(ent, t) { // 7.3: retire = uninstall + retire; a failed uninstall retires nothing
+    if (!await agentUninstall(ent, t)) return
     retire(ent)
   }
 
@@ -1196,15 +1252,15 @@ async function start(list, dock, g, ctx) {
         out.setAttribute('style', S.termOut)
       })
     }))
-    act.appendChild(button('Upgrade', S.btnGhost, 'horos-agent-upgrade', () => agentUpgradeConfirm(ent).then(go => { if (go) agentUpgrade(ent) })))
-    act.appendChild(button('Uninstall', S.btnDanger, 'horos-agent-uninstall', () => decomConfirm(ent, 'agent').then(go => { if (go) agentUninstallAndReload(ent) })))
+    act.appendChild(button('Upgrade', S.btnGhost, 'horos-agent-upgrade', () => agentClick(ent, 'Agent upgrade', t => agentUpgradeConfirm(ent, t), t => agentUpgrade(ent, t))))
+    act.appendChild(button('Uninstall', S.btnDanger, 'horos-agent-uninstall', () => agentClick(ent, 'Decommission', t => decomConfirm(ent, 'agent', t), t => agentUninstallAndReload(ent, t))))
     box.appendChild(act)
   }
 
-  function agentUpgradeConfirm(ent) {
+  function agentUpgradeConfirm(ent, t) {
     return new Promise(resolve => {
       const box = st('div', S.notice + ';display:flex;align-items:center;gap:12px;flex-wrap:wrap', null, { class: 'horos-dialog', role: 'dialog', 'data-testid': 'horos-agent-upgrade-confirm' })
-      box.appendChild(el('p', {}, 'Upgrade the agent on ' + ent.machine + '? Running jobs and PTY sessions on the machine end; everything else recovers.'))
+      box.appendChild(el('p', {}, 'Upgrade the agent on ' + ent.machine + ' (' + agentVia(t) + ')? Running jobs and PTY sessions on the machine end; everything else recovers.'))
       const ends = st('p', S.why + ';flex-basis:100%', 'Checking what runs on it\u2026', { 'data-testid': 'horos-agent-upgrade-jobs' })
       box.appendChild(ends)
       call('GET', '/machines/' + encodeURIComponent(ent.id) + '/agent/jobs').then(r => {
@@ -1221,17 +1277,17 @@ async function start(list, dock, g, ctx) {
     })
   }
 
-  async function agentUpgrade(ent) {
+  async function agentUpgrade(ent, t) {
     say('info', 'Upgrading agent on ' + ent.machine + '\u2026')
     try {
-      const r = await call('POST', '/machines/' + encodeURIComponent(ent.id) + '/agent/upgrade', { confirm: true })
+      const r = await call('POST', '/machines/' + encodeURIComponent(ent.id) + '/agent/upgrade', confirmed(t))
       if (!r.ok) { say('error', 'Agent upgrade failed: ' + agentReason(r)); return }
       await reload(); say('ok', 'Agent upgraded on ' + ent.machine)
     } catch (e) { say('error', 'Agent upgrade failed (network error)') }
   }
 
-  async function agentUninstallAndReload(ent) {
-    if (!await agentUninstall(ent)) return
+  async function agentUninstallAndReload(ent, t) {
+    if (!await agentUninstall(ent, t)) return
     state.agentStats = null
     await reload(); say('ok', 'Agent uninstalled from ' + ent.machine)
   }
@@ -1263,6 +1319,8 @@ async function start(list, dock, g, ctx) {
     box.appendChild(st('h3', S.h3, 'Agent policy'))
     // 6: the page says so next to the editor: guardrail, not boundary.
     box.appendChild(st('p', S.why, 'Policy is a guardrail for well-behaved agents, not a security boundary: the login user and its sudo rules are.'))
+    // a level that only observes is a ceiling above every policy (agent_policy.level_refusal): said where groups are ticked
+    if (ent.agent_actions === 'observe') box.appendChild(st('p', S.notice, 'Level ' + ent.type + ' limits agents to reading, whatever this policy allows.', { 'data-testid': 'horos-pol-level' }))
     if (d.differs) box.appendChild(st('p', S.notice, 'differs from the default for ' + (ent.type || 'production'), { 'data-testid': 'horos-pol-differs' }))
     const presetSel = select(POLICY_PRESETS.map(p => [p, p]), policy.preset || d.preset || 'observe', 'horos-pol-preset', 'Policy preset')
     box.appendChild(field('Preset', presetSel))
@@ -1506,6 +1564,15 @@ async function start(list, dock, g, ctx) {
     })
   }
 
+  // An apply that ran and did not rotate answers with its outcome and the failed step's reason; after a rollback the route
+  // also says what the vault item then holds (vault_note). A refusal before it ran has only its reason.
+  function applyRefusal(r) {
+    const b = r.body || {}
+    if (!b.outcome) return refusal(r)
+    const why = reasonText(String(b.error))
+    return 'Rotation ' + reasonText(b.outcome) + ': ' + why + (b.vault_note ? (/\.$/.test(why) ? ' ' : '. ') + 'Note: ' + b.vault_note : '')
+  }
+
   async function credApply(ent, c, p, confirmId) {
     say('info', 'Applying rotation\u2026')
     try {
@@ -1513,7 +1580,7 @@ async function start(list, dock, g, ctx) {
       if (!n.ok) { say('error', refusal(n)); return }
       const r = await call('POST', credPath(ent, c, '/apply'),
         { plan_id: p.plan_id, nonce: n.body.nonce, confirm_id: confirmId || null })
-      if (!r.ok) { say('error', refusal(r)); return }
+      if (!r.ok) { say('error', applyRefusal(r)); return }
       say('ok', 'Rotated ' + ent.machine + '/' + c.id)
     } catch (e) { say('error', 'Rotate failed (network error)') }
   }

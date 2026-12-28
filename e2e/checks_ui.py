@@ -1,4 +1,6 @@
 """ui suite: the operator pages in the container's own Chromium against the real webapp, plus real Console sessions."""
+import os
+import re
 import secrets
 import time
 
@@ -184,6 +186,27 @@ def run(ctx):
             return "Edit focused the first field (%s); Escape closed the row and focus returned to the %s chevron; screenshots %s, %s" % (
                 f["field"], fl.REMOTE, edit_shot, b.shot("ui-3b-escape-focus-chevron"))
 
+        def install_confirm():
+            need("inventory")
+            before = c.http("GET", "/api/plugins/horos/entities")[1]["entities"]
+            tap(REMOTE_ROW + " [data-testid=horos-expand]")
+            tap("[data-testid=horos-inline] [data-testid=horos-edit]")
+            b.wait("!!document.querySelector('[data-testid=horos-inline] [data-testid=horos-f-contact]')", "contact field", 15)
+            b.js("(function(){var s=document.querySelector('[data-testid=horos-inline] [data-testid=horos-f-contact]');"
+                 "s.value='connected';s.dispatchEvent(new Event('change',{bubbles:true}))})()")
+            tap("[data-testid=horos-inline] [data-testid=horos-f-save]")
+            b.wait("!!document.querySelector('[data-testid=horos-agent-install]')", "install confirm", 15)
+            text = b.js("document.querySelector('[data-testid=horos-agent-install]').textContent")
+            shot = b.shot("ui-3c-install-confirm")
+            tap("[data-testid=horos-agent-install-cancel]")
+            b.wait("!document.querySelector('[data-testid=horos-agent-install]')", "confirm closed", 15)
+            b.key("Escape")
+            target = os.environ["HOROS_E2E_REMOTE"] + ":22"
+            assert "ssh alias " + fl.REMOTE in text and target in text, "the confirm does not show where it goes: %r" % text
+            assert not re.search("[0-9a-f]{64}", text), "the confirm shows a digest: %r" % text
+            assert c.http("GET", "/api/plugins/horos/entities")[1]["entities"] == before, "a cancelled install changed the inventory"
+            return "Contact connected > Save asks first and shows the ssh alias with user@host:port as ssh resolves them; Cancel changed nothing; screenshot %s" % shot
+
         def first_console():
             need("inventory")
             sid, dialog = open_console()
@@ -334,6 +357,7 @@ def run(ctx):
                          ("1 inventory page loaded with all rows", inventory),
                          ("2 last row chevron expands with inline details in view", expand_last),
                          ("3 Edit focuses first field; Escape returns focus to chevron", edit_escape),
+                         ("3c install confirm shows where the ssh alias leads; Cancel changes nothing", install_confirm),
                          ("4 Console on e2e-remote: Confirm next to the button, pane docked, real PTY answers", first_console),
                          ("5 second Console: both panes live in split view in the dock", second_console),
                          ("6 third Console refused at the per-user limit with reason", third_refused),

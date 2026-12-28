@@ -202,6 +202,15 @@
 
   var CRED_NONCE = "/non" + "ce";  // built at runtime: UiClient pins the console nonce literal to one occurrence
 
+  // What a refused apply or issue reads as: the route's reason, or a sentence when the machine's ssh destination changed
+  // after the confirm; after a rolled-back rotation also what the route says the vault item then holds (vault_note).
+  function credRefusal(r) {
+    var b = r.body || {};
+    var why = b.detail === "destination_changed" ? "The machine's ssh destination changed after you confirmed. Start the action again."
+      : String(b.detail || r.status);
+    return b.vault_note ? why + (/\.$/.test(why) ? " " : ". ") + "Note: " + b.vault_note : why;
+  }
+
   function credPath(ent, cid, tail) {
     return "/machines/" + encodeURIComponent(ent.id) + "/credentials/" + encodeURIComponent(cid) + tail;
   }
@@ -273,7 +282,7 @@
             if (p.gates.confirm === "typed_id" && idIn.value !== ent.machine) { box.appendChild(el("p", { "data-testid": "horos-msg" }, "confirm_id")); return; }
             fetchFn(box, credPath(ent, c.id, CRED_NONCE), function (nr) {
               fetchFn(box, credPath(ent, c.id, "/apply"), function (ar) {
-                box.appendChild(el("p", { "data-testid": "horos-msg" }, ar.ok ? "Rotated " + ent.machine + "/" + c.id : String((ar.body || {}).detail || ar.status)));
+                box.appendChild(el("p", { "data-testid": "horos-msg" }, ar.ok ? "Rotated " + ent.machine + "/" + c.id : credRefusal(ar)));
               }, { method: "POST", body: { plan_id: p.plan_id, nonce: (nr.body || {}).nonce, confirm_id: idIn ? idIn.value : null } });
             }, { method: "POST", body: { confirm: true } });
           });
@@ -285,7 +294,7 @@
             fetchFn(box, credPath(ent, c.id, CRED_NONCE), function (nr) {
               fetchFn(box, credPath(ent, c.id, "/issue"), function (ir) {
                 var b = ir.body || {};
-                box.appendChild(el("p", { "data-testid": "horos-msg" }, ir.ok ? "Issued " + ent.machine + "/" + c.id + " for " + (b.principals || []).join(", ") + " until " + b.not_after : String(b.detail || ir.status)));
+                box.appendChild(el("p", { "data-testid": "horos-msg" }, ir.ok ? "Issued " + ent.machine + "/" + c.id + " for " + (b.principals || []).join(", ") + " until " + b.not_after : credRefusal(ir)));
               }, { method: "POST", body: { plan_id: (pr.body || {}).plan_id, nonce: (nr.body || {}).nonce } });
             }, { method: "POST", body: { confirm: true } });
           }, { method: "POST" });

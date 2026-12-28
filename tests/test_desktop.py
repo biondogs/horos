@@ -43,6 +43,11 @@ def css(style):
     return dict(d.split(":", 1) for d in style.split(";") if ":" in d)
 
 
+def click(run):
+    """What a lifecycle click must send: the confirm, and the destination of the status read before it."""
+    return {"confirm": True, "destination": run["status_reads"][0]["destination"]}
+
+
 class OldSurfaceRed(unittest.TestCase):
     """Characterisation of the old dashboard page: on a surface with no plugin sockets it looks usable
     until after Confirm. This is the 'red' the desktop page fixes (see DesktopUnsupportedState)."""
@@ -255,8 +260,9 @@ class DesktopInlineDetails(unittest.TestCase):
 
 class DesktopAgentFlow(unittest.TestCase):
     """R2-01 M3 page side (spec 9.3): the contact drop-down gains connected; choosing it opens the install
-    confirm (entity, alias, preset); Confirm POSTs agent/install {confirm:true} and shows installed/failed;
-    leaving connected or retiring a connected machine opens the decommission confirm and POSTs agent/uninstall."""
+    confirm (entity, alias, preset); Confirm POSTs agent/install with the destination that confirm showed and shows
+    installed/failed; leaving connected or retiring a connected machine opens the decommission confirm and POSTs
+    agent/uninstall."""
 
     def test_contact_dropdown_offers_connected(self):
         out = probe("ok", "agent")["agent"]
@@ -267,13 +273,14 @@ class DesktopAgentFlow(unittest.TestCase):
         self.assertIsNotNone(out["confirm_text"])
         self.assertIn("box-a", out["confirm_text"])
         self.assertIn("ssh alias box-a", out["confirm_text"])
-        self.assertIn("operate", out["confirm_text"])  # the probe entity is staging -> operate preset
+        self.assertIn("observe", out["confirm_text"])  # the probe entity is staging -> observe preset
 
-    def test_confirm_posts_install_with_confirm_true_and_renders_installed(self):
-        out = probe("ok", "agent")["agent"]
+    def test_confirm_posts_install_with_the_destination_its_confirm_showed_and_renders_installed(self):
+        run = probe("ok", "agent")
+        out = run["agent"]
         posts = [i for i, c in enumerate(out["calls"]) if c.endswith("/agent/install")]
         self.assertEqual([out["calls"][i] for i in posts], ["POST /api/plugins/horos/machines/box-a/agent/install"])
-        self.assertEqual(json.loads(out["bodies"][posts[0]]), {"confirm": True})
+        self.assertEqual(json.loads(out["bodies"][posts[0]]), click(run))
         self.assertIn("installed", out["msg"])
         self.assertFalse(out["dialog_left"])
 
@@ -283,24 +290,27 @@ class DesktopAgentFlow(unittest.TestCase):
 
     def test_cancel_of_the_install_confirm_posts_nothing(self):
         out = probe("ok", "agent-cancel")["agent"]
-        self.assertEqual(out["calls"], [])
+        self.assertEqual(out["calls"], ["GET /api/plugins/horos/machines/box-a/agent/status"])  # the read its confirm showed
         self.assertFalse(out["dialog_left"])
 
     def test_leaving_connected_opens_the_decommission_confirm_then_uninstalls_then_patches(self):
-        out = probe("decom", "decom")["agent"]
+        run = probe("decom", "decom")
+        out = run["agent"]
         self.assertIn("jobs and PTY sessions", out["confirm_text"])
         posts = [i for i, c in enumerate(out["calls"]) if not c.startswith("GET ")]
         self.assertEqual([out["calls"][i] for i in posts], ["POST /api/plugins/horos/machines/box-a/agent/uninstall",
                                                             "PATCH /api/plugins/horos/machines/box-a"])
-        self.assertEqual(json.loads(out["bodies"][posts[0]]), {"confirm": True})
+        self.assertEqual(json.loads(out["bodies"][posts[0]]), click(run))
         self.assertEqual(json.loads(out["bodies"][posts[1]]), {"contact": "watched"})
 
     def test_retire_on_a_connected_machine_confirms_decommission_then_uninstalls_then_retires(self):
-        out = probe("retire-connected", "retire-connected")["agent"]
+        run = probe("retire-connected", "retire-connected")
+        out = run["agent"]
         self.assertIn("jobs and PTY sessions", out["confirm_text"])
-        posts = [c for c in out["calls"] if not c.startswith("GET ")]
-        self.assertEqual(posts, ["POST /api/plugins/horos/machines/box-a/agent/uninstall",
-                                 "POST /api/plugins/horos/machines/box-a/retire"])
+        posts = [i for i, c in enumerate(out["calls"]) if not c.startswith("GET ")]
+        self.assertEqual([out["calls"][i] for i in posts], ["POST /api/plugins/horos/machines/box-a/agent/uninstall",
+                                                            "POST /api/plugins/horos/machines/box-a/retire"])
+        self.assertEqual([json.loads(out["bodies"][i]) for i in posts], [click(run), {"confirm": True}])   # the uninstall carries it
 
 
 class DesktopAgentPanel(unittest.TestCase):
@@ -335,15 +345,16 @@ class DesktopAgentPanel(unittest.TestCase):
         self.assertIn("exec.run", out["log"])
 
     def test_upgrade_and_uninstall_confirm_then_call_the_m3_routes(self):
-        out = probe("panel", "panel")["panel"]
+        run = probe("panel", "panel")
+        out = run["panel"]
         self.assertTrue(out["upDialog"] and out["decomDialog"])
         self.assertEqual(out["upJobs"], "This ends: make all; terminal build.")
-        posts = [c for c in out["calls"] if c.startswith("POST ")]
-        self.assertEqual(posts, ["POST /api/plugins/horos/machines/box-a/agent/upgrade",
-                                 "POST /api/plugins/horos/machines/box-a/agent/uninstall"])
-        for i, c in enumerate(out["calls"]):
-            if c.startswith("POST "):
-                self.assertEqual(json.loads(out["bodies"][i]), {"confirm": True})
+        posts = [i for i, c in enumerate(out["calls"]) if c.startswith("POST ")]
+        self.assertEqual([out["calls"][i] for i in posts], ["POST /api/plugins/horos/machines/box-a/agent/upgrade",
+                                                            "POST /api/plugins/horos/machines/box-a/agent/uninstall"])
+        # each click carries the destination of the status read that its own confirm showed
+        self.assertEqual([json.loads(out["bodies"][i]) for i in posts],
+                         [{"confirm": True, "destination": r["destination"]} for r in run["status_reads"]])
 
     def test_the_stats_poll_is_armed_and_stops_when_the_row_closes(self):
         out = probe("panel", "panel-close")["panel"]
@@ -351,6 +362,71 @@ class DesktopAgentPanel(unittest.TestCase):
         self.assertFalse(any(out["armed"]))
         self.assertTrue(all(out["after_close"]))      # every poll timer cancelled by the close
         self.assertTrue(out["gone"])
+
+
+class DesktopDestination(unittest.TestCase):
+    """2.5.0 page side: a lifecycle confirm holds for the ssh destination it showed. GET agent/status is read before the
+    confirm, which shows the alias and the address ssh resolves it to; the click sends that lookup's digest back. The
+    probe's routes refuse a click that carries any other digest, as the real ones do, so a flow that ends well sent it."""
+
+    STATUS = "GET /api/plugins/horos/machines/box-a/agent/status"
+    INSTALL = "POST /api/plugins/horos/machines/box-a/agent/install"
+
+    def test_every_lifecycle_confirm_shows_the_alias_and_the_address_the_status_read_gave(self):
+        runs = {"install": probe("ok", "agent"), "leave connected": probe("decom", "decom"),
+                "retire": probe("retire-connected", "retire-connected")}
+        shown = {name: (run["agent"]["confirm_text"], run["status_reads"][0]) for name, run in runs.items()}
+        panel = probe("panel", "panel")
+        shown["upgrade"] = (panel["panel"]["upText"], panel["status_reads"][0])
+        shown["uninstall"] = (panel["panel"]["decomText"], panel["status_reads"][1])
+        for name, (text, read) in shown.items():
+            with self.subTest(confirm=name):
+                self.assertIn(read["ssh_alias"], text)
+                self.assertIn(read["address"], text)
+                self.assertNotIn(read["destination"], text)     # the digest is for the route, not for the operator
+
+    def test_without_a_destination_that_ssh_resolves_nothing_is_asked_or_sent(self):
+        out = probe("target-unresolved", "agent")["agent"]
+        self.assertEqual((out["calls"], out["confirm_text"]), ([self.STATUS], None))
+        self.assertFalse(out["msg"].endswith("destination unresolved"))   # why, as advice: not the route's token spaced out
+
+    def test_a_destination_that_changed_after_the_confirm_is_refused_once_and_only_the_operator_asks_again(self):
+        run = probe("target-changed", "agent")
+        out, (first, now) = run["agent"], run["status_reads"]
+        self.assertEqual(out["calls"], [self.STATUS, self.INSTALL])        # one click, one POST: the page asks no second time
+        self.assertEqual(json.loads(out["bodies"][1]), {"confirm": True, "destination": first["destination"]})
+        self.assertFalse(out["dialog_left"])
+        # started again by the operator: a new read, a confirm that shows where the alias leads now, and a click that is taken
+        again = out["again"]
+        self.assertIn(now["address"], again["confirm_text"])
+        self.assertNotIn(first["address"], again["confirm_text"])
+        self.assertEqual(again["calls"][2:5], [self.STATUS, self.INSTALL, "GET /api/plugins/horos/entities"])
+        self.assertEqual(json.loads(again["bodies"][3]), {"confirm": True, "destination": now["destination"]})
+
+    def test_a_console_socket_that_the_server_refuses_is_not_dialled_again(self):
+        life = probe("ok", "refused-socket")["life"]                    # two consoles; the first one's nonce is refused
+        self.assertEqual((life["retries"], life["dials"]), (0, 2))
+        self.assertNotIn("4403", life["status"])                         # said in words, not as a close code
+
+    def test_a_changed_destination_reads_the_same_on_the_install_console_and_credential_confirms(self):
+        said = probe("creds-changed", "creds")["creds"]["msg"]          # the Rotate confirm's refusal is the sentence alone
+        self.assertNotEqual(said, "destination changed")                 # a sentence of its own, not the token spaced out
+        self.assertTrue(probe("target-changed", "agent")["agent"]["msg"].endswith(said))
+        self.assertTrue(probe("ok", "refused-socket")["life"]["status"].endswith(said))
+
+    def test_a_retire_that_removes_a_helper_carries_the_destination_and_any_other_carries_none(self):
+        retire = "POST /api/plugins/horos/machines/box-a/retire"
+
+        def posts(run):
+            out = run["agent"]
+            return [(c, json.loads(out["bodies"][i])) for i, c in enumerate(out["calls"]) if c.startswith("POST ")]
+        helper, plain = probe("retire-helper", "retire"), probe("ok", "retire")
+        # not connected, with the helper a failed install left: one retire, which uninstalls, with what its confirm showed
+        self.assertEqual(posts(helper), [(retire, click(helper))])
+        self.assertIn(helper["status_reads"][0]["address"], helper["agent"]["confirm_text"])
+        # the status read says there is no helper: the confirm alone, as before
+        self.assertEqual(posts(plain), [(retire, {"confirm": True})])
+        self.assertNotIn(plain["status_reads"][0]["address"], plain["agent"]["confirm_text"])
 
 
 class DesktopResources(unittest.TestCase):
@@ -491,6 +567,11 @@ class DesktopPolicyEditor(unittest.TestCase):
         out = probe("policy", "policy-cancel")["policy"]
         self.assertEqual(out["puts"], 0)
         self.assertFalse(out["dialog_left"])
+
+    def test_an_observe_level_says_that_it_limits_agents_to_reading_and_another_level_does_not(self):
+        self.assertIn("staging", probe("policy", "policy")["policy"]["level"])   # the probe machine's level, by name
+        dev = probe("policy-dev", "policy")["policy"]                             # dev leaves agents what the policy allows
+        self.assertEqual((dev["section"], dev["level"]), (True, None))
 
 
 class DesktopMultiConsole(unittest.TestCase):
@@ -853,9 +934,10 @@ class DesktopNotes(unittest.TestCase):
         self.assertEqual(c["shown"]["notes"]["text"], "on a connected machine")
 
     def test_notes_typed_in_the_save_that_enters_connected_follow_the_install_in_one_patch(self):
-        i = probe("notes", "notes-install")["notes"]
+        run = probe("notes", "notes-install")
+        i = run["notes"]
         self.assertEqual((i["before"], i["dialog"]), ([], True))                 # nothing is sent before the install confirm
-        self.assertEqual(i["sent"], [{"call": "POST " + self.MACHINES + "box-a/agent/install", "body": {"confirm": True}}]
+        self.assertEqual(i["sent"], [{"call": "POST " + self.MACHINES + "box-a/agent/install", "body": click(run)}]
                          + self.patch("box-a", "typed with the install"))
         self.assertEqual((i["msg"]["kind"], i["form_left"]), ("ok", False))
 
@@ -985,20 +1067,27 @@ class DesktopAliasPicker(unittest.TestCase):
         o = probe("parity-empty", "alias-open")["alias"]
         self.assertEqual((self.values(o["add"]), o["add"]["state"], o["edit"]["state"]), ([""], "empty", "empty"))
 
-    def test_an_alias_picked_in_the_save_that_enters_connected_is_written_before_the_install(self):
-        i, path = probe("parity", "alias-install")["alias"], self.MACHINES + "/box-a"
-        self.assertEqual(i["before"], [])                                       # nothing is sent before the install confirm
+    def test_an_alias_picked_in_the_save_that_enters_connected_is_written_before_the_install_is_asked(self):
+        run, path = probe("parity", "alias-install"), self.MACHINES + "/box-a"
+        i = run["alias"]
+        self.assertEqual(i["before"], [{"call": "PATCH " + path, "body": {"ssh_alias": "box-b"}}])   # the confirm shows where it leads
         self.assertIn("box-b", i["confirm_text"])                               # which names the alias the install will use
-        self.assertEqual(i["sent"], [{"call": "PATCH " + path, "body": {"ssh_alias": "box-b"}},
-                                     {"call": "POST " + path + "/agent/install", "body": {"confirm": True}},
+        self.assertIn(run["status_reads"][0]["address"], i["confirm_text"])     # and the address that alias resolves to
+        self.assertEqual(i["sent"], [{"call": "POST " + path + "/agent/install", "body": click(run)},
                                      {"call": "PATCH " + path, "body": {"notes": "typed with the install"}}])
         self.assertEqual((i["msg"]["kind"], i["form_left"]), ("ok", False))
 
-    def test_a_refused_alias_stops_the_install_before_it_starts(self):
+    def test_a_refused_alias_stops_the_install_before_it_is_asked(self):
         i = probe("parity", "alias-install-refused")["alias"]
-        self.assertEqual([c["call"].split()[0] for c in i["sent"]], ["PATCH"])  # no install, and no later PATCH
+        self.assertEqual([c["call"].split()[0] for c in i["before"]], ["PATCH"])
+        self.assertEqual((i["confirm_text"], i["sent"]), (None, []))            # no confirm, no install, and no later PATCH
         self.assertEqual((i["msg"]["kind"], i["form_left"]), ("error", True))
         self.assertIn(i["refused"], i["msg"]["text"])
+
+    def test_cancelling_the_install_keeps_the_alias_that_was_written_and_reports_it(self):
+        i = probe("parity", "alias-install-cancel")["alias"]
+        self.assertEqual((i["sent"], i["form_left"]), ([], True))               # no install, and no later PATCH
+        self.assertEqual((i["console"], i["msg"]["kind"]), ("box-b", "info"))   # the list shows the stored alias; a line says so
 
 
 class DesktopCredentialForms(unittest.TestCase):
@@ -1175,6 +1264,12 @@ class DesktopBoundAgents(unittest.TestCase):
         self.assertEqual(r["sent"], [{"call": "PUT " + self.BIND + "nope", "body": None}])
         self.assertIn(text, r["msg"]["text"])
         self.assertEqual((r["msg"]["kind"], r["said"], r["left"], r["kept"], r["same"]), ("error", r["msg"]["text"], True, "nope", True))
+
+    def test_a_bind_refused_for_a_profile_that_cannot_see_the_machine_shows_the_routes_own_text(self):
+        r, text = self.b["bind"]["unseen"], self.b["refused"]["unseen"]
+        self.assertEqual(r["sent"], [{"call": "PUT " + self.BIND + "outsider", "body": None}])
+        self.assertIn(text, r["msg"]["text"])                                   # as sent: the setting it names keeps its underscore
+        self.assertEqual((r["msg"]["kind"], r["said"], r["left"], r["same"]), ("error", r["msg"]["text"], True, True))
 
     def test_a_failed_bind_says_so_and_keeps_the_ticks(self):
         r = self.b["bind"]["failed"]

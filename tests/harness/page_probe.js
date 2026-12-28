@@ -1,6 +1,7 @@
 // Runs the SHIPPED dashboard/dist/index.js (unmodified) against a stub __HERMES_PLUGIN_SDK__ /
 // __HERMES_PLUGINS__ and a tiny fake DOM, clicks Console -> Confirm, and prints what the page did.
-//   node page_probe.js <index.js> <ok|no-plugin-tickets|ticket-500|https>
+//   node page_probe.js <index.js> <ok|no-plugin-tickets|ticket-500|https|rolled-back|changed>
+// rolled-back / changed: the apply route answers a rolled-back rotation with its vault note / destination_changed.
 // The stub SDK's buildWsUrl returns a ?ticket= URL on purpose: a page that still dials through it is caught.
 "use strict";
 const fs = require("fs");
@@ -41,6 +42,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const CRED_A = { machine: "box-a", id: "login-key", kind: "ssh-key", purpose: "gateway login", vault_ref: "horos/login-key", login_user: "u", expires: null, last_rotated: null, state: "active", fingerprint: "SHA256:old", level: "production", status: "overdue" };
   const CRED_B = { machine: "box-f", id: "pw", kind: "password", purpose: null, vault_ref: "horos/pw", login_user: null, expires: "2027-01-01", last_rotated: null, state: "rotating", fingerprint: null, level: "production", status: "expiring" };
   const PLAN = { plan_id: "p".repeat(32), machine: "box-a", machines: ["box-a"], cred: "login-key", kind: "ssh-key", level: "production", actor: { kind: "operator" }, online: false, verified: false, findings: [], bindable: true, old_fp: "SHA256:old", steps: ["step one", "step two"], rollback: "restore snapshot", gates: { allowed: true, reason: null, confirm: "typed_id" }, revision: "r", created_at: 1, expires_at: 601 };
+  const VAULT_NOTE = "the vault item holds a key that no machine accepts";
+  const ROLLED_BACK = { detail: "rolled_back:conflict", outcome: "rolled_back", state: "active", plan_id: PLAN.plan_id, machine: "box-a", cred: "login-key", machines: ["box-a"],
+    old_fp: "SHA256:old", new_fp: "SHA256:new", failed_step: 4, error: "conflict", vault_note: VAULT_NOTE };
   const ctx = {
     document: { createElement: mkEl },
     TextDecoder, JSON, Promise, encodeURIComponent, setTimeout,
@@ -59,7 +63,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       if (url.indexOf("/machines/") >= 0 && (url.endsWith("/credentials") || url.endsWith("/credentials/"))) return json(200, { credentials: url.indexOf("box-a") >= 0 ? [CRED_A] : [CRED_B] });
       if (url.endsWith("/credentials")) return json(200, { credentials: [CRED_A, CRED_B], counts: { overdue: 1, expiring: 1, expired: 0, due: 0 } });
       if (url.endsWith("/plan")) return json(200, PLAN);
-      if (url.endsWith("/apply")) return json(501, { detail: "not_implemented" });
+      if (url.endsWith("/apply")) return mode === "rolled-back" ? json(409, ROLLED_BACK) : mode === "changed" ? json(409, { detail: "destination_changed" }) : json(501, { detail: "not_implemented" });
       if (url.endsWith("/nonce")) return json(200, { nonce: "NONCE1" });
       return json(404, {});
     },
@@ -99,6 +103,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     if (idIn) idIn.value = "box-a";
     click(find(mount, "horos-cred-rotate-ok")); await sleep(60);
     out.msg = (find(mount, "horos-msg") || { textContent: null }).textContent;
+    out.vault_note = VAULT_NOTE;
     click(btnFor("box-f")); await sleep(30);
     out.interrupted = !!find(mount, "horos-interrupted");
     const fz = findAllId(mount, "horos-cred-rotate").filter((b) => b.title && /frozen/i.test(b.title));

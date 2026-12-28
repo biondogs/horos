@@ -123,5 +123,22 @@ class Cr38Parity(unittest.TestCase):
             self.assertIn(REF_NOTE, src)
 
 
+class RotationRefusals(unittest.TestCase):
+    """2.5.0: what both shipped pages say when a confirmed rotation did not rotate. The probes' apply route answers as the
+    real one does: a rolled-back rotation with the route's note on the vault item, or destination_changed."""
+
+    def pages(self, desktop_mode, dist_mode):
+        return probe(PLUGIN_JS, DESKTOP_PROBE, desktop_mode, "creds")["creds"], probe(OLD_JS, PAGE_PROBE, dist_mode, "creds")
+
+    def test_a_rolled_back_rotation_shows_what_the_route_says_the_vault_item_holds(self):
+        for page in self.pages("creds-rolled-back", "rolled-back"):
+            self.assertIn(page["vault_note"], page["msg"])
+
+    def test_a_changed_destination_is_one_sentence_on_both_pages_and_not_the_routes_token(self):
+        desktop, dist = self.pages("creds-changed", "changed")
+        self.assertEqual(desktop["msg"], dist["msg"])
+        self.assertNotEqual(desktop["msg"], "destination changed")   # a sentence of its own, not the token spaced out
+
+
 if __name__ == "__main__":
     unittest.main()
