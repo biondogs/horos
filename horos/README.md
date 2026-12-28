@@ -33,14 +33,14 @@ source repository root, not part of the install.
   turned on and, on a shared home, the files other machines still need. Credential rotation (you confirm each plan) changes
   the login user's SSH key list and installs issued certificates on the machine, through that agent.
 - **On the gateway.** It reads the gateway's ssh config (Host aliases) and the keys ssh uses; it writes its own data
-  dir (inventory, health, audit log, plans, certificates). Binding a profile edits that profile's `config.yaml` through
-  `hermes config set`. Background work: the health scheduler, one bridge per connected machine, ssh-cert auto-renewal.
+  dir (inventory, health, audit log, plans, certificates), one per Hermes profile unless you share it (see *Profiles*).
+  Binding a profile edits that profile's `config.yaml` through `hermes config set`, which gets none of the gateway's secrets. Background work: the health scheduler, one bridge per connected machine, ssh-cert auto-renewal.
 - **Secrets.** Horos stores vault reference names only, never values. The vault session (`BW_SESSION`) is its
   `bw_session` secret setting, read through Hermes' secret route.
 - **In your chats.** When a command that an agent started on a machine outlasts the call, Horos posts one message to that session
   when it ends: machine, exit code, duration and handle, never output. Only if you set `allow_gateway_injection` (see *Long commands*).
-- **Agents.** Hermes agents act on machines only through the `hw_*` tools and the level's policy, or through a bound
-  terminal; the ssh guard refuses an agent's own ssh to an inventory machine unless you allow it for that machine
+- **Agents.** Hermes agents act on machines only through the `hw_*` tools or a bound terminal, within the machine's level and
+  policy. They cannot widen their own access: unfreezing, raising contact, changing type or board and retiring are yours; the ssh guard refuses an agent's own ssh to an inventory machine unless you allow it for that machine
   (`hw ssh <machine> allow`, default blocked). Every refusal is audited, and so is every call that setting lets through.
 
 ## What is in it
@@ -65,7 +65,11 @@ Release 2 (v2.0.0):
 - **Contact policy, per machine, default `never`.** `never`: never contacted. `on-request`:
   contacted only by an explicit `hw probe <machine>` or a Check now click. `watched`: also included in the
   scheduled health sweep and `hw discover`. `connected`: the machine runs the Horos agent; operator-only
-  (see *Remote agent*). Only the operator's words raise contact.
+  (see *Remote agent*). Only the operator raises contact; an agent's tool can lower it.
+- **Operator-only changes.** The shared tool handlers, and so Hermes and the MCP server alike, refuse an agent that wants to
+  unfreeze a machine, raise its contact, leave `connected`, change its type or board, or retire it. The refusal names the
+  `hermes hw` command to ask the operator for and is audited as `operator_only`. Agents may still freeze a machine, lower
+  its contact, and add one at contact `never`; a type they give is stored as `proposed_type`.
 - **Precedence** (one function, `store.effective_contact`): an explicit `contact` field wins; an
   invalid value means `never`; with no `contact` the effective contact is the level default (`never` at every
   level) whatever a leftover `watched` flag says (the loader never guesses). Writes keep `contact` and the `watched`
@@ -90,18 +94,16 @@ Release 2 (v2.0.0):
   `console: disabled` means no Console or URL buttons and a refused nonce (`console_disabled`); `confirm` is
   the normal nonce-confirmed, audited session. `agent_actions` (`none`; `observe` = read; `propose` = may write)
   is reported on each record, in `hw list` (`console=... agent=... ssh=... policy=...`), `hw report` and the dashboard `/entities`
-  JSON; the MCP server gates writes on it. `agent=` is what the level allows by default; `policy=` is what is installed on the
-  machine (its preset, `+edited` when it was changed), and that one decides what the machine's agent does. An unknown
+  JSON. It is a ceiling: at `observe` agents only read, whatever policy is installed on the machine, through the `hw_*`
+  tools, the MCP server and a bound terminal. `policy=` is what is installed (its preset, `+edited` when it was changed); it
+  can narrow the level, never widen it. To let agents act on a machine, change its type to `test` or `dev`. An unknown
   `type` is treated as `restricted`.
 
-  Restricted is sticky: retyping a restricted machine is operator-only (`hw type`, dashboard; the `hw_type`
-  agent tool is refused), and entering restricted resets contact to `never` (watched off). A `restricted`
-  machine refuses `hw_add`, `hw_contact` and `hw_watch` calls that raise its contact above `never`; the
-  operator path (`hw` CLI, dashboard click) may still set it.
+  Entering `restricted` resets contact to `never` (watched off); the operator (`hw` CLI, dashboard click) may raise it again.
 - There are no built-in host names, exclusions or seeds. Who may be contacted comes only from
   each record's contact policy.
 - Untagged records (no `type`) report `production` and are capped `L0`. Discovery only writes
-  `proposed_type`; `hw_type` (operator) sets `type`.
+  `proposed_type`; the operator sets `type` (`hw type` or the page).
 - `lock: frozen` refuses type, watch, contact, agent ssh and retire changes (unlock first).
 - Vault entries are reference names, never values. The plugin stores no credentials.
 - No tool opens a session. The dashboard's health check runs `ssh` to a machine's recorded console alias, but only
@@ -116,17 +118,17 @@ Agent tools (declared in `sdk_tools.py`; each reads or edits the inventory file 
 | tool | arguments | does |
 |---|---|---|
 | `hw_list` | `board`, `type`, `watched`, `contact` (all optional) | list machines |
-| `hw_add` | `machine`, `board`, `access`; optional `type`, `contact`, `vault` | add a machine (contact `never` unless given) |
-| `hw_retire` | `machine` | remove a machine; refused when frozen |
-| `hw_type` | `machine`, `type` | set the level; operator-confirmed only |
-| `hw_board` | `machine`, `board` | move to another board; refused when frozen; a restricted machine is operator-only |
-| `hw_lock` | `machine`, `lock` (`none`/`frozen`) | lock or unlock |
-| `hw_watch` | `machine`, `state` (`on`/`off`) | on = contact `watched` |
-| `hw_contact` | `machine`, `contact` (`never`/`on-request`/`watched`) | set contact; `connected` is refused here |
+| `hw_add` | `machine`, `board`, `access`; optional `type`, `contact`, `vault` | add a machine at contact `never`; the type is stored as a proposal |
+| `hw_retire` | `machine` | operator-only: answers with the command to ask for |
+| `hw_type` | `machine`, `type` | operator-only, as above |
+| `hw_board` | `machine`, `board` | operator-only, as above |
+| `hw_lock` | `machine`, `lock` (`none`/`frozen`) | freeze; unfreezing is operator-only |
+| `hw_watch` | `machine`, `state` (`on`/`off`) | off lowers contact; on is operator-only |
+| `hw_contact` | `machine`, `contact` (`never`/`on-request`/`watched`) | lower contact; raising it is operator-only |
 | `hw_report` | `format` (`md`/`json`) | render the report, with health |
 
 On a connected machine, seventeen agent tools (`agent_tools.py`, spec 9.2) act through the agent daemon; each takes
-`machine` first and refuses without agent access or policy:
+`machine` first and refuses without agent access or policy, and refuses to write at a level that only observes:
 
 | tool | arguments | does |
 |---|---|---|
@@ -205,7 +207,8 @@ plugins:
 ```
 | key | default |
 |---|---|
-| `inventory_path` | empty = `$HERMES_HOME/plugin-data/horos/inventory.yaml` |
+| `inventory_path` | empty = `plugin-data/horos/inventory.yaml` in the home of the profile that is served |
+| `shared_with` | `[]` — names of the profiles that use the default profile's Horos data; read from the default profile's `config.yaml` only (see *Profiles*) |
 | `discovery` | `false` — `hw discover` does nothing until true |
 | `probe_runner` | empty = the shipped `SshRunner` (one `ssh` to the machine's console alias, see below). `none` = no transport (checks answer `unknown`, the scheduler stays off). Operator-set `module:function`: a `(machine, access)` callable (or `wants_record = True` and `(record)`), raising on failure |
 | `health_interval_s` | `300`; `0` turns the scheduler off; values below `30` are raised to `30` |
@@ -220,6 +223,16 @@ plugins:
 
 A value of the wrong type falls back to its default. A pre-rename `plugins.entries` key without `horos`
 makes the plugin refuse to load; rename the key.
+
+## Profiles
+Each Hermes profile has its own Horos data: inventory, teams, health, audit log, plans and certificates, in
+`plugin-data/horos` of that profile's home. This also holds when one gateway serves several profiles. To let named profiles use the
+default profile's data, list them in the default profile's `config.yaml`:
+```
+hermes -p default config set plugins.entries.horos.settings.shared_with '["coder", "ops"]'
+```
+Only that file decides, so a profile cannot add itself, and a list Horos cannot read shares nothing. It counts from the next call. A
+profile without an inventory of its own is told where the default profile's is and which setting shares it.
 
 ## Inventory page and health (R1)
 The Horos page (webapp `#/horos`) shows every record in a table (machine, board, type, access, lock,
@@ -251,7 +264,8 @@ scheduler thread on first use. Nothing is contacted unless a record qualifies:
 - **How:** exactly one `ssh -F <config> -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1 -- <alias> true`
   per check, with the record's `console.ssh_alias`. A record without an alias, or whose alias is not a literal
   `Host` in the checked config, runs nothing and reads `unknown`. ssh exit 0 = `up`; any other exit or the
-  deadline = `down`. The remote command is `true`: nothing is read from or changed on the machine.
+  deadline = `down`. The remote command is `true`: nothing is read from or changed on the machine. A local `ssh -G <alias>` runs
+  first; it reads the config and logs in nowhere.
 - **Which ssh config:** one file, `<home>/.ssh/config` where home is `$HOME` of the Hermes process (passwd home if
   `$HOME` is unset). It is both the file the alias is checked in and the file ssh reads (`-F`). ssh itself
   resolves a *relative* `Include` against the passwd home's `~/.ssh`; the check looks there too. Keys and
@@ -284,9 +298,10 @@ non-empty alias puts `ssh` in the console kinds; `""` drops ssh and keeps the ur
 that isn't a literal `Host`, and `GET /ssh-hosts` returns `{"hosts": [...]}`, the literal aliases the page offers.
 - **ssh**: click -> confirm dialog naming entity id and alias -> `POST .../console/<id>/nonce` with
   `{"confirm": true}` -> WebSocket `.../console/ws`, first frame `{"nonce": ...}`. The server spawns exactly
-  `["ssh","--",<alias>]` on a PTY (env allow-list, `PATH=/usr/bin:/bin`); the alias must be a literal `Host`
-  token in the server user's `~/.ssh/config` or an `Include` of it. The client never sends an alias, argv,
-  command, env or path.
+  `["ssh","-F",<config>,"-o","ControlPath=none","--",<alias>]` on a PTY (env allow-list, `PATH=/usr/bin:/bin`); the alias must
+  be a literal `Host` token in the server user's `~/.ssh/config` (that is `<config>`) or an `Include` of it. The client never
+  sends an alias, argv, command, env or path. The nonce is good for the ssh destination it was made for: when the alias or
+  what `ssh -G` resolves for it has changed since the confirm, the server refuses with `destination_changed`.
 - **url**: a plain `<a target=_blank rel="noopener noreferrer">`; the server never fetches it.
 - **Multi-terminal (R2 item 6).** Several sessions can be open at once (`console.max_sessions_per_user` default 2,
   `console.max_sessions_global` default 4). Every session is its own confirm, nonce, WebSocket and audit pair; each
@@ -354,6 +369,11 @@ connected machine or to ask the operator otherwise, and is audited as `ssh_guard
 (command sha256 and length only, never the command). It is best effort against a model, not a sandbox: an obfuscated command can slip
 past. A guard error fails open (logged), so a broken inventory cannot take the terminal down. Setting: `ssh_guard`.
 
+**The operator's CLI.** `hermes hw` acts as the operator, so the same hook refuses an agent's `terminal` or `execute_code` call that
+runs a `hermes hw` command which changes something (audited as `operator_cli_refused`); reading ones such as `hw list` pass. This
+does not depend on `ssh_guard`. It is a guardrail too: whoever has a shell under the gateway's own account can also edit the
+inventory file itself.
+
 **Agent ssh, per machine.** The helper runs on Linux only, so on a macOS or Windows machine an agent has no way in when
 that machine's own agent is down. The record field `agent_ssh` lets agents ssh to that one machine: `allowed`, or
 `blocked` (the default; an absent or mistyped value is `blocked`). It is independent of `contact`.
@@ -383,8 +403,8 @@ The plugin registers a `horos` terminal backend (`plugin.provider`, `terminal_ba
 That profile's `terminal` tool, the file tools (which run through the backend's `execute()`), `execute_code` and
 background commands then run on the machine through its `horos-agentd`, over the gateway's pooled bridge, as
 `exec.script` with the command as the script body (no ssh string, no quoting). Every command passes the same checks
-as `hw_exec`/`hw_script`: the record's agent access (connected, live agent, not frozen, level allows agent actions)
-and the machine's agent policy; a refused command runs nothing and returns exit code 126 with Horos's reason.
+as `hw_exec`/`hw_script`: the record's agent access (connected, live agent, not frozen), its level (a terminal counts as a
+write, so only test, dev and prototype machines take one) and the machine's agent policy; a refused command runs nothing and returns exit code 126 with Horos's reason.
 Commands start in the machine's home; Hermes' dangerous-command approval stays on (`skip_container_guards` is false).
 Hermes chooses the backend per profile, never per session, so a machine is bound to an agent profile (for example a
 dedicated kanban worker), not switched mid-chat. The file tools judge paths lexically against
@@ -396,7 +416,9 @@ backends; keep the default in-process isolation.
 Binding a profile writes the two keys above into that profile's `config.yaml` through Hermes' own CLI, run as argv
 (no shell): `hermes -p <profile> config set terminal.backend horos`, then `hermes -p <profile> config set
 plugins.entries.horos.settings.terminal_machine <machine>`. Even `default` is explicit so a different active profile
-is never selected by mistake. Unbinding runs `config unset` on both keys and refuses non-Horos backends.
+is never selected by mistake. The command starts with a short allow-list of environment variables (path, home, locale): no token,
+no vault session and no profile of the gateway. A profile that cannot see the machine, because it has its own inventory or its
+team has other boards, is refused before anything runs. Unbinding runs `config unset` on both keys and refuses non-Horos backends.
 The machine must be in the inventory and the profile one Hermes knows. Each successful change is audited
 as `agent_bound` or `agent_unbound` (profile, machine, who). The `HERMES_WRITE_SAFE_ROOT` note above still applies to a
 bound profile.
@@ -430,12 +452,14 @@ agent tools that only observe daemon state (`hw_proc_poll`, `hw_proc_read`, `hw_
 write, allowed only where the machine's level has `agent_actions: propose` (test, dev, prototype).
 At `none` (restricted) and `observe` (production, staging, untagged) the call returns an MCP tool error
 (`isError: true`) naming the level and the rule, and the inventory file is not touched. `hw_add` is judged by
-the type it is given. Tests: `tests/test_mcp.py`.
+the type it is given. The operator-only changes (see *Rules built in*) are refused at every level. The server works on the
+inventory file you give it, whatever profile that belongs to. Tests: `tests/test_mcp.py`.
 
 ## Teams and machine notes (R2-04 T1)
 A team ties Horos hardware boards to Hermes kanban boards and agent profiles, all on the one Hermes hub. Members of a
 team reach only the machines on their team's hardware boards. Teams live in `teams.yaml` in the Horos data dir
-(`teams.py`), written atomically with mode 0600.
+(`teams.py`), written atomically with mode 0600. Profiles that are to work in one team must share the default profile's data
+(`shared_with`, see *Profiles*): a profile with data of its own has its own teams and machines.
 
 **Who is scoped.** The agent paths are: all seventeen agent tools and the `horos` terminal backend (both go through
 `agent_tools._entity`, where the team check runs first, before the level and policy checks), and the inventory tool
@@ -542,7 +566,7 @@ Status: M1 (daemon core), M2 (client, `connected` contact, record `agent` block,
 `agent_lifecycle.py` (pinned artifacts from `<plugin data dir>/agentd/PINNED.json` + binaries, upload over ssh,
 `self-test --expect-sha256`, then the daemon's own `install`/`uninstall`), the operator CLI
 `hw agent <install|upgrade|uninstall|status|jobs> <machine>` and the dashboard routes
-`POST /api/plugins/horos/machines/<id>/agent/install|upgrade|uninstall` (body `{"confirm": true}`, optional
+`POST /api/plugins/horos/machines/<id>/agent/install|upgrade|uninstall` (body `{"confirm": true, "destination": <as GET .../agent/status shows it>}`, optional
 `unit`, `force_forget`) plus `GET .../agent/status` (signed-in session only), and the page's install and
 decommission confirms. M4 ships the eight `hw_*` agent tools of spec 9.2 (`agent_tools.py`, see *Tools and CLI*;
 refuse without agent access or policy, structured JSON results, the client policy pre-check surfaces the refusing
@@ -570,7 +594,7 @@ contains a site-specific string: keep examples and docs generic.
 
 Live check (C14): `tests/fixtures/sshd/run.sh "<dir>"` builds a disposable sshd container (debian pinned by digest).
 In Bash, `source "<dir>/env.sh"` then `python3 -m unittest tests.test_console.C14Live`; tear down with
-`docker rm -f "$HOROS_SSHD_NAME"`. Production argv stays exactly `["ssh","--",alias]` (C1).
+`docker rm -f "$HOROS_SSHD_NAME"`. The argv is the one in *Console button* (C1).
 Browser check: `tests/harness/serve.py` + `tests/harness/browser_session.py` (headless Chromium over CDP).
 Daemon tests: `cargo test` in `agentd/`. With `HOROS_E2E_AGENTD_BIN=<x86_64-linux build>`, `tests/test_agent_lifecycle.py` also
 runs the real daemon in background mode over ssh, on a fixture login with no systemd, sudo or linger.

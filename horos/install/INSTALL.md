@@ -5,7 +5,8 @@ Plugin id `horos`, version from `plugin.yaml`. Placeholders: `GW` = the gateway 
 Plugin paths are relative to `horos/` in the checkout or `HH/plugins/horos/` after installation.
 Nothing here is required beyond step 1-3; steps 4-6 are optional.
 
-**Needs Hermes 1.1.1 or newer** (`hermes --version`): Horos 2.4 is built on the Python SDK that comes with it.
+**Needs Hermes 1.1.1 or newer** (`hermes --version`): Horos is built on the Python SDK that comes with it. Coming from an older
+Horos? Read *Upgrade* below first: 2.5 changes what agents may do on staging machines and which profile sees which machines.
 
 ## Quick start: your first machine
 Everything here runs as the user that runs the gateway. `web-01` stands for your machine, `ops` for the login on it.
@@ -27,7 +28,7 @@ Everything here runs as the user that runs the gateway. `web-01` stands for your
    ```
    The sha256 values in `PINNED.json` must be the ones the release names.
 4. **Add the machine and connect it.** The type decides what agents may do there: `dev` allows commands and changes,
-   `production` only reading.
+   `staging` and `production` only reading.
    ```
    hermes hw add web-01 lab ssh --type dev
    hermes hw console web-01 --kind ssh --ssh-alias web-01
@@ -97,8 +98,12 @@ standalone copy of `desktop/plugin.js` is needed or supported.
 
 ## 3. Config (optional)
 Nothing is required. Defaults: `probe_runner` empty (the shipped ssh runner), `health_interval_s` 300, discovery
-off, nothing notified, inventory at `HH/plugin-data/horos/inventory.yaml`. Anything you set goes only under
+off, nothing notified, inventory at `HH/plugin-data/horos/inventory.yaml`, one per Hermes profile. Anything you set goes only under
 `plugins.entries.horos.settings` in `HH/config.yaml`; keys are listed in `README.md`.
+
+**Several profiles.** Each profile has its own machines. To let others use the default profile's, name them in its config:
+`hermes -p default config set plugins.entries.horos.settings.shared_with '["coder", "ops"]'`. Teams, and binding a profile to a
+machine of the default profile, need this. See *Profiles* in `README.md`.
 
 Seed records (optional): fill in `seed-real-targets.yaml`, then `hermes hw import <file>`. It validates the whole
 file first and is idempotent by machine. Contact is `never` unless a record says otherwise; set it with
@@ -135,7 +140,8 @@ mcp_servers:
     args: ["-m", "horos.mcp_server", "--inventory", "HH/plugin-data/horos/inventory.yaml"]
     cwd: HH/plugins   # the directory that contains the `horos` package
 ```
-Writes are refused unless the machine's level has `agent_actions: propose` (test, dev, prototype).
+Writes are refused unless the machine's level has `agent_actions: propose` (test, dev, prototype). What only the operator may
+change (see *Rules built in* in `README.md`) is refused at every level.
 
 ## 6. Remote agent (R2-01)
 Opt-in: a machine runs `horos-agentd` only when its contact is `connected`, which only the operator sets (the
@@ -170,12 +176,15 @@ hermes hw agent jobs <machine>
 An upgrade, an uninstall and a retire end the background jobs and terminals on the machine. They name them first, also with
 `--yes`; `jobs` lists them without changing anything.
 The same three actions are dashboard routes (`POST /api/plugins/horos/machines/<id>/agent/install|upgrade|
-uninstall` with `{"confirm": true}`, optional `unit` and `force_forget`, plus `GET .../agent/status`), and the
+uninstall` with `{"confirm": true, "destination": ...}`, optional `unit` and `force_forget`, plus `GET .../agent/status`, which
+shows the destination; another one, or none, answers 409 `destination_changed`), and the
 Horos page installs the agent when you set a machine's contact to `connected` and uninstalls it when you
-leave `connected` or retire the machine (each behind a confirm). A frozen machine refuses the install.
+leave `connected` or retire the machine (each behind a confirm). The confirm shows the ssh alias with user, host and port. If the
+alias leads elsewhere by the time you answer, nothing is installed there. A frozen machine refuses the install.
 
-**Agent policy.** Each level installs with a preset: `observe` (restricted, production, untagged), `operate`
-(staging) or `full` (test, dev, prototype — `operate` plus `pty` and `sudo`). On a connected machine the Horos
+**Agent policy.** Each level installs with a preset: `observe` (restricted, production, untagged, staging) or `full` (test, dev,
+prototype); `operate`, which is `full` without `pty` and `sudo`, is there to choose. The level is a ceiling: on production,
+staging and untagged machines agents only read, whatever policy you install. On a connected machine the Horos
 page's details row has an **Agent policy** section: the preset select, one toggle per group, read/write/deny path
 lists and the limits, plus **Reset to preset** and **Save** (each behind a confirm). Saving stores the policy on
 the record and pushes it to the running daemon; a frozen or no-access machine stores without pushing. The same
@@ -298,16 +307,27 @@ hw cred ca-check <machine> [--id ID]               print the operator CA checkli
 ```
 
 **Rotation** is two-phase: plan, then the operator's explicit yes, then apply. A plan is offline by default (a pure
-function of the inventory, always allowed); when the machine has a connected agent the online form adds a read-only
+function of the inventory and the gateway's ssh config, always allowed); when the machine has a connected agent the online form adds a read-only
 preflight through the agent's key-list read. Apply needs the machine's **agent** (contact `connected`): a machine
 without one refuses with `needs_agent` (there is no ssh fallback). Gates, refused with their token: `frozen` on any
 touched machine; `contact_never`; `restricted` unless the credential carries `rotation.allow_restricted: true`;
 production (and untagged) needs `--yes --confirm-id <machine>` (page: the typed machine id); a stale plan, a bad nonce,
-a locked vault or a concurrent apply refuse too. Apply adds the new key, proves it logs in on a fresh connection, then
-revokes the old one, and rolls back on any failure (the old key keeps working until the revoke is proven). An
-interrupted rotation leaves state `rotating`; `resume` continues it and `rollback` restores the snapshot, both
-confirm-gated. The new private key **replaces the file at `delivery.path` in place** (atomic, 0600); the previous file
-is kept beside it as `<path>.horos-prev` and removed only after the old key's revoke is verified.
+a locked vault or a concurrent apply refuse too. A plan and its confirm hold for the exact ssh destination of every machine they
+touch: after a change of the alias or of what ssh resolves for it, make a new plan. Apply stores the new key in the vault, adds it to the
+machine, proves it logs in on a fresh connection, then revokes the old one. A failure before the revoke rolls back: the machine's
+key list and the old private key at the delivery path are as before, and the old key keeps working. Once the revoke has begun there
+is no way back: the state is `failed:revoke` or `failed:finish`, and `resume` finishes the rotation. An interrupted rotation leaves
+state `rotating`; `resume` continues it and `rollback` undoes it, both confirm-gated. If the machine's ssh destination changes
+during a rotation, Horos stops and does not touch the new host.
+
+**The vault is not rolled back.** The new key replaces the value of the vault item in place, and Horos keeps no older one. After a
+rollback the item therefore holds the new key, which no machine accepts; the key in use is the one at the delivery path. The result
+says so, and the next rotation replaces the item. There is no grace period in which both keys stay valid: `rotation.grace_days` in
+an older record is accepted and has no effect. Horos holds a key, and the forms of it that it masks in logs, only while the
+operation runs.
+
+Where the new key goes: the private key **replaces the file at `delivery.path` in place** (atomic, 0600); the previous file
+is kept beside it as `<path>.horos-prev`, and overwritten and deleted only after the old key's revoke is verified.
 
 **SSH CA** (short-lived certificates instead of long-lived keys): the CA key lives in the vault (a secure note named
 by the credential's ref) or behind an operator signer command; Horos never writes it to disk and never creates it.
@@ -387,6 +407,29 @@ Repeat step 1, then restart the gateway. From the catalog that is `hermes plugin
 `hermes plugins install --force --ref` command with the new commit replaces the copy and leaves it enabled. Staged, 1a moves the running copy to `HH/plugin-backups/` and 1b-1c install and
 verify the new one. Inventory, `health.json` and `console-audit.jsonl` live in the plugin data dir
 and are untouched. The desktop-half switch persists in the browser; reload desktop plugins after the restart.
+
+**From 2.4.x to 2.5:**
+- **Update every profile.** `hermes profile create <name> --clone` gave a profile its own copy of Horos. List the copies:
+  `grep -H '^version' HH/plugins/horos/plugin.yaml HH/profiles/*/plugins/horos/plugin.yaml`. Repeat step 1 for each profile that has
+  one, with `hermes -p <name> ...`, and then restart the gateway. A copy that stays on 2.4 goes on reading and changing the inventory
+  that all profiles used to share.
+- **Machines are per profile now.** Nothing is moved or deleted. The default profile keeps the inventory; other profiles start
+  empty and are told so. To go on as before, name them:
+  `hermes -p default config set plugins.entries.horos.settings.shared_with '["coder", "ops"]'`. Do this for every profile that is in
+  a team or bound to a machine.
+- If the gateway itself ran as a named profile, the shared inventory is in that profile's `plugin-data/horos/`. Copy that folder to
+  `HH/plugin-data/horos/` of the default profile and set `shared_with`, or set `inventory_path` where you need it.
+- **Agents only read on staging, production and untagged machines**, also in a bound terminal and also where a wider policy is
+  installed. For a machine where agents must act, change its type: `hermes hw type <machine> dev` (or `test`). The installed policy
+  stays; `hermes hw agent policy <machine> --preset full` replaces it if it is narrower than you want.
+- **Agents can no longer** unfreeze a machine, raise its contact, change its type or board, or retire it. They name the command and
+  you run it. An agent that runs a changing `hermes hw` command in its own terminal is refused too.
+- The Console reads only the gateway user's `~/.ssh/config`, as the health checks and the helper already did. If it relied on
+  something in `/etc/ssh/ssh_config`, add these two lines at the end of that file: `Host *` and, below it,
+  `Include /etc/ssh/ssh_config`. Without the `Host *` it would count for the last host only.
+- Scripts that call the dashboard's install, upgrade, uninstall or retire routes must send the `destination` that
+  `GET .../agent/status` shows (step 6).
+- Machines on `horos-agentd` 0.3.0 need no update. Finish or roll back an interrupted key rotation before you upgrade.
 
 **From 2.3.0 or older to 2.4:**
 - Update Hermes to 1.1.1 or newer first; Horos 2.4 does not load on an older one.

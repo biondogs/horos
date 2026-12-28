@@ -68,8 +68,8 @@ URLs. Without it every container is always removed, even when a check or the sta
   `e2e-never` alias nothing may ever reach, a restricted box). Tools are dispatched through Hermes' own plugin manager and
   tool registry, the operator path is `hermes hw ...`, and health goes through the real gateway with the signed-in session.
   - *inventory / levels*: add via CLI and via the `hw_add` tool, `hw list` columns (`console=`, `agent=`), filters, type /
-    lock / retire, contact / watch, restricted refusals through the agent tools (CLI allowed, entering restricted drops
-    contact), `LEVEL_DEFAULTS` per record (CLI, tool and `/entities`), `migrate-contact` (dry run, write, 0600 backup,
+    lock / retire, contact / watch: the agent tools are refused what widens access and leave the inventory unchanged, the CLI does
+    it (entering restricted drops contact), `LEVEL_DEFAULTS` per record (CLI, tool and `/entities`), `migrate-contact` (dry run, write, 0600 backup,
     idempotent), `import /opt/data/plugins/horos/examples/seed.yaml` twice.
   - *health / metrics / report*: Check now on `e2e-remote` (up + latency), `e2e-down` (down with ssh's own error inside
     ~5 s, proving `ConnectionAttempts=1`), the never and restricted boxes (403 `contact_never`, not-monitored); the
@@ -77,12 +77,12 @@ URLs. Without it every container is always removed, even when a check or the sta
     `/entities` history) touches only watched machines; `GET .../metrics` (200 `text/plain; version=0.0.4`, `up` 1/0, 401
     anonymous), `/entities` JSON, `hw report` md + json with health.
   - *mcp / skill*: `python3 -m horos.mcp_server --inventory <container inventory>` run inside the container (initialize,
-    8 tools, `hw_list`, restricted writes refused with `isError` and the inventory bytes unchanged, a dev-level write
-    allowed and undone); `horos:horos` through `skill_view` is the repo's `horos/skills/horos/SKILL.md`.
+    29 tools, `hw_list`, restricted writes and, at dev level, the operator-only changes refused with `isError` and the inventory
+    bytes unchanged, freezing allowed and undone); `horos:horos` through `skill_view` is the repo's `horos/skills/horos/SKILL.md`.
   - *no ssh to a never box*: a wrapper at `/usr/local/bin/ssh` inside the container logs every spawned ssh; checks count
     calls per alias (`ssh -G`, a local config lookup, is no contact and counts only for the never alias, which must have none; `e2e-down` exactly the one click). It is removed at the end.
   - *cleanup*: the last check retires every machine, restores the ssh config and interval, then compares before/after
-    snapshots: `hw list`, plugin-data file names, the remote's home entries (`ls -A ~`). The container is removed anyway.
+    snapshots and requires one `operator_only` audit line at least per refused tool: `hw list`, plugin-data file names, the remote's home entries (`ls -A ~`). The container is removed anyway.
   - *skip*: the `health.updated` broadcast. `broadcast_plugin_event` is a logged no-op under `hermes gateway run` (it only
     reaches Desktop clients), so there is no stream to observe from this harness.
   - `http_raw` in `core_support.py` reads `HermesContainer._cookie` because `/metrics` is judged on its content type and
@@ -97,7 +97,7 @@ URLs. Without it every container is always removed, even when a check or the sta
   the Horos switch (stored in localStorage). Checks, each with a screenshot under `e2e-out/<ts>/`:
   1 inventory loaded (33 rows); 2 the last row's chevron expanded, `aria-expanded=true`, the inline row its next sibling
   and inside the viewport (`getBoundingClientRect`); 3 Edit focuses the first field, Escape closes and focus returns to
-  the chevron; 4 Console > Confirm gives a real PTY (`T=<token>; hostname; echo HOROS_E2E_$T`, the executed token
+  the chevron; 3c contact `connected` asks first and shows the ssh alias with user, host and port, Cancel changes nothing; 4 Console > Confirm gives a real PTY (`T=<token>; hostname; echo HOROS_E2E_$T`, the executed token
   line read back from the pane and the hostname compared with `ssh e2e-remote hostname`); 5 a second Console, both
   panes answer, split view; 6 the third is refused at the per-user limit with the reason shown and the buttons
   disabled; 7 closing one pane leaves the other answering and lifts the limit in the UI; 8 `console-audit.jsonl` holds
@@ -131,10 +131,10 @@ URLs. Without it every container is always removed, even when a check or the sta
   binaries into the container's plugin data dir, then checks: install (`auto` -> user unit, heartbeat through the
   bridge), upgrade (new pin flips the record to `update-available`, upgrade switches version and removes the old
   version dir), uninstall (record leaves `connected` to `on-request`, remote clean), a system-unit install through
-  the dashboard route then uninstall, a frozen machine's refused install (audited `refused`, no remote trace),
+  the dashboard route (refused without the destination its status route shows) then uninstall, a frozen machine's refused install (audited `refused`, no remote trace),
   retire with pins removed, and remote snapshots before/after byte-identical. Missing builds, linger, passwordless
   sudo or a non-x86_64 remote SKIP with the reason; no fixed sleeps. Right after the install, "ssh reuses a
-  ControlMaster channel" runs `ssh -F <config> <agent.mux_options()> -O check -- e2e-remote` as the hermes user and
+  ControlMaster channel" runs `ssh -F <config> <agent.mux_options(destination)> -O check -- e2e-remote` as the hermes user and
   requires rc 0: a live master exists from the install's ssh steps (FAIL if `agent.mux_dir()` finds no safe control
   dir; SKIP when the install did not succeed).
   Command: `HOROS_E2E_REMOTE=user@host HOROS_E2E_KEY=key HOROS_E2E_AGENTD_BIN=bin
@@ -172,7 +172,8 @@ URLs. Without it every container is always removed, even when a check or the sta
   `core_support.TOOL_SCRIPT`, the in-process path an agent turn takes): `hw_stats` sample, `hw_exec` with tricky
   argv echoed verbatim, `hw_script` `body_b64` round trip proven byte-identical by a remote sha256, and
   `hw_write`/`hw_read`/`hw_patch`/`hw_ls`/`hw_search` in a temp dir under the remote home (removed after). A frozen
-  record and a restricted-level record refuse with no contact (the daemon log line count is unchanged); a dashboard
+  record and a restricted-level record refuse with no contact (the daemon log line count is unchanged); retyped to staging with the
+  dev policy still installed, every write is refused with no contact and reads answer; a dashboard
   `PUT .../agent/policy` with the real session turns the `exec` group off and `hw_exec` comes back `policy_denied`
   with the rule while `hw_stats` still answers. Uninstall, retire and a names+modes remote snapshot before == after
   close it out. Needs `HOROS_E2E_AGENTD_BIN`; missing builds SKIP with the reason; no fixed sleeps.
@@ -233,10 +234,11 @@ URLs. Without it every container is always removed, even when a check or the sta
   the real remote, with no real credential. It starts a disposable Vaultwarden on a private docker network (unique names,
   free port) with the real `bw` CLI, registers the remote's login key as a credential (throwaway key K1, marker
   `horos:horos-e2e-<run id>`), then proves: the page route's plan/apply two-phase confirm (a missing or wrong nonce
-  refuses), a full rotation K1 -> K2 (new key accepted, old rejected, record updated), the audit trail (one
+  refuses; so do a confirm and a plan made before the alias' `HostName` changed), a full rotation K1 -> K2 (new key accepted, old rejected, record updated), the audit trail (one
   `cred_apply_start`, nine `cred_step`, the `cred_verify` lines, one `cred_end rotated`, no key body anywhere), failure
   injection (vault locked -> 403 `vault_locked` with nothing changed; unwritable delivery path -> rolled back byte for
-  byte, old key still logs in), and that agents cannot apply (no credential tool in the registry; a direct `cred.ak_add`
+  byte, old key still logs in), that a failed and a finished rotation leave no key and no masked form in the process and no key in
+  a log line, and that agents cannot apply (no credential tool in the registry; a direct `cred.ak_add`
   as the agent caller is refused `policy_denied`). Cleanup runs in `finally`: only this run's marker lines are removed,
   the recovery copy is deleted, and the final check diffs the after-snapshot against the before-snapshot (listing, sha256,
   line count, mode) and FAILs on any difference. Env: `HOROS_E2E_REMOTE` and `HOROS_E2E_KEY` as everywhere;

@@ -18,7 +18,8 @@ processes and terminals on a machine through a small agent daemon — instead of
 3. **Remote agent (`agentd`):** an opt-in Rust daemon per machine (stats, exec, fs, proc, pty),
    built from the source in `agentd/` and pinned by sha256.
 4. **Skill, MCP server and guardrails:** a registered `horos:horos` skill, a stdio MCP server with
-   level-aware write gates, and the ssh guard.
+   level-aware write gates, and the ssh guard. Agents only read on staging and production machines, and what widens their
+   access (unfreezing, raising contact, changing type or board, retiring) is yours alone.
 
 ## Install
 
@@ -54,7 +55,7 @@ Inventory page · operator Console · 29 `hw_*` tools · `hw` CLI · skill + MCP
 - **On your machines:** `hw agent install` copies the pinned `horos-agentd` binary and starts it (you
   confirm), as the login's own systemd service or, where it cannot have one, in the background. It uses sudo only if you
   choose the optional system-wide service. Credential rotation changes the login user's SSH key list.
-- **On the gateway:** reads the ssh config and the keys ssh uses; writes its own data dir;
+- **On the gateway:** reads the ssh config and the keys ssh uses; writes its own data dir, one per Hermes profile unless you share it;
   binding a profile edits that profile's `config.yaml` through `hermes config set`.
 - **In your chats:** when a command an agent started outlasts its call, one message goes to that chat when it ends: machine, exit
   code, duration and handle, never output. Off until you set `allow_gateway_injection` for Horos.
@@ -66,12 +67,15 @@ Inventory page · operator Console · 29 `hw_*` tools · `hw` CLI · skill + MCP
 ## Documentation
 
 - [Plugin guide](horos/README.md) — tools, CLI, levels, contact policy, Console, agent, teams.
-- [Install, upgrade, rollback](horos/install/INSTALL.md) — staged install, monitoring, MCP wiring.
+- [Install, upgrade, rollback](horos/install/INSTALL.md) — staged install, monitoring, MCP wiring. Coming from 2.4? Read
+  [what changes in 2.5](horos/install/INSTALL.md#upgrade) first.
 - [Roadmap](ROADMAP.md) and [roadmap candidates](docs/ROADMAP-CANDIDATES.md).
 - [Catalog submission](docs/catalog/PR-DESCRIPTION.md), [e2e harness](e2e/README.md),
   [daemon decisions](agentd/DECISIONS.md).
 
 ## Development
+
+How to set the test environment up and reset it: [AGENTS.md](AGENTS.md).
 
 Run from the repository root. The short temporary path leaves room for the SSH agent socket.
 The last command runs smoke and parity locally without remote credentials.

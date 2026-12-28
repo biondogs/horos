@@ -23,7 +23,8 @@ The inventory tools (`hw_list`, `hw_report` and the writes) never contact a mach
 
 ## Tools
 - Read: `hw_list` (optional filters `board`, `type`, `watched`, `contact`), `hw_report` (`format` md or json).
-- Write: `hw_add` (`machine`, `board`, `access` ssh|tailscale|none; optional `type`, `contact`, `vault` names), `hw_retire` (`machine`), `hw_type` (`machine`, `type`), `hw_board` (`machine`, `board`; not on a frozen machine, and a restricted one is the operator's call), `hw_lock` (`machine`, `lock` none|frozen), `hw_watch` (`machine`, `state` on|off), `hw_contact` (`machine`, `contact`).
+- Write: `hw_add` (`machine`, `board`, `access` ssh|tailscale|none; optional `type`, `vault` names; the machine is added at contact `never` and your type is stored as a proposal), `hw_lock` (`machine`, `lock` frozen), `hw_watch` (`machine`, `state` off), `hw_contact` (`machine`, a lower `contact`).
+- **The operator's alone:** unfreezing, raising contact, watch on, `hw_type`, `hw_board` and `hw_retire`. These calls answer with the `hermes hw` command that does it. Give the operator that command and why; never run a changing `hermes hw` command yourself.
 
 ## Agent ssh
 `hw_list` rows carry `agent_ssh`: `blocked` (the default) or `allowed`. Only the operator sets it; no tool does.
@@ -33,7 +34,7 @@ The inventory tools (`hw_list`, `hw_report` and the writes) never contact a mach
 - Use the ssh config alias the operator set up. Never hop from an allowed machine to another one.
 
 ## Contact policy
-Contact defaults to `never`. Only the operator raises it (`on-request`, `watched`); you never raise it for them. Do not call `hw_contact` or `hw_watch` with a higher value unless the operator has said so in this conversation. `connected` (a machine running the Horos agent) is operator-only: the tools refuse it. A `restricted` machine refuses any tool call that raises its contact above `never`. A frozen machine refuses type/watch/contact/retire changes.
+Contact defaults to `never`. Only the operator raises it, with `hermes hw` or on the page: the tools refuse it even when the operator asked you in this conversation. `connected` (a machine running the Horos agent) is entered and left by the operator only. You may lower contact. A frozen machine refuses that too.
 
 **Never build an ssh string, command or tunnel to a Horos machine yourself unless `hw_list` shows `agent_ssh: allowed` for it (see *Agent ssh*), whatever its contact.** Not from its hostname, not from the vault refs, not from memory of an earlier session. Contact `on-request` means Horos checks it when the operator clicks Check now or opens its console; `watched` is Horos's scheduled health check. Neither is an invitation for you to connect.
 
@@ -50,9 +51,7 @@ The level is the machine's type. An untagged machine is treated as production.
 | dev | propose | yes | allowed |
 | prototype | propose | yes | allowed |
 
-The MCP server enforces this before any handler runs: a write on a machine whose level is `none` or `observe` comes back as a tool error naming the level, and the inventory is not touched. If you need such a change, tell the operator what you would change and why, and let them do it (`hw` CLI or the inventory page). `hw_add` is judged by the type you give it; an untagged add is refused.
-
-Type changes are the operator's call. At `propose` levels you may suggest a type; `hw_type` is refused on a `restricted` machine, and never set a machine to `restricted` yourself.
+The table is about acting on the machine, and it is a ceiling: where writes are refused, no installed policy allows them. The tool error names the level. Tell the operator what you would do and why, and let them do it or change the machine's type. Over MCP the inventory writes follow the same table, and `hw_add` is judged by the type you give it; an untagged add is refused there.
 
 ## Agent tools on connected machines
 **On a machine whose contact is `connected`, use these tools for every command, file read/write/edit, process and terminal. Your own ssh/scp/rsync to it is only the backup *Agent ssh* describes, and never a way around a refusal.** They run on the machine through its agent daemon: `hw_stats` (latest stats sample, or `since` a timestamp), `hw_exec` (`machine`, `argv` array), `hw_script` (`machine`, script as `body`), `hw_read` / `hw_write` / `hw_patch` / `hw_ls` / `hw_search` (files and directories on the machine), and the background-job and PTY tools `hw_proc_start` / `hw_proc_poll` / `hw_proc_read` / `hw_proc_kill` and `hw_pty_open` / `hw_pty_run` / `hw_pty_send` / `hw_pty_screen` / `hw_pty_close`.
@@ -60,7 +59,7 @@ Type changes are the operator's call. At `propose` levels you may suggest a type
 - **`hw_script` carries the script as `body`, raw data.** Never compose an ssh string, and never nest quotes to squeeze a command into a string: quotes, `$VARS`, backslashes and heredocs pass through byte-identical. Default interpreter is `bash -l`; non-UTF-8 bodies go as `body_b64`.
 - **`hw_exec` takes an argv array**, nothing shell-parsed: program and each argument are separate list items, and `~` and `*` are not expanded.
 - **`hw_patch` is the edit tool** for changing a file; prefer it over `hw_write` for edits.
-- **They refuse without agent access or policy.** A machine that is not `connected`, is frozen, or whose level allows no agent actions refuses every call; a policy denial comes back with the rule that refused it (`groups.*`, `paths.*`). A refusal means stop and tell the operator, not retry another way.
+- **They refuse without agent access or policy.** A machine that is not `connected`, is frozen, or whose level allows no agent actions refuses every call; one whose level only observes refuses every write; a policy denial comes back with the rule that refused it (`groups.*`, `paths.*`). A refusal means stop and tell the operator, not retry another way.
 - **Results are structured JSON, never raw ssh output**; the level table above still applies (`observe` reads only, `propose` may write).
 - **Check load before heavy work.** Before builds, long jobs or big file transfers, call `hw_stats` first; if load, memory or disk is high, pick another machine or tell the operator.
 - **A refused `hw_*` call is final.** Stop and tell the operator. Do not fall back to your terminal or ssh, even where `agent_ssh` is `allowed`: that is for a helper that does not answer, not for a refusal.

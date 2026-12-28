@@ -1,14 +1,15 @@
 # feat(plugin-catalog): add horos plugin
 
-Adds `plugin-catalog/horos.yaml`: Horos 2.4.1, pinned to the commit in the entry, `subdir: horos` (46 files, MIT; the
+Adds `plugin-catalog/horos.yaml`: Horos 2.5.0, pinned to the commit in the entry, `subdir: horos` (46 files, MIT; the
 repo root holds tests, the e2e harness and the Rust daemon sources, none installed).
 
 ## What it does
 
 A hardware inventory for agents: one YAML register of machines (board, type, lock, contact policy, health, vault
 references), an inventory page (Webapp `#/horos` and dashboard tab), an operator-confirmed ssh Console, 29 `hw_*`
-tools, an `hw` CLI and a skill. Agents act on machines only through the `hw_*` tools under a per-level policy, or a
-bound terminal environment; a `pre_tool_call` guard refuses an agent's own ssh/scp/rsync to an inventory machine unless
+tools, an `hw` CLI and a skill. Agents act on machines only through the `hw_*` tools or a bound terminal, within the
+machine's level and policy: on staging, production and untagged machines they only read. Unfreezing, raising contact, changing
+type or board and retiring are operator-only, for Hermes and MCP alike; a `pre_tool_call` guard refuses an agent's own ssh/scp/rsync to an inventory machine unless
 the operator allows it for that machine (off by default; no agent tool can change it).
 
 ## Disclosure (rule 13)
@@ -27,11 +28,13 @@ the operator allows it for that machine (off by default; no agent tool can chang
   installs issued certificates there.
 - **Reads outside its data dir:** the gateway's ssh config (Host aliases) and the keys ssh uses.
 - **Writes outside its data dir:** binding a profile to a machine edits that profile's `config.yaml` through
-  `hermes config set` (terminal backend and machine).
+  `hermes config set` (terminal backend and machine), run with an allow-listed environment.
+- **Profiles:** each served profile has its own data dir; only the default profile's config can share it (`shared_with`).
 - **Messages to a session:** when a command an agent started on a machine outlasts the call, one message (through the Hermes SDK's session service:
   machine, exit code, duration, handle; never output) goes to the session that started it. Only with the operator's
   `allow_gateway_injection`.
-- **Credentials:** stores vault reference names only, never values; no route, tool or flag reveals a secret. The vault
+- **Credentials:** stores vault reference names only, never values; no route, tool or flag reveals a secret. A key is held only
+  while its rotation or issue runs. A rotation replaces the vault item in place; a rollback does not restore the vault. The vault
   session is the `bw_session` secret setting (`BW_SESSION`), read through the Hermes SDK's secrets service.
 
 ## Review notes
@@ -41,20 +44,19 @@ the operator allows it for that machine (off by default; no agent tool can chang
   Rust source in the repo. The plugin neither ships nor downloads a binary (rule 17): the operator builds the daemon with
   `e2e/build_agentd_linux.sh` and pins it by sha256; no self-update; the Desktop page stays inside the plugin SDK.
 - Security scan cautions (rule 7), all intentional:
-  - `agent_policy.py:25` (`ssh_dir_access`, `gpg_dir_access`): a **deny list** — the default policy refuses agent
+  - `agent_policy.py:33` (`ssh_dir_access`, `gpg_dir_access`): a **deny list** — the default policy refuses agent
     reads/writes of `~/.ssh` and `~/.gnupg` on managed machines.
   - `console.py:100` (`ssh_dir_access`): reads the gateway's ssh config to list Host aliases for the Console.
-  - `skills/.../SKILL.md:76` (`ssh_dir_access`): the skill tells the agent those paths are refused.
-  - `cli.py:204`, `plugin.yaml:67` (`sudo_usage`): a hint and a setting's label that name the optional system-wide service. The
+  - `skills/.../SKILL.md:75` (`ssh_dir_access`): the skill tells the agent those paths are refused.
+  - `cli.py:215`, `plugin.yaml:71` (`sudo_usage`): a hint and a setting's label that name the optional system-wide service. The
     plugin itself runs no sudo; the daemon's installer does, only when the operator chose that service.
 - Private core imports (rule 9): none. Everything comes from `hermes_sdk` or from modules listed in `plugin_api.json`.
-- Tests: 1011 unit tests run, 10 skipped, none fails. 98 daemon tests pass on Linux. All 12 end-to-end
-  suites on a real Hermes 1.1.1: 141 checks pass, none fails, 3 skipped. The tools, upgrades and credential rotation were
-  also run against two real Linux servers.
+- Tests: unit tests, an upgrade from 2.4.1 with data in it, 15 end-to-end suites on a real Hermes 1.1.1, and the tools, upgrades
+  and credential rotation against two real Linux servers. The pull request names the results for the pinned commit.
 
 ## Screenshots
 
-The inventory, one machine's live helper with its policy, and the edit form: stock Webapp 1.1.1 with Horos 2.4.1, demo
+The inventory, one machine's live helper with its policy, and the edit form: stock Webapp 1.1.1, demo
 machines only.
 
 ## Listing artwork
