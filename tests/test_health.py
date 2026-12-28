@@ -586,6 +586,16 @@ class ApiRealRunner(test_console.Env):
         self.assertTrue(self.marker.exists(), "ssh did not read the config that was checked")
         self.assertNotIn("resolve hostname", h["error"].lower())
 
+    def test_check_now_finds_a_proxy_command_on_the_gateways_own_path(self):
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        (tools / "site-proxy").write_text('#!/bin/sh\necho hit >> "%s"\nexit 1\n' % self.marker)
+        (tools / "site-proxy").chmod(0o755)
+        (self.home / ".ssh" / "config").write_text("Host split-box\n  HostName 192.0.2.1\n  ProxyCommand site-proxy\n")
+        with mock.patch.dict(os.environ, {"PATH": f"{tools}:{os.environ['PATH']}"}):
+            self.client().post("/api/plugins/horos/health/split-box/check")
+        self.assertTrue(self.marker.exists(), "the check ran ssh without the gateway's PATH")
+
     def test_proof_driver_passes_on_real_runner_and_refuses_a_stand_in(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent / "harness"))
         import proof_real

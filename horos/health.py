@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import host
 from .agent import AgentRefused, destination, mux_options
-from .console import spawn_env, ssh_config_aliases, valid_alias_syntax
+from .console import ssh_config_aliases, valid_alias_syntax
 from .store import HorosError, Inventory, data_dir
 
 STATUSES = ("up", "down", "degraded", "unknown", "not-monitored")
@@ -269,9 +269,10 @@ class SshRunner:
 
     def argv(self, alias: str, config=None) -> list:
         cfg = config or self.config_file()
+        target = destination(cfg, alias, env=os.environ)  # as the check itself: a ProxyCommand may need the gateway's PATH
         # ConnectionAttempts=1: a gateway `Host *` ConnectionAttempts 2 would outlast the deadline and hide ssh's own error
         return ["ssh", "-F", str(cfg), "-o", "BatchMode=yes", "-o", f"ConnectTimeout={int(self.connect_timeout)}",
-                "-o", "ConnectionAttempts=1", *mux_options(destination(cfg, alias)), "--", alias, "true"]
+                "-o", "ConnectionAttempts=1", *mux_options(target), "--", alias, "true"]
 
     def __call__(self, rec: dict):
         alias = (rec.get("console") or {}).get("ssh_alias")
@@ -285,7 +286,7 @@ class SshRunner:
         run = self._run or subprocess.run
         try:
             p = run(self.argv(alias, cfg), stdin=subprocess.DEVNULL, capture_output=True,
-                    text=True, env=spawn_env(), timeout=self.connect_timeout + 3)
+                    text=True, timeout=self.connect_timeout + 3)
         except AgentRefused as exc:
             raise NoTransport(str(exc)) from exc
         except subprocess.TimeoutExpired:

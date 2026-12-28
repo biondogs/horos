@@ -347,14 +347,15 @@ class Resolved(NamedTuple):
         return f"{self.options['user']}@{host}:{self.options['port']}"
 
 
-def resolve_destination(cfg: str | Path, alias: str, *, run=None) -> Resolved:
-    """Bind the alias and every effective option, including settings from Include files."""
+def resolve_destination(cfg: str | Path, alias: str, *, run=None, env=None) -> Resolved:
+    """Bind the alias and every effective option, including settings from Include files. ``env``: what the ssh that follows
+    runs with, when that is not the bridge's own."""
     if not isinstance(alias, str) or not ALIAS_RE.fullmatch(alias):
         raise DestinationRefused("destination_unresolved")
     run = run or subprocess.run
     try:
         result = run(["ssh", "-G", "-F", str(cfg), "--", alias], stdin=subprocess.DEVNULL,
-                     capture_output=True, env=spawn_env(), timeout=5)
+                     capture_output=True, env=env or spawn_env(), timeout=5)
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         raise DestinationRefused("destination_unresolved") from exc
     lines = result.stdout.decode("utf-8", "replace").splitlines()
@@ -364,8 +365,8 @@ def resolve_destination(cfg: str | Path, alias: str, *, run=None) -> Resolved:
     return Resolved(hashlib.sha256(alias.encode() + b"\0" + result.stdout).hexdigest(), options)
 
 
-def destination(cfg: str | Path, alias: str) -> str:
-    return resolve_destination(cfg, alias).digest
+def destination(cfg: str | Path, alias: str, *, env=None) -> str:
+    return resolve_destination(cfg, alias, env=env).digest
 
 
 def mux_options(target: str, candidates=None) -> list:
