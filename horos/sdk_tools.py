@@ -75,43 +75,49 @@ _MACHINE = _required("string", "Machine hostname")
 _AGENT_MACHINE = _required("string", "Machine hostname (first argument of every agent tool)")
 _HANDLE = _required("string", "Handle from hw_proc_start, or from hw_exec/hw_script when running=true")
 _SID = _required("string", "Session id from hw_pty_open")
-_CONTACT = "never|on-request|watched (connected is operator-only and refused here)"
 
 _tool("hw_list",
       "List inventory machines, optionally filtered. Reads the inventory file only.",
       board=_optional("string", "Board"), type=_optional("string", "Type"),
-      watched=_optional("boolean", "Watched flag"), contact=_optional("string", _CONTACT))
+      watched=_optional("boolean", "Watched flag"), contact=_optional("string", "never|on-request|watched|connected"))
 _tool("hw_add",
-      "Add a machine (type unset, contact never unless given). File only; the machine is not contacted.",
+      "Add a machine at contact never, without a type. A type you give is stored as a proposal for the operator to confirm. "
+      "File only; the machine is not contacted.",
       machine=_MACHINE, board=_required("string", "Board"), access=_required("string", "ssh|tailscale|none"),
-      type=_optional("string", "Optional operator-confirmed type"), contact=_optional("string", _CONTACT),
+      type=_optional("string", "Proposed type: restricted|production|staging|test|dev|prototype"),
+      contact=_optional("string", "never; anything higher is operator-only and refused"),
       vault=_optional("array", "Vault refs (names only, never values)"))
 _tool("hw_retire",
-      "Remove a machine from the inventory. Refused when frozen.",
+      "Operator-only, always refused for agents: removing a machine from the inventory. The refusal names the command to ask "
+      "the operator for.",
       machine=_MACHINE)
 _tool("hw_type",
-      "Set a machine's type. Refused when frozen. Operator-confirmed only.",
+      "Operator-only, always refused for agents: setting a machine's type, which decides what agents may do on it. The "
+      "refusal names the command to ask the operator for.",
       machine=_MACHINE, type=_required("string", "restricted|production|staging|test|dev|prototype"))
 _tool("hw_board",
-      "Move a machine to another board. Refused when frozen; a restricted machine is operator-only.",
+      "Operator-only, always refused for agents: moving a machine to another board, which decides the teams that reach it. "
+      "The refusal names the command to ask the operator for.",
       machine=_MACHINE, board=_required("string", "Board name"))
 _tool("hw_lock",
-      "Set lock none|frozen. Frozen blocks type/watch/contact/retire changes.",
-      machine=_MACHINE, lock=_required("string", "none|frozen"))
+      "Freeze a machine: no command runs on it and its type, contact and board stay as they are. Only the operator unfreezes "
+      "it; lock none on a frozen machine is refused.",
+      machine=_MACHINE, lock=_required("string", "frozen (none is operator-only on a frozen machine)"))
 _tool("hw_watch",
-      "Turn watching on/off (on = contact watched). Only the operator's words turn it on. Refused when frozen.",
-      machine=_MACHINE, state=_required("string", "on|off"))
+      "Turn watching off (contact never; an on-request machine stays on-request). Turning it on raises contact and is "
+      "operator-only. Refused when frozen.",
+      machine=_MACHINE, state=_required("string", "off (on is operator-only)"))
 _tool("hw_contact",
-      "Set a machine's contact policy never|on-request|watched. An explicit contact is the only source; a legacy "
-      "watched flag grants nothing. Operator-confirmed only. Refused when frozen. Records policy; opens no "
-      "connection.",
-      machine=_MACHINE, contact=_required("string", _CONTACT))
+      "Lower a machine's contact policy (never < on-request < watched). Raising it is operator-only, and so is leaving "
+      "connected. Refused when frozen. Records policy; opens no connection.",
+      machine=_MACHINE, contact=_required("string", "never|on-request|watched, not above what it is now"))
 _tool("hw_report",
       "Render the hardware report from the inventory file.",
       format=_optional("string", "md|json"))
 
 # Spec 9.2: descriptions steer agents. hw_script carries the script as body (never compose ssh or nested quotes);
-# hw_patch is the edit tool; a PTY is only for interactive programs.
+# hw_patch is the edit tool; a PTY is only for interactive programs. Writes need a level with agent_actions=propose.
+_WRITES = " Refused where the machine's level only lets agents read (hw_list: agent_actions=observe)."
 _tool("hw_stats",
       "Read the machine's horos-agentd stats: the latest sample, or the samples since a timestamp (stats.current / "
       "stats.since). Read-only; no command runs.",
@@ -122,7 +128,7 @@ _tool("hw_exec",
       "give full paths or use hw_script. On a connected machine "
       "use the hw_* tools for every command; never run ssh/scp/rsync to it from your own terminal or compose ssh "
       "strings; for multi-line work use hw_script. A command still running after 20 s goes on in the background: the "
-      "result then has running=true and a handle for hw_proc_poll, hw_proc_read and hw_proc_kill.",
+      "result then has running=true and a handle for hw_proc_poll, hw_proc_read and hw_proc_kill." + _WRITES,
       machine=_AGENT_MACHINE, argv=_required("array", "Program and arguments, each a separate item"),
       cwd=_optional("string", "Working directory"), env=_optional("object", "Extra environment variables"),
       stdin=_optional("string", "Text sent to the process on stdin"),
@@ -132,7 +138,7 @@ _tool("hw_script",
       "file and runs interpreter + file + args. On a connected machine use the hw_* tools for every command; never "
       "run ssh/scp/rsync to it from your own terminal, compose ssh strings or nest quotes; single quotes, double "
       "quotes, $VARS, backslashes and heredocs pass through byte-identical. Default interpreter is bash -l. "
-      "Non-UTF-8 bodies go as body_b64. A script still running after 20 s goes on in the background, as with hw_exec.",
+      "Non-UTF-8 bodies go as body_b64. A script still running after 20 s goes on in the background, as with hw_exec." + _WRITES,
       machine=_AGENT_MACHINE, body=_optional("string", "The script text"),
       body_b64=_optional("string", "Script bytes, base64 (non-UTF-8)"),
       interpreter=_optional("array", 'Interpreter argv, default ["bash", "-l"]'),
@@ -146,7 +152,7 @@ _tool("hw_read",
       offset=_optional("number", "Byte offset, default 0"), length=_optional("number", "Max bytes to read"))
 _tool("hw_write",
       "Write a file on the machine (fs.write): atomic by default; if_sha256 refuses when the file changed since you "
-      "read it. Content is data, never shell.",
+      "read it. Content is data, never shell." + _WRITES,
       machine=_AGENT_MACHINE, path=_required("string", "File path on the machine"),
       content=_optional("string", "Text to write"),
       content_b64=_optional("string", "Bytes to write, base64 (non-UTF-8)"),
@@ -156,7 +162,7 @@ _tool("hw_write",
       if_sha256=_optional("string", "Refuse unless the file's sha256 equals this"))
 _tool("hw_patch",
       "Edit a file on the machine (fs.patch): each edit's old must match exactly count times (default 1). Prefer "
-      "this over hw_write for changes; edits apply in order.",
+      "this over hw_write for changes; edits apply in order." + _WRITES,
       machine=_AGENT_MACHINE, path=_required("string", "File path on the machine"),
       edits=_required("array", "List of {old, new, count?}"),
       if_sha256=_optional("string", "Refuse unless the file's sha256 equals this"))
@@ -172,7 +178,7 @@ _tool("hw_search",
 _tool("hw_proc_start",
       "Start a background process on the machine (proc.spawn): pass argv, or script {body, interpreter}. The job "
       "belongs to the daemon and survives disconnects; its output is spooled and read back with hw_proc_read. For "
-      "one-shot commands prefer hw_exec; for interactive programs use a PTY (hw_pty_open).",
+      "one-shot commands prefer hw_exec; for interactive programs use a PTY (hw_pty_open)." + _WRITES,
       machine=_AGENT_MACHINE, argv=_optional("array", "Program and arguments, each a separate item"),
       script=_optional("object", "{body, interpreter?} to run as a script instead of argv"),
       cwd=_optional("string", "Working directory"), env=_optional("object", "Extra environment variables"),
@@ -192,7 +198,7 @@ _tool("hw_proc_kill",
 _tool("hw_pty_open",
       "Open a PTY session on the machine (pty.open), owned by the daemon and surviving disconnects. Use a PTY only "
       "for interactive programs (REPLs, TUIs, prompts); for ordinary commands use hw_exec or hw_script. Default is "
-      "the login shell with shell integration.",
+      "the login shell with shell integration." + _WRITES,
       machine=_AGENT_MACHINE, argv=_optional("array", "Program and arguments; default is the login shell"),
       cols=_optional("number", "Columns, default 200"), rows=_optional("number", "Rows, default 50"),
       env=_optional("object", "Extra environment variables"), name=_optional("string", "Label for pty.list"),

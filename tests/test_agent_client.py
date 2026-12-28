@@ -23,7 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from horos import agent, store  # noqa: E402
-from horos.agent_policy import PolicyDenied, check_policy, policy_sha256, preset_for, preset_policy  # noqa: E402
+from horos.agent_policy import PolicyDenied, check_policy, policy_sha256, preset_for, preset_named, preset_policy  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
 from tests.activated import activate  # noqa: E402
 from tests.fake_agentd import FakeDaemon  # noqa: E402
@@ -69,6 +69,9 @@ class ModelCase(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.inv = Inventory(Path(tmp.name) / "inventory.yaml")
+        env = mock.patch.dict(os.environ, {"HERMES_HOME": tmp.name})  # a refused tool call writes an audit line there
+        env.start()
+        self.addCleanup(env.stop)
 
     def make(self, name="m1", type="dev", lock=None):
         """A connected record: the install's agent block first, then the operator's contact write."""
@@ -543,9 +546,9 @@ class ModelCase(unittest.TestCase):
         groups = {"observe": {"stats", "fs_read"}}
         groups["operate"] = groups["observe"] | {"fs_write", "exec", "script", "proc"}
         groups["full"] = groups["operate"] | {"pty", "sudo"}
-        for level, preset in (("production", "observe"), ("staging", "operate"), ("test", "full"),
-                              ("dev", "full"), ("prototype", "full"), ("restricted", "observe")):
-            pol = preset_policy(level)
+        for level, preset in (("production", "observe"), ("staging", "observe"), ("test", "full"),
+                              ("dev", "full"), ("prototype", "full"), ("restricted", "observe"), (None, "operate")):
+            pol = preset_policy(level) if level else preset_named(preset)  # operate is no level's default
             self.assertEqual(pol["preset"], preset)
             for group, (method, params) in calls.items():
                 want = group in groups[preset] and not (level == "restricted" and group == "fs_read")
@@ -573,7 +576,7 @@ class ModelCase(unittest.TestCase):
             check_policy(narrowed, "exec.run", {"argv": ["ls"]}, {"kind": "agent", "profile": "w"})
         check_policy(narrowed, "exec.run", {"argv": ["ls"]}, {"kind": "agent", "profile": "other"})
         with self.assertRaises(PolicyDenied):
-            check_policy({**preset_policy("staging"), "profiles": {"w": {"groups": {"pty": True}}}}, "pty.open",
+            check_policy({**preset_named("operate"), "profiles": {"w": {"groups": {"pty": True}}}}, "pty.open",
                          {}, {"kind": "agent", "profile": "w"})
 
     def test_ra21_migrate_contact_never_yields_connected(self):

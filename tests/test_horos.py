@@ -65,9 +65,14 @@ class Base(unittest.TestCase):
         self.inv = Inventory(self.path)
         for target in (mock.patch.object(socket.socket, "connect", _boom),
                        mock.patch.object(subprocess, "run", _boom),
-                       mock.patch.object(subprocess, "Popen", _boom)):
+                       mock.patch.object(subprocess, "Popen", _boom),
+                       mock.patch.dict(os.environ, {"HERMES_HOME": str(self.tmp / "home")})):
             target.start()
             self.addCleanup(target.stop)
+
+    def audit(self):
+        p = self.tmp / "home" / "plugin-data" / "horos" / "console-audit.jsonl"
+        return [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
 
     def fleet(self):
         """Synthetic fleet: one machine per contact policy."""
@@ -140,25 +145,25 @@ class Tests(Base):
         inv = self.inv
         inv.add("f", "board-a", "ssh")
         inv.set_lock("f", "frozen")
-        for fn in (lambda: inv.set_type("f", "dev"), lambda: inv.set_watch("f", True),
-                   lambda: inv.set_watch("f", False), lambda: inv.set_contact("f", "watched"),
+        for fn in (lambda: inv.set_type("f", "dev", operator=True), lambda: inv.set_watch("f", True, operator=True),
+                   lambda: inv.set_watch("f", False), lambda: inv.set_contact("f", "watched", operator=True),
                    lambda: inv.retire("f")):
-            with self.assertRaises(HorosError):
+            with self.assertRaisesRegex(HorosError, "is frozen"):
                 fn()
         self.assertEqual((inv.get("f")["type"], inv.get("f")["watched"]), ("production", False))
-        inv.set_lock("f", "none")
-        self.assertEqual(inv.set_type("f", "dev")["type"], "dev")
+        inv.set_lock("f", "none", operator=True)
+        self.assertEqual(inv.set_type("f", "dev", operator=True)["type"], "dev")
 
     def test_a4b_board_moves_a_machine_and_keeps_the_rules(self):
         inv = self.inv
         inv.add("m", "board-a", "ssh")
-        self.assertEqual(inv.set_board("m", "  board-b ")["board"], "board-b")
+        self.assertEqual(inv.set_board("m", "  board-b ", operator=True)["board"], "board-b")
         self.assertEqual([r["machine"] for r in inv.list(board="board-b")], ["m"])
         with self.assertRaises(HorosError):
-            inv.set_board("m", "  ")
+            inv.set_board("m", "  ", operator=True)
         inv.set_lock("m", "frozen")
-        with self.assertRaises(HorosError):
-            inv.set_board("m", "board-c")
+        with self.assertRaisesRegex(HorosError, "is frozen"):
+            inv.set_board("m", "board-c", operator=True)
         inv.add("r", "board-a", "ssh", "restricted")
         with self.assertRaises(HorosError):
             inv.set_board("r", "board-c")                       # the agent path
@@ -168,7 +173,7 @@ class Tests(Base):
         inv = self.inv
         for m in ("p1", "p2", "p3"):
             inv.add(m, "board-a" if m != "p3" else "board-b", "none")
-        inv.set_type("p2", "dev")
+        inv.set_type("p2", "dev", operator=True)
         data = json.loads(report.render(inv, "json"))
         recs = rows(inv)
         got = {r["machine"] for rs in data["boards"].values() for r in rs}
@@ -209,11 +214,11 @@ class Tests(Base):
         call = lambda n, a: json.loads(host.call_tool(n, a))  # noqa: E731
         self.assertIs(call("hw_add", {"machine": "x", "board": "board-a", "access": "ssh"})["watched"], False)
         self.assertEqual(call("hw_add", {"machine": "x2", "board": "board-a", "access": "ssh"})["contact"], "never")
-        self.assertIs(call("hw_watch", {"machine": "x", "state": "on"})["watched"], True)
+        self.inv.set_contact("x", "watched", operator=True)
+        self.inv.set_contact("x2", "watched", operator=True)
         self.assertEqual(call("hw_contact", {"machine": "x2", "contact": "on-request"})["contact"], "on-request")
         self.assertIn("error", call("hw_contact", {"machine": "x2", "contact": "bogus"}))
         self.assertIn("error", call("hw_type", {"machine": "nope", "type": "dev"}))
-        self.assertEqual(call("hw_board", {"machine": "x2", "board": "board-b"})["board"], "board-b")
         self.assertEqual(call("hw_list", {"watched": True})["machines"][0]["machine"], "x")
         self.assertEqual(call("hw_report", {"format": "json"})["report"]["total"], 2)
 
@@ -259,7 +264,7 @@ class Tests(Base):
         self.assertEqual(raw["proposed_type"], "test")
         self.assertNotIn("type", raw)
         self.assertEqual(inv.get("twin-box")["type"], "production")
-        inv.set_type("twin-box", "test")
+        inv.set_type("twin-box", "test", operator=True)
         self.assertNotIn("proposed_type", rows(inv)[0])
 
     # -- settings load, read the way Hermes reads it -----------------------
@@ -368,11 +373,11 @@ class Tests(Base):
 
     def test_set_watch_keeps_contact_and_flag_consistent(self):
         self.inv.add("m", "b", "ssh")
-        self.assertEqual(self.inv.set_watch("m", True)["contact"], "watched")
+        self.assertEqual(self.inv.set_watch("m", True, operator=True)["contact"], "watched")
         raw = rows(self.inv)[0]
         self.assertEqual((raw["contact"], raw["watched"]), ("watched", True))
         self.assertEqual(self.inv.set_watch("m", False)["contact"], "never")
-        self.inv.set_contact("m", "on-request")
+        self.inv.set_contact("m", "on-request", operator=True)
         self.assertEqual(self.inv.set_watch("m", False)["contact"], "on-request")
         self.assertEqual([r["machine"] for r in self.inv.list(contact="on-request")], ["m"])
 
@@ -523,7 +528,7 @@ class Tests(Base):
 
     def test_migrate_contact_frozen_migrates_after_unlock(self):
         self._legacy()
-        self.inv.set_lock("fz", "none")
+        self.inv.set_lock("fz", "none", operator=True)
         self.inv.migrate_contact(write=True)
         self.assertEqual(rows(self.inv)[4]["contact"], "watched")
 
@@ -627,9 +632,7 @@ class Levels(Base):
     def test_restricted_refuses_a_raised_contact_unless_the_operator_path_sets_it(self):
         host = activate(self, {"inventory_path": str(self.path)})
         call = lambda n, a: json.loads(host.call_tool(n, a))  # noqa: E731
-        self.assertIn("error", call("hw_add", {"machine": "r0", "board": "b", "access": "ssh", "type": "restricted",
-                                              "contact": "watched"}))
-        self.assertEqual(call("hw_add", {"machine": "r1", "board": "b", "access": "ssh", "type": "restricted"})["contact"], "never")
+        self.inv.add("r1", "b", "ssh", type="restricted")
         self.assertIn("operator-only", call("hw_contact", {"machine": "r1", "contact": "on-request"})["error"])
         self.assertIn("error", call("hw_watch", {"machine": "r1", "state": "on"}))
         self.assertEqual(call("hw_contact", {"machine": "r1", "contact": "never"})["contact"], "never")
@@ -642,7 +645,7 @@ class Levels(Base):
     def test_agent_hw_type_cannot_retype_a_restricted_machine(self):
         host = activate(self, {"inventory_path": str(self.path)})
         call = lambda n, a: json.loads(host.call_tool(n, a))  # noqa: E731
-        call("hw_add", {"machine": "r1", "board": "b", "access": "ssh", "type": "restricted"})
+        self.inv.add("r1", "b", "ssh", type="restricted")
         self.assertIn("operator-only", call("hw_type", {"machine": "r1", "type": "dev"}).get("error", ""))
         self.assertIn("error", call("hw_contact", {"machine": "r1", "contact": "on-request"}))
         self.assertEqual((self.inv.get("r1")["type"], self.inv.get("r1")["contact"]), ("restricted", "never"))
@@ -654,7 +657,7 @@ class Levels(Base):
 
     def test_entering_restricted_drops_a_raised_contact_to_never(self):
         self.inv.add("w1", "b", "ssh", type="dev", contact="watched", operator=True)
-        rec = self.inv.set_type("w1", "restricted")
+        rec = self.inv.set_type("w1", "restricted", operator=True)
         self.assertEqual((rec["level"], rec["contact"]), ("restricted", "never"))
         self.assertEqual(self.inv.get("w1")["contact"], "never")
         self.assertFalse(self.inv.get("w1")["watched"])
@@ -698,10 +701,22 @@ class Levels(Base):
         from horos.agent_policy import preset_named, preset_policy
         self.inv.add("plain", "board-a", "none")
         full = preset_named("full")
-        for policy, shown in ((full, "full"), (preset_policy("restricted"), "observe"),
-                              ({**full, "tools": {"hw_exec": False}}, "full+edited")):
+        limited = " (level production limits agents to reading)"
+        for policy, shown in ((full, "full" + limited), (preset_policy("restricted"), "observe"),
+                              ({**full, "tools": {"hw_exec": False}}, "full+edited" + limited)):
             self.inv.set_agent("plain", {"policy": policy})
             self.assertEqual(self.cli("list")[1].rstrip("\n").split("\t")[-3:], ["agent=observe", "ssh=blocked", f"policy={shown}"])
+        self.inv.set_type("plain", "dev", operator=True)  # a level that lets agents write limits nothing
+        self.assertTrue(self.cli("list")[1].endswith("\tpolicy=full+edited\n"))
+
+    def test_agent_status_and_policy_say_when_the_level_limits_the_installed_policy(self):
+        from horos.agent_policy import preset_named
+        self.inv.add("stage", "board-a", "none", type="staging")
+        self.inv.set_agent("stage", {"policy": preset_named("operate")})
+        for asked in (("status",), ("policy",), ("policy", "--preset", "operate")):
+            rc, out, err = self.cli("agent", asked[0], "stage", *asked[1:])
+            self.assertEqual((rc, json.loads(out)["note"]), (0, "level staging limits agents to reading"), err)
+        self.assertNotIn("note", json.loads(self.cli("agent", "policy", "stage", "--preset", "observe")[1]))
 
     def test_report_carries_the_level_defaults(self):
         self.inv.add("r1", "board-a", "none", type="restricted")
@@ -712,6 +727,73 @@ class Levels(Base):
         self.assertIn("| console | agent |", report.render(self.inv, "md"))
 
 
+class OperatorOnlyChanges(Base):
+    """What widens an agent's reach is refused in the shared handlers, whatever the level, and audited."""
+
+    def setUp(self):
+        super().setUp()
+        cfg = mock.patch.dict(horos._state, cfg=horos.configure(None, inventory_path=str(self.path)))
+        cfg.start()
+        self.addCleanup(cfg.stop)
+        self.inv.add("box-a", "board-a", "ssh", type="dev", contact="on-request")
+        self.inv.add("box-f", "board-a", "ssh", type="dev")
+        self.inv.set_lock("box-f", "frozen")
+
+    def call(self, name, **args):
+        return json.loads(horos.HANDLERS[name](args))
+
+    def test_each_is_refused_with_the_operators_command_and_audited(self):
+        self.inv.add("box-c", "board-a", "ssh", type="dev")
+        self.inv.set_agent("box-c", {"state": "installed"})
+        self.inv.set_contact("box-c", "connected", operator=True)
+        before = self.path.read_bytes()
+        asked = [("hw_lock", {"machine": "box-f", "lock": "none"}, "lock box-f none"),
+                 ("hw_contact", {"machine": "box-a", "contact": "watched"}, "contact box-a watched"),
+                 ("hw_contact", {"machine": "box-a", "contact": "connected"}, "agent install box-a"),
+                 ("hw_contact", {"machine": "box-c", "contact": "never"}, "agent uninstall box-c"),
+                 ("hw_watch", {"machine": "box-a", "state": "on"}, "contact box-a watched"),
+                 ("hw_retire", {"machine": "box-a"}, "retire box-a"),
+                 ("hw_type", {"machine": "box-a", "type": "test"}, "type box-a test"),
+                 ("hw_board", {"machine": "box-a", "board": "board b"}, "board box-a 'board b'"),
+                 ("hw_add", {"machine": "box-n", "board": "board-a", "access": "ssh", "contact": "on-request"},
+                  "contact box-n on-request")]
+        for name, args, command in asked:
+            with self.subTest(tool=name, args=args):
+                self.assertTrue(self.call(name, **args)["error"].endswith(f"Ask the operator to run: hermes hw {command}"))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual([(x["event"], x["tool"], x["machine"], x["profile"]) for x in self.audit()],
+                         [("operator_only", name, args["machine"], "") for name, args, _command in asked])
+
+    def test_freezing_lowering_and_a_plain_add_stay_open(self):
+        self.assertEqual(self.call("hw_lock", machine="box-a", lock="none")["lock"], "none")  # it is not frozen: nothing changes
+        self.assertEqual(self.call("hw_contact", machine="box-a", contact="never")["contact"], "never")
+        self.inv.set_contact("box-a", "watched", operator=True)
+        self.assertEqual(self.call("hw_watch", machine="box-a", state="off")["contact"], "never")
+        self.assertEqual(self.call("hw_lock", machine="box-a", lock="frozen")["lock"], "frozen")
+        self.assertEqual(self.call("hw_add", machine="box-n", board="board-a", access="ssh", contact="never")["contact"], "never")
+        self.assertEqual(self.audit(), [])
+
+    def test_a_type_given_with_hw_add_is_only_a_proposal(self):
+        out = self.call("hw_add", machine="box-n", board="board-a", access="ssh", type="dev")
+        self.assertEqual((out["proposed_type"], out["tagged"], out["agent_actions"]), ("dev", False, "observe"))
+        self.assertNotIn("type", rows(self.inv)[-1])
+        self.assertIn("type must be one of", self.call("hw_add", machine="box-m", board="board-a", access="ssh", type="x")["error"])
+
+    def test_the_stored_contact_decides_not_the_one_read_before(self):
+        class Meanwhile(Inventory):
+            def set_contact(self, *a, **kw):
+                Inventory(self.path).set_contact("box-a", "never", operator=True)
+                return super().set_contact(*a, **kw)
+        with mock.patch("horos.tools._inv", lambda: Meanwhile(self.path)):
+            self.assertIn("from never to on-request", self.call("hw_contact", machine="box-a", contact="on-request")["error"])
+        self.assertEqual(self.inv.get("box-a")["contact"], "never")
+
+    def test_an_audit_that_cannot_be_written_still_refuses(self):
+        with mock.patch.object(Audit, "write", side_effect=AuditError("disk full")):
+            self.assertIn("disk full", self.call("hw_lock", machine="box-f", lock="none")["error"])
+        self.assertEqual(self.inv.get("box-f")["lock"], "frozen")
+
+
 class AgentSshSetting(Base):
     """agent_ssh, the operator's per-machine permission for an agent's own ssh (the guard's side: test_ssh_guard)."""
 
@@ -719,14 +801,7 @@ class AgentSshSetting(Base):
 
     def setUp(self):
         super().setUp()
-        env = mock.patch.dict(os.environ, {"HERMES_HOME": str(self.tmp / "home")})
-        env.start()
-        self.addCleanup(env.stop)
         self.inv.add("box-a", "board-a", "ssh", type="dev")
-
-    def audit(self):
-        p = self.tmp / "home" / "plugin-data" / "horos" / "console-audit.jsonl"
-        return [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
 
     def test_an_existing_inventory_loads_unchanged_and_every_machine_reads_blocked(self):
         self.path.write_text("records:\n- {id: old-a, machine: old-a, board: b, access: ssh, lock: none, contact: watched, "
@@ -756,8 +831,8 @@ class AgentSshSetting(Base):
 
     def test_retyping_to_restricted_removes_the_field_for_good(self):
         self.inv.set_agent_ssh("box-a", "allowed")
-        self.assertEqual(self.inv.set_type("box-a", "test")["agent_ssh"], "allowed")
-        self.assertEqual(self.inv.set_type("box-a", "restricted")["agent_ssh"], "blocked")
+        self.assertEqual(self.inv.set_type("box-a", "test", operator=True)["agent_ssh"], "allowed")
+        self.assertEqual(self.inv.set_type("box-a", "restricted", operator=True)["agent_ssh"], "blocked")
         self.assertNotIn("agent_ssh", rows(self.inv)[0])
         self.assertEqual(self.inv.set_type("box-a", "dev", operator=True)["agent_ssh"], "blocked")
 

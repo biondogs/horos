@@ -24,7 +24,7 @@ def sha(data):
 
 
 def policies():
-    return {"stale": agent_policy.preset_policy("production"), "granted": agent_policy.preset_policy("staging")}
+    return {"stale": agent_policy.preset_policy("production"), "granted": agent_policy.preset_named("operate")}
 
 
 def err(exc):

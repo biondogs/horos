@@ -29,6 +29,7 @@ from horos.console import ssh_config_aliases  # noqa: E402
 
 _REAL_RUN, _REAL_POPEN = subprocess.run, subprocess.Popen  # captured before Base blocks them; only `ssh -G` (no network)
 from horos.store import HorosError, Inventory  # noqa: E402
+from tests.test_sdk_cli import hw  # noqa: E402
 
 
 def _boom(*a, **k):
@@ -68,7 +69,8 @@ class Base(unittest.TestCase):
         self.clock = Clock()
         for t in (mock.patch.object(socket.socket, "connect", _boom),
                   mock.patch.object(subprocess, "run", _boom),
-                  mock.patch.object(subprocess, "Popen", _boom)):
+                  mock.patch.object(subprocess, "Popen", _boom),
+                  mock.patch.dict(os.environ, {"HERMES_HOME": str(self.tmp / "home")})):
             t.start()
             self.addCleanup(t.stop)
         self.inv.add("m-never", "b1", "ssh")
@@ -371,7 +373,9 @@ class Report(Base):
         health.check(self.rec("m-up"), horos._health(), Runner(), "manual", self.clock)
         rep = json.loads(horos.hw_report({"format": "json"}))["report"]
         self.assertEqual(rep["boards"]["b1"][2]["health"]["status"], "up")
-        horos.hw_retire({"machine": "m-up"})
+        horos.hw_retire({"machine": "m-up"})  # refused: only the operator retires
+        self.assertEqual(horos._health().get("m-up")["status"], "up")
+        self.assertEqual(hw("retire", "m-up"), 0)
         self.assertEqual(horos._health().get("m-up"), {})
 
 

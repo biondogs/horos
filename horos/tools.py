@@ -1,6 +1,7 @@
 """The hw_* inventory and credential handlers; HANDLERS adds those of agent_tools. sdk_tools declares the tools.
 
 The inventory tools mutate the inventory file only. No tool here opens a session, and no credential value is returned.
+What widens an agent's reach (unfreeze, more contact, type, board, retire) is the operator's: refused here and audited.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from . import report as report_mod
 from . import teams as teams_mod
 from .sdk_tools import SCHEMAS  # noqa: F401 - the package and the MCP server take it from here
 from .settings import _health, _inv
-from .store import PLUGIN_ID, HorosError, data_dir
+from .store import CONTACTS, PLUGIN_ID, HorosError, OperatorOnly, contact_command, data_dir
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +34,17 @@ def _shown(out):
 def _tool(fn):
     """Handlers take (args, **kw) and return a JSON string; never raise."""
 
+    def run(args):
+        try:
+            return fn(args)
+        except OperatorOnly:
+            console_mod.Audit(data_dir() / "console-audit.jsonl").write(
+                "operator_only", tool=fn.__name__, machine=args["machine"], profile=teams_mod.identity().profile)
+            raise
+
     def wrapper(args, **kwargs):
         try:
-            return json.dumps(_shown(fn(args or {})), sort_keys=True)
+            return json.dumps(_shown(run(args or {})), sort_keys=True)
         except HorosError as exc:
             return json.dumps({"error": str(exc)})
         except Exception as exc:  # noqa: BLE001
@@ -91,17 +100,19 @@ def hw_list(a):
 def hw_add(a):
     _need(a, "machine", "board", "access")
     _team_guard({"machine": a["machine"], "board": a["board"]})
-    return _inv().add(a["machine"], a["board"], a["access"], a.get("type"), a.get("vault"),
-                      a.get("contact") or "never")
+    contact = a.get("contact") or "never"
+    if contact in CONTACTS and contact != "never":
+        raise OperatorOnly(f"{a['machine']!r} was not added: contact {contact} is operator-only. Add it without contact first",
+                           *contact_command(a["machine"], contact))
+    return _inv().add(a["machine"], a["board"], a["access"], vault=a.get("vault"), contact=contact,
+                      proposed_type=a.get("type"))
 
 
 @_tool
 def hw_retire(a):
     _need(a, "machine")
     _guarded(a["machine"])
-    out = _inv().retire(a["machine"])
-    _health().forget(a["machine"])
-    return out
+    raise OperatorOnly(f"retiring {a['machine']!r} is operator-only", "retire", a["machine"])
 
 
 @_tool

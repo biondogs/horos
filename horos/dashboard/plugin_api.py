@@ -828,7 +828,7 @@ async def edit_machine(entity_id: str, body: EditBody, request: Request):
         _check_alias(body.ssh_alias)  # R2-04 P1: refused before anything changes
         rec = None
         if body.lock is not None:  # lock first, so {lock: none, type: x} unlocks then edits
-            rec = inv.set_lock(name, body.lock)
+            rec = inv.set_lock(name, body.lock, operator=True)
         if body.contact is not None:
             rec = inv.set_contact(name, body.contact, operator=True)
         if body.type is not None:

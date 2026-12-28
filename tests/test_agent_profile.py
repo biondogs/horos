@@ -60,7 +60,7 @@ class CallerFromKwargs(unittest.TestCase):
 
 class ProfileNarrowing(unittest.TestCase):
     def setUp(self):
-        self.policy = {**preset_policy("staging"), "profiles": {"writer": {"groups": {"exec": False}}}}
+        self.policy = {**preset_policy("dev"), "profiles": {"writer": {"groups": {"exec": False}}}}
 
     def check(self, profile):
         with hermes_with_profile(profile):

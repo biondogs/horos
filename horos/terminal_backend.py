@@ -4,7 +4,8 @@ A profile sets ``terminal.backend: horos`` and ``plugins.entries.horos.settings.
 Its ``terminal`` tool, the file tools (which run through ``execute()``), ``execute_code`` and background commands then
 run on that machine through its ``horos-agentd``, over the gateway's pooled bridge, as ``exec.script`` with the command
 in a Bash script (no ssh string). Every command passes the same checks as ``hw_exec``/``hw_script``: the
-record's agent access (connected, live agent, not frozen, level allows agent actions) and the machine's agent policy.
+record's agent access (connected, live agent, not frozen, a level that lets agents write) and the machine's agent policy.
+A terminal runs commands, so a machine whose level only observes refuses it as a whole.
 
 The Hermes classes are imported lazily: the plugin also loads where Hermes is not importable (unit tests, the MCP
 server), and only Hermes ever builds an environment.
@@ -96,7 +97,7 @@ def lost_text(machine, exc):
 
 
 def _session(machine):
-    rec = agent_tools._entity({"machine": machine})
+    rec = agent_tools._allowed("terminal", {"machine": machine})
     return rec, agent_tools._pool().session(rec)
 
 

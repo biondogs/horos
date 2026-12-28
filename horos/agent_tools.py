@@ -1,7 +1,8 @@
 """Horos agent tools (R2-01 9.2): the hw_* tools an agent calls on a connected machine.
 
 Every tool takes ``machine`` first and refuses (no contact) unless effective agent access holds (5.2: valid record,
-contact connected, live agent state, not frozen, ssh access, literal alias) and the level allows agent actions.
+contact connected, live agent state, not frozen, ssh access, literal alias) and the level allows the tool: a level that
+only observes answers read tools, whatever policy is installed (agent_policy.level_refusal).
 The call then goes through the gateway Pool (agent.Pool); the client policy pre-check (agent_policy) runs inside
 Session.call, so a denial surfaces the rule that refused it. Results are structured JSON, never raw ssh output;
 handlers follow the plugin rule: (args, **kwargs) -> JSON string, never raise. proc/pty tools are M5.
@@ -18,6 +19,7 @@ import threading
 from . import agent, job_watch
 from . import teams
 from .agent import AgentError, AgentRefused, RpcFailure
+from .agent_policy import level_refusal
 from .console import Audit
 from .store import HorosError, Inventory, data_dir
 
@@ -98,13 +100,22 @@ def _entity(args):
     return rec
 
 
+def _allowed(tool, args):
+    """The record of the machine a call names, once its level leaves ``tool`` to agents. No bridge is open yet."""
+    rec = _entity(args)
+    why = level_refusal(rec["level"], tool)
+    if why:
+        raise AgentRefused(why)
+    return rec
+
+
 def _checked(tool, args):
     """The record of the machine a call names, once the caller may use ``tool`` on it."""
     bound = _state["binding"]() if _state["binding"] and tool not in BOUND_ALLOWED else ""
     if bound:  # R2-04 P1: a bound profile works on its machine through its terminal; hw_* is the unbound profiles' path
         raise AgentRefused(f"this profile's terminal is bound to {bound}: run commands there with your terminal tool "
                            f"(and the file tools), not {tool}")
-    return _entity(args)
+    return _allowed(tool, args)
 
 
 def _run(tool, args, kwargs, method, build):

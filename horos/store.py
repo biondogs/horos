@@ -10,6 +10,7 @@ import fcntl
 import functools
 import os
 import re
+import shlex
 import tempfile
 import time
 from pathlib import Path
@@ -23,9 +24,9 @@ TYPES = ("restricted", "production", "staging", "test", "dev", "prototype")
 RESTRICTED = "restricted"
 # Level -> policy defaults (R2 item 2), applied ONLY where a record carries no explicit value. Contact stays
 # never at every level (it is only ever granted by the operator); console: disabled | confirm (every Console
-# session is nonce-confirmed and audited); agent_actions: none | observe (read) | propose (may suggest types).
-# Restricted is sticky: retyping a restricted machine is operator-only (set_type operator=True: CLI, dashboard),
-# and entering restricted always resets contact to never (watched False); the operator may raise it afterwards.
+# session is nonce-confirmed and audited); agent_actions: none | observe (read) | propose (may act on the machine),
+# a ceiling whatever policy is installed. The type sets it, so retyping is operator-only at every level, and entering
+# restricted always resets contact to never (watched False); the operator may raise it afterwards.
 LEVEL_DEFAULTS = {
     "restricted": {"contact": "never", "console": "disabled", "agent_actions": "none"},
     "production": {"contact": "never", "console": "confirm", "agent_actions": "observe"},
@@ -83,6 +84,18 @@ def default_path() -> Path:
 
 class HorosError(ValueError):
     """Operator-facing error: bad input or a refused mutation."""
+
+
+class OperatorOnly(HorosError):
+    """A change no agent makes. The text names the ``hermes hw`` command that does it."""
+
+    def __init__(self, why, *command):
+        super().__init__(f"{why}. Ask the operator to run: {shlex.join(['hermes', 'hw', *command])}")
+
+
+def contact_command(machine, contact) -> tuple:
+    """The operator's way to raise a machine to ``contact``: connected comes with the agent's install only."""
+    return ("agent", "install", machine) if contact == CONNECTED else ("contact", machine, contact)
 
 
 def _check(value, allowed, what):
@@ -147,10 +160,13 @@ def _refuse_restricted_raise(type, contact, operator):
         raise HorosError(f"restricted machine: contact above never is operator-only (got {contact!r})")
 
 
-def _refuse_connected_change(cur, new, operator):
-    """5.1: only the operator path enters or leaves connected; the hw_contact / hw_watch tools never do."""
-    if CONNECTED in (cur, new) and cur != new and not operator:
-        raise HorosError("connected is operator-only: the operator installs or removes the agent (hw agent)")
+def _refuse_agent_contact(machine, cur, new):
+    """The hw_contact / hw_watch tools only lower contact, and never leave connected (5.1: that removes the agent)."""
+    if CONTACTS.index(new) > CONTACTS.index(cur):
+        raise OperatorOnly(f"raising the contact of {machine!r} from {cur} to {new} is operator-only",
+                           *contact_command(machine, new))
+    if cur == CONNECTED != new:
+        raise OperatorOnly(f"{machine!r} is connected, and leaving connected is operator-only", "agent", "uninstall", machine)
 
 
 def _refuse_uninstalled_connect(rec, contact):
@@ -218,7 +234,6 @@ def new_record(machine, board, access="none", type=None, lock="none", contact="n
         _check(type, TYPES, "type")
     _refuse_restricted_agent_ssh(type, agent_ssh)
     _refuse_restricted_raise(type, contact, operator)
-    _refuse_connected_change("never", contact, operator)
     if contact == CONNECTED:  # a brand-new record has no agent block to connect
         raise HorosError("connected needs an installed agent: add the machine, then install")
     for ref in vault or []:
@@ -402,10 +417,13 @@ class Inventory:
     # -- mutations (file only) --------------------------------------
     @_mutator
     def add(self, machine, board, access="none", type=None, vault=None, contact="never", id=None, console=None,
-            operator=False, notes=""):
+            operator=False, notes="", proposed_type=None):
         records = self.load()
         rec = new_record(machine, board, access, type, contact=contact, vault=vault, id=id, console=console,
                          operator=operator, notes=notes)
+        if proposed_type is not None:
+            _check(proposed_type, TYPES, "type")
+            rec["proposed_type"] = proposed_type
         if any(r.get("machine") == machine or record_id(r) == rec["id"] for r in records):
             raise HorosError(f"{machine!r} (id {rec['id']!r}) already exists")
         records.append(rec)
@@ -429,10 +447,10 @@ class Inventory:
         _check(type, TYPES, "type")
         records = self.load()
         rec = self._find(records, machine)
+        if not operator:
+            raise OperatorOnly(f"changing the type of {machine!r} is operator-only", "type", machine, type)
         if rec.get("lock") == "frozen":
             raise HorosError(f"{machine!r} is frozen; type change refused")
-        if level_of(rec) == RESTRICTED and type != RESTRICTED and not operator:
-            raise HorosError("restricted machine: changing its type is operator-only")
         if type == RESTRICTED:  # entering restricted never keeps a raised contact
             if effective_contact(rec) == CONNECTED:  # ...and must not silently leave connected (5.1)
                 raise HorosError("connected machine: decommission the agent before making it restricted")
@@ -449,16 +467,16 @@ class Inventory:
 
     @_mutator
     def set_board(self, machine, board, operator=False):
-        """Move a machine to another board. Frozen refuses; a restricted machine moves on the operator path only."""
+        """Move a machine to another board, on the operator path only: the board decides which teams reach it."""
         board = board.strip() if isinstance(board, str) else board
         if not board or not isinstance(board, str):
             raise HorosError("board is required")
         records = self.load()
         rec = self._find(records, machine)
+        if not operator:
+            raise OperatorOnly(f"moving {machine!r} to another board is operator-only", "board", machine, board)
         if rec.get("lock") == "frozen":
             raise HorosError(f"{machine!r} is frozen; board change refused")
-        if level_of(rec) == RESTRICTED and not operator:
-            raise HorosError("restricted machine: changing its board is operator-only")
         rec["board"] = board
         self.save(records)
         return effective(rec)
@@ -512,10 +530,13 @@ class Inventory:
             raise
 
     @_mutator
-    def set_lock(self, machine, lock):
+    def set_lock(self, machine, lock, operator=False):
+        """Anyone may freeze; only the operator path unfreezes."""
         _check(lock, LOCKS, "lock")
         records = self.load()
         rec = self._find(records, machine)
+        if lock == "none" and rec.get("lock") == "frozen" and not operator:
+            raise OperatorOnly(f"{machine!r} is frozen, and unfreezing is operator-only", "lock", machine, lock)
         rec["lock"] = lock
         self.save(records)
         return effective(rec)
@@ -525,14 +546,14 @@ class Inventory:
         """``contact``: the new one, or a function that names it from the one the machine has now."""
         records = self.load()
         rec = self._find(records, machine)
+        cur = effective_contact(rec)
         if callable(contact):
-            contact = contact(effective_contact(rec))
+            contact = contact(cur)
         _check(contact, CONTACTS, "contact")
+        if not operator:
+            _refuse_agent_contact(machine, cur, contact)
         if rec.get("lock") == "frozen":
             raise HorosError(f"{machine!r} is frozen; contact change refused")
-        _refuse_restricted_raise(level_of(rec), contact, operator)
-        cur = effective_contact(rec)
-        _refuse_connected_change(cur, contact, operator)
         if cur != contact:
             _refuse_uninstalled_connect(rec, contact)
             if cur == CONNECTED:

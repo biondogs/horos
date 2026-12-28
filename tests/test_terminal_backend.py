@@ -22,8 +22,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 import horos  # noqa: E402
-from horos import terminal_backend  # noqa: E402
-from horos.agent import AgentRefused, FrameError, Reply, RpcFailure  # noqa: E402
+from horos import agent_tools, terminal_backend  # noqa: E402
+from horos.agent import AgentRefused, BridgeEnv, FrameError, Reply, RpcFailure  # noqa: E402
+from horos.agent_policy import preset_named  # noqa: E402
+from horos.store import Inventory  # noqa: E402
 from tests.activated import activate  # noqa: E402
 
 HERMES = Path(os.environ.get("HERMES_AGENT_SRC") or Path.home() / ".hermes" / "hermes-agent")
@@ -120,6 +122,18 @@ class TerminalBoundary(unittest.TestCase):
         self.assertEqual(out["returncode"], terminal_backend.NOT_RUN_EXIT)
         self.assertIn("Horos refused this command on box-a", out["output"])
         shell.execute.assert_not_called()
+
+    def test_a_machine_whose_level_only_observes_refuses_the_terminal_before_a_bridge(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"HERMES_HOME": tmp}):
+            inv, spawn = Inventory(Path(tmp) / "inventory.yaml"), mock.Mock()
+            inv.add("box-a", "b", "ssh", "staging", console={"kinds": ["ssh"], "ssh_alias": "box-a"})
+            inv.set_agent("box-a", {"state": "installed", "policy": preset_named("operate")})
+            inv.set_contact("box-a", "connected", operator=True)
+            agent_tools.configure(inventory=inv, env=BridgeEnv("/c/cfg", frozenset({"box-a"}), spawn))
+            self.addCleanup(agent_tools.configure)
+            with self.assertRaisesRegex(AgentRefused, "terminal is a write and level staging has agent_actions=observe"):
+                terminal_backend._session("box-a")
+            spawn.assert_not_called()
 
     def test_denied_fetch_does_not_fall_back_to_a_shell_or_overwrite_destination(self):
         shell, session = mock.Mock(), mock.Mock()

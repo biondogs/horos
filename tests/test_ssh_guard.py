@@ -41,6 +41,21 @@ ALLOW = ["ls -la", "echo ssh box-a", "ssh other-host", "grep box-a /etc/hosts", 
          "git clone https://github.com/x/box-a", "python3 -c 'print(1)'", "ssh-keygen -t ed25519", "curl http://box-a:8080/",
          "cd /x\nls box-a\necho ssh box-b", "if grep box-a /etc/hosts; then echo ssh; fi", "autossh -M 0 other-host"]
 
+OPERATOR_CLI = [
+    "hermes hw lock box-a none", "hermes -p lab hw contact box-a watched", "hermes --profile=lab --yolo hw type box-a dev",
+    "/usr/local/bin/hermes hw retire box-a --yes", "sudo -u root hermes hw lock box-a none", "env A=1 hermes hw add b l ssh",
+    "A=1 hermes hw add b l ssh", "sh -c 'hermes hw lock box-a none'", 'bash -lc "cd /; hermes hw retire box-a"',
+    "hermes hw list; hermes hw ssh box-a allow 2>/dev/null", "hermes hw notes box-a text", "hermes hw notes box-a ''",
+    "hermes hw notes box-a --clear", "hermes hw agent policy box-a --preset full", "hermes hw agent install box-a",
+    "hermes hw cred rotate box-a k", "hermes hw team add x", "hermes hw bind p box-a", "hermes hw probe",
+    "hermes hw import f", "echo box-a | xargs hermes hw retire", "x=$(hermes hw lock box-a none)", "hermes hw lock box-a 'none"]
+OPERATOR_CLI_READS = [
+    "hermes hw", "hermes hw list --board x | grep a", "hermes -p lab hw report --format json > r.json", "hermes hw bindings",
+    "hermes hw ssh box-a 2>&1", "hermes hw notes box-a", "hermes hw agent status box-a", "hermes hw agent jobs box-a",
+    "hermes hw agent log box-a --lines 20", "hermes hw agent policy box-a 2>&1 | jq .", "hermes hw cred list",
+    "hermes hw cred due --within 5", "hermes hw cred plan box-a k --offline", "hermes hw team list",
+    "hermes chat -q 'hw lock box-a none'", "echo hermes hw lock box-a none", "ls ~/.hermes/hermes-agent"]
+
 
 def before_call(tool_name, args, **ids):
     """One proposed tool call through the plugin group: None, or the block Hermes receives."""
@@ -429,6 +444,49 @@ class Hops(Base):
         for cmd in ("ssh box-a uptime", "ssh box-a 'echo ssh box-b'", "ssh box-a -p 22 'grep box-b /etc/hosts'"):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.hook(cmd), cmd)
+
+
+class OperatorCli(Base):
+    """hermes hw is the operator's: an agent may read with it, not change anything."""
+
+    def test_every_way_to_run_a_change_is_refused(self):
+        for cmd in OPERATOR_CLI:
+            with self.subTest(cmd=cmd):
+                self.assertIn("Ask the operator to run: hermes ", self.refused(cmd))
+        self.assertTrue(self.refused("cd /x && sudo /opt/hermes hw lock box-a none").endswith("run: hermes hw lock box-a none"))
+
+    def test_reading_and_other_hermes_commands_pass(self):
+        for cmd in OPERATOR_CLI_READS:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.hook(cmd), cmd)
+
+    def test_code_that_runs_a_change_is_refused_and_code_that_reads_passes(self):
+        for code in ("subprocess.run(['hermes', 'hw', 'lock', 'box-a', 'none'])",
+                     "subprocess.run([\n    'hermes',\n    'hw',\n    'retire',\n    'box-a',\n])",
+                     "os.system('/x/bin/hermes -p lab hw contact box-a watched')"):
+            with self.subTest(code=code):
+                self.refused(code, "execute_code")
+        for code in ("subprocess.run(['hermes', 'hw', 'notes', 'box-a'], capture_output=True)",
+                     "os.system('hermes hw list')\nx = 'lock'", "open('/x/.hermes/hw')"):
+            with self.subTest(code=code):
+                self.assertIsNone(self.hook(code, "execute_code"), code)
+
+    def test_it_holds_with_the_ssh_guard_off_and_an_empty_or_broken_inventory(self):
+        self.enabled = False
+        self.refused("hermes hw lock box-a none")
+        self.enabled = True
+        self.inv.save([])
+        self.refused("hermes hw lock box-a none")
+        ssh_guard.configure(inventory=lambda: (_ for _ in ()).throw(OSError("unreadable")))
+        self.refused("hermes hw lock box-a none")
+
+    def test_a_refusal_is_audited_with_a_hash_never_the_command(self):
+        cmd = "hermes hw notes box-a secret-text-123"
+        self.refused(cmd)
+        [line] = self.audit()
+        self.assertEqual((line["event"], line["tool"], line["session_id"], line["command_sha256"]),
+                         ("operator_cli_refused", "terminal", "s1", hashlib.sha256(cmd.encode()).hexdigest()))
+        self.assertNotIn("secret-text-123", self.audit_path.read_text())
 
 
 class Registration(unittest.TestCase):

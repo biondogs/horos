@@ -53,7 +53,7 @@ class Session:
 def entity(args):
     if args["machine"] == "refused-box":
         raise AgentRefused("machine is frozen")
-    return {"machine": args["machine"], "id": args["machine"]}
+    return {"machine": args["machine"], "id": args["machine"], "level": "dev"}
 
 
 agent_tools._entity = entity

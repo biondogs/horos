@@ -1022,7 +1022,7 @@ class C16Seed(unittest.TestCase):
         p = self.seed("records:\n  - {id: ex-a, machine: example-a, board: b, access: ssh}\n  - {id: ex-b, machine: example-b, board: b}\n")
         r1 = self.inv.import_seed(p)
         self.assertEqual((r1["added"], r1["skipped"]), (["ex-a", "ex-b"], []))
-        self.inv.set_contact("example-a", "on-request")           # a later edit
+        self.inv.set_contact("example-a", "on-request", operator=True)  # a later edit
         r2 = self.inv.import_seed(p)
         self.assertEqual((r2["added"], r2["skipped"]), ([], ["ex-a", "ex-b"]))
         self.assertEqual(self.inv.get("example-a")["contact"], "on-request")  # left unchanged

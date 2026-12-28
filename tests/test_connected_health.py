@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from horos import agent, health, report  # noqa: E402
-from horos.agent_policy import preset_policy  # noqa: E402
+from horos.agent_policy import preset_named  # noqa: E402
 from horos.store import HorosError, Inventory  # noqa: E402
 from fake_agentd import FakeDaemon  # noqa: E402
 
@@ -44,7 +44,7 @@ def entity(machine="m6", **over):
            "valid": True, "access": "ssh", "level": "staging",
            "console": {"ssh_alias": ALIAS},
            "agent": {"state": "installed", "version": "0.1.0", "sha256": SHA, "bin": BIN, "unit": "user",
-                     "run_as": "u", "policy": preset_policy("staging")}}
+                     "run_as": "u", "policy": preset_named("operate")}}
     rec.update(over)
     return rec
 

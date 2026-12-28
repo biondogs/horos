@@ -7,8 +7,13 @@ as a ``user@host:`` / ``ssh://`` remote, is refused with a message pointing at t
 ``hw_exec`` / ``hw_script`` when it is connected, the operator otherwise. The command an ssh call runs remotely is
 checked too. The operator may let agents ssh to a machine (its ``agent_ssh`` setting); a call passes only when every
 machine it reaches is allowed. Every refusal and every call let through by that setting is audited (command hash and
-length only, never the command). Best effort against a model, not a sandbox: an obfuscated command can still slip past;
-the parser reads shell syntax, the code check is a word match.
+length only, never the command).
+
+It also refuses the operator CLI (``hermes hw ...``) for everything but reading: what the hw_* tools leave to the operator
+an agent may not do through a shell either. That part does not depend on the ssh_guard setting or the inventory.
+
+Best effort against a model, not a sandbox: an obfuscated command can still slip past; the parser reads shell syntax, the
+code check is a word match.
 
 Fails open: a guard error is logged and the call proceeds, so a broken inventory cannot take the terminal down.
 """
@@ -43,6 +48,11 @@ WRAPPER_VALUE_OPTS = {"sudo": "ugpChDrtUT", "doas": "uC", "nice": "n", "timeout"
                       "env": "uSC", "xargs": "nPsdEIL", "stdbuf": "ioe"}
 SSH_VALUE_OPTS = "BbcDEeFIiJLlmOoPpQRSWw"
 COPY_VALUE_OPTS = {"scp": "cDFiJloPSX", "sshfs": "Fop", "rsync": "BefMT"}
+# hermes hw subcommands that only read; ssh, notes and agent policy read only when nothing but the machine follows
+HW_READS = {"list": None, "report": None, "bindings": None, "agent": {"status", "jobs", "log"},
+            "cred": {"list", "due", "plan"}, "team": {"list"}}
+# hermes and what follows it in the same call: up to a closing bracket, or a line end that is not inside a list
+CODE_HERMES = re.compile(r"(?<![\w.-])hermes(?![\w./-])((?:[^\n;)\]|&]|(?<=[,\[])\n)*)")
 CODE_HINT = re.compile(r"\b(ssh|slogin|scp|sftp|rsync|sshfs|mosh|autossh|paramiko|asyncssh|fabric|pexpect|ssh2)\b")
 SEPARATORS = set(";|&()<>$`\n")
 SHELL_WORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}  # a command may follow these directly
@@ -186,7 +196,9 @@ def _segments(command):
     words = []
     for tok in lexer:
         stripped = tok.strip("`")
-        if not stripped or set(stripped) <= SEPARATORS:
+        if tok and set(stripped) <= SEPARATORS:  # an empty tok is an empty argument
+            if tok[0] in "<>" and words and re.fullmatch(r"\d", words[-1]):
+                words.pop()  # the file descriptor of a redirection
             if words:
                 yield words
             words = []
@@ -200,9 +212,8 @@ def _segments(command):
         yield words
 
 
-def command_hosts(command, depth=0):
-    """Every host a shell command line would open an ssh-based connection to (raw tokens, not yet matched)."""
-    out = []
+def _programs(command, depth=0):
+    """(program name, its arguments, depth) for all a shell command line runs, also behind wrappers, sh -c and eval."""
     for words in _segments(command) if depth <= MAX_DEPTH else ():
         words = _unwrap(words[next((i for i, w in enumerate(words) if w not in SHELL_WORDS), len(words)):])
         if not words:
@@ -218,12 +229,57 @@ def command_hosts(command, depth=0):
                         inner = args[k + 1]
                         break
             if inner:
-                out.extend(command_hosts(inner, depth + 1))
+                yield from _programs(inner, depth + 1)
             continue
+        yield prog, args, depth
+
+
+def _operator_change(args):
+    """Do these arguments of ``hermes`` run an hw subcommand that does more than read?"""
+    i = 0
+    while i < len(args) and args[i] != "hw":
+        if not args[i].startswith("-") and (i == 0 or not args[i - 1].startswith("-")):
+            return False  # another subcommand; a word right after a global flag may be the flag's value
+        i += 1
+    rest = args[i + 1:]
+    words = [a for a in rest if not a.startswith("-")]
+    if not words:
+        return False  # the usage text
+    if words[0] in ("ssh", "notes"):
+        return len(rest) > 2
+    if words[:2] == ["agent", "policy"]:
+        return len(rest) > 3
+    if words[0] not in HW_READS:
+        return True
+    actions = HW_READS[words[0]]
+    return actions is not None and len(words) > 1 and words[1] not in actions
+
+
+def operator_command(tool_name, text):
+    """The first operator command that changes something in what a tool call runs, as one line; None without one."""
+    if tool_name == "terminal":
+        try:
+            for prog, args, _depth in _programs(text):
+                if prog == "hermes" and _operator_change(args):
+                    return shlex.join([prog, *args])
+            return None
+        except ValueError:  # unbalanced quotes: the word match below
+            pass
+    for m in CODE_HERMES.finditer(text):
+        args = re.findall(r"[^\s\"',\[\](){}]+", m.group(1))
+        if _operator_change(args):
+            return shlex.join(["hermes", *args])
+    return None
+
+
+def command_hosts(command, depth=0):
+    """Every host a shell command line would open an ssh-based connection to (raw tokens, not yet matched)."""
+    out = []
+    for prog, args, at in _programs(command, depth):
         if prog in SSH_PROGS:
-            out.extend(_ssh_hosts(args, depth, SSH_VALUE_OPTS + ("M" if prog == "autossh" else "")))
+            out.extend(_ssh_hosts(args, at, SSH_VALUE_OPTS + ("M" if prog == "autossh" else "")))
         elif prog in COPY_PROGS:
-            out.extend(_copy_hosts(prog, args, depth))
+            out.extend(_copy_hosts(prog, args, at))
         for a in args:  # git, curl and friends: an explicit ssh remote anywhere on the line
             m = SSH_URL.match(a) or USER_REMOTE.match(a)
             if m:
@@ -378,29 +434,40 @@ def message(tool_name, recs):
             "way. " + "; ".join(parts) + ".")
 
 
+def _audit(event, tool_name, text, ids, **fields):
+    audit = _state["audit"]() if callable(_state["audit"]) else _state["audit"]
+    if audit is None:
+        return
+    data = text.encode("utf-8", "replace")
+    try:
+        audit.write(event, tool=tool_name, **fields, **ids, command_sha256=hashlib.sha256(data).hexdigest(),
+                    command_len=len(data))
+    except OSError:
+        log.warning("ssh guard could not write its audit line", exc_info=True)
+
+
 def pre_tool_call(tool_name=None, args=None, session_id="", task_id="", tool_call_id="", **_kw):
     """The decision on one tool call: {"action": "block", "message"} or None."""
     key = TOOLS.get(tool_name)
     if key is None or not isinstance(args, dict) or not isinstance(args.get(key), str):
         return None
+    text, ids = args[key], {"session_id": session_id, "task_id": task_id, "tool_call_id": tool_call_id}
+    command = operator_command(tool_name, text)
+    if command:
+        _audit("operator_cli_refused", tool_name, text, ids)
+        return {"action": "block", "message": (
+            f"Horos refused this {tool_name} call: hermes hw is the operator's CLI, and agents may only read with it. "
+            f"Do not retry another way. Ask the operator to run: {command}")}
     try:
         if not _state["enabled"]():
             return None
-        recs = matches(tool_name, args[key])
+        recs = matches(tool_name, text)
     except Exception:  # noqa: BLE001 - fail open: a broken inventory must not take the terminal down
         log.warning("ssh guard could not check a %s call", tool_name, exc_info=True)
         return None
     if not recs:
         return None
     blocked = _blocked(recs)
-    text = args[key].encode("utf-8", "replace")
-    audit = _state["audit"]() if callable(_state["audit"]) else _state["audit"]
-    if audit is not None:
-        try:
-            audit.write("ssh_guard_refused" if blocked else "ssh_guard_allowed", tool=tool_name,
-                        machines=sorted(r["machine"] for r in blocked or recs),
-                        session_id=session_id, task_id=task_id, tool_call_id=tool_call_id,
-                        command_sha256=hashlib.sha256(text).hexdigest(), command_len=len(text))
-        except OSError:
-            log.warning("ssh guard could not write its audit line", exc_info=True)
+    _audit("ssh_guard_refused" if blocked else "ssh_guard_allowed", tool_name, text, ids,
+           machines=sorted(r["machine"] for r in blocked or recs))
     return {"action": "block", "message": message(tool_name, blocked)} if blocked else None

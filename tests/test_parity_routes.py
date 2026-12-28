@@ -366,7 +366,7 @@ class AgentCli(unittest.TestCase):
         rc, out = self.cli("agent", "policy", "box-a")
         self.assertEqual(rc, 0, out)
         self.assertEqual(json.loads(out), self.web.get(self.base + "/policy").json())
-        self.assertEqual(json.loads(out)["preset"], "operate")
+        self.assertEqual(json.loads(out)["preset"], "observe")
 
     def test_policy_preset_stores_and_pushes_like_the_put_route(self):
         rc, out = self.cli("agent", "policy", "box-a", "--preset", "full")

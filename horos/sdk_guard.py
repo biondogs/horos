@@ -1,4 +1,4 @@
-"""The ssh guard as an SDK event handler: what ssh_guard refuses, Hermes blocks with the same text."""
+"""The ssh and operator CLI guard as an SDK event handler: what ssh_guard refuses, Hermes blocks with the same text."""
 
 from __future__ import annotations
 

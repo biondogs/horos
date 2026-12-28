@@ -76,7 +76,7 @@ class PolicyRoutes(unittest.TestCase):
     def test_get_returns_policy_default_and_the_differs_flag(self):
         self.add()
         got = self.client().get(f"{self.base}/box-a/agent/policy").json()
-        self.assertEqual(got["preset"], "operate")
+        self.assertEqual(got["preset"], "observe")
         self.assertEqual(got["policy"], ap.preset_policy("staging"))
         self.assertEqual(got["default_policy"], ap.preset_policy("staging"))
         self.assertFalse(got["differs"])
@@ -101,7 +101,8 @@ class PolicyRoutes(unittest.TestCase):
         r = self.client().put(f"{self.base}/box-a/agent/policy", json={"preset": "full", "confirm": True})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.inv.get("box-a")["agent"]["policy"], ap.preset_policy("test"))
-        self.assertTrue(r.json()["differs"])  # a staging machine's default is operate, not full
+        self.assertTrue(r.json()["differs"])  # a staging machine's default is observe, not full
+        self.assertEqual(r.json()["note"], "level staging limits agents to reading")
 
     def test_validation_errors_are_422(self):
         self.add()

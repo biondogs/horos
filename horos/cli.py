@@ -48,12 +48,18 @@ def _confirmed(args, what, inv, env) -> bool:
                                                "Running background jobs and PTY sessions on it end."))
 
 
+def _with_level_note(out, rec) -> dict:
+    """``out`` plus a note when the machine's level leaves agents less than its installed policy allows."""
+    note = agent_policy_mod.level_note(rec)
+    return {**out, "note": note} if note else out
+
+
 def agent_policy_view(rec) -> dict:
     """R2-04 P1: the record's policy, the level's default and whether they differ (GET policy route and hw agent policy)."""
     policy = (rec.get("agent") or {}).get("policy")
     default = agent_policy_mod.preset_for(rec)
-    return {"preset": (policy or {}).get("preset"), "policy": policy, "default_policy": default,
-            "differs": bool(policy) and policy != default}
+    return _with_level_note({"preset": (policy or {}).get("preset"), "policy": policy, "default_policy": default,
+                             "differs": bool(policy) and policy != default}, rec)
 
 
 def _open(inv, rec, env, purpose):
@@ -82,8 +88,9 @@ def agent_policy_set(inv, machine, env, policy=None, preset=None) -> dict:
     policy = agent_policy_mod.preset_named(preset) if preset else agent_policy_mod.validate_policy(policy)
     inv.set_agent(machine, {"policy": policy})
     pushed, error = push_policy(inv, machine, env)
-    out = {"saved": True, "pushed": pushed, "preset": policy["preset"], "policy": policy,
-           "differs": policy != agent_policy_mod.preset_for(inv.get(machine))}
+    rec = inv.get(machine)
+    out = _with_level_note({"saved": True, "pushed": pushed, "preset": policy["preset"], "policy": policy,
+                            "differs": policy != agent_policy_mod.preset_for(rec)}, rec)
     return out if error is None else {**out, "error": error}
 
 
@@ -156,7 +163,7 @@ def _agent_cli(args, inv) -> int:
         return 2
     life = _lifecycle(inv)
     if args.action == "status":
-        print(json.dumps(life.status(args.machine), sort_keys=True))
+        print(json.dumps(_with_level_note(life.status(args.machine), inv.get(args.machine)), sort_keys=True))
         return 0
     if args.action == "policy":
         if args.preset is None and args.file is None:
@@ -221,9 +228,11 @@ def cli(args) -> int:
                 print("hw: no machine matches" if inv.list() else
                       "hw: no machines yet; add one: hw add <machine> <board> ssh --type dev", file=sys.stderr)
             for r in rows:
+                note = agent_policy_mod.level_note(r)
                 print(f"{r['machine']}\t{r['board']}\t{r['type']}\t{r['lock']}\t{r['contact']}\t"
                       f"console={r['console_mode']}\tagent={r['agent_actions']}\tssh={r['agent_ssh']}"
-                      f"\tpolicy={agent_policy_mod.policy_name((r.get('agent') or {}).get('policy'))}")
+                      f"\tpolicy={agent_policy_mod.policy_name((r.get('agent') or {}).get('policy'))}"
+                      + (f" ({note})" if note else ""))
         elif cmd == "add":
             inv.add(args.machine, args.board, args.access, args.type, args.vault, args.contact or "never", id=args.id,
                     operator=True)
@@ -241,7 +250,7 @@ def cli(args) -> int:
         elif cmd == "board":
             inv.set_board(args.machine, args.board, operator=True); print("ok")
         elif cmd == "lock":
-            inv.set_lock(args.machine, args.lock); print("ok")
+            inv.set_lock(args.machine, args.lock, operator=True); print("ok")
         elif cmd == "watch":
             inv.set_watch(args.machine, args.state == "on", operator=True); print("ok")
         elif cmd == "contact":

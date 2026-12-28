@@ -47,8 +47,7 @@ def add_via_tool(k):
     assert (res["contact"], res["tagged"], res["level"], res["cap"]) == ("never", False, "production", "L0"), res
     k.cli("console", NEVER, "--kind", "ssh", "--ssh-alias", NEVER_ALIAS)
     dup = k.refused("hw_add", "already exists", machine=NEVER, board=BOARD, access="ssh")
-    raised = k.refused("hw_add", "operator-only", machine="e2e-raise", board=BOARD, access="none", type="restricted",
-                       contact="watched")
+    raised = k.refused("hw_add", "hermes hw", machine="e2e-raise", board=BOARD, access="none", contact="watched")
     conn = k.refused("hw_add", "connected", machine="e2e-conn", board=BOARD, access="none", contact="connected")
     assert "e2e-raise" not in k.rows() and "e2e-conn" not in k.rows(), "a refused add left a record"
     return ev("hw_add never box: contact never, untagged=production cap L0; refusals:", dup, "|", raised, "|", conn)
@@ -87,43 +86,48 @@ def level_defaults(k):
 
 def type_lock_retire(k):
     k.cli("add", "tlr-box", BOARD, "none")
-    assert k.tool("hw_type", machine="tlr-box", type="test")["type"] == "test"
     k.cli("type", "tlr-box", "prototype")
     assert k.rows()["tlr-box"]["type"] == "prototype"
     assert k.tool("hw_lock", machine="tlr-box", lock="frozen")["lock"] == "frozen"
-    refusals = [k.refused("hw_type", "frozen", machine="tlr-box", type="dev"),
-                k.refused("hw_retire", "frozen", machine="tlr-box"),
-                k.refused("hw_contact", "frozen", machine="tlr-box", contact="on-request"),
-                k.cli_refused("retire", "tlr-box")]
+    before = k.root("sha256sum", INVENTORY)
+    unlock = k.refused("hw_lock", "hermes hw", machine="tlr-box", lock="none")
+    frozen = k.cli_refused("retire", "tlr-box")
+    assert k.root("sha256sum", INVENTORY) == before, "a refused unlock or retire changed the inventory"
     k.cli("lock", "tlr-box", "none")
-    assert k.tool("hw_retire", machine="tlr-box") == {"retired": "tlr-box"}
+    before = k.root("sha256sum", INVENTORY)
+    refusals = [k.refused("hw_type", "hermes hw", machine="tlr-box", type="dev"),
+                k.refused("hw_board", "hermes hw", machine="tlr-box", board=BOARD + "-2"),
+                k.refused("hw_retire", "hermes hw", machine="tlr-box")]
+    assert k.root("sha256sum", INVENTORY) == before, "a refused change by an agent changed the inventory"
+    k.cli("retire", "tlr-box")
     assert "tlr-box" not in k.rows()
-    k.refused("hw_type", "unknown machine", machine="tlr-box", type="dev")
-    return ev("type via tool+CLI, lock frozen blocks type/retire/contact, unlock then retire:", refusals[0], "|", refusals[3])
+    k.refused("hw_lock", "unknown machine", machine="tlr-box", lock="frozen")
+    return ev("an agent may freeze, not unfreeze:", unlock, "| nor retype, move or retire:", refusals,
+              "| CLI: frozen blocks retire:", frozen, "| unlock, then retire ok")
 
 
 def contact_watch(k):
     k.cli("add", "cw-box", BOARD, "none", "--type", "dev")
-    assert k.tool("hw_contact", machine="cw-box", contact="on-request")["contact"] == "on-request"
-    on = k.tool("hw_watch", machine="cw-box", state="on")
-    assert (on["contact"], on["watched"]) == ("watched", True), on
-    off = k.tool("hw_watch", machine="cw-box", state="off")
-    assert (off["contact"], off["watched"]) == ("never", False), off
-    k.tool("hw_contact", machine="cw-box", contact="on-request")
-    assert k.tool("hw_watch", machine="cw-box", state="off")["contact"] == "on-request"
-    conn = k.refused("hw_contact", "connected is operator-only", machine="cw-box", contact="connected")
+    before = k.root("sha256sum", INVENTORY)
+    raised = [k.refused("hw_contact", "hermes hw", machine="cw-box", contact="on-request"),
+              k.refused("hw_watch", "hermes hw", machine="cw-box", state="on"),
+              k.refused("hw_contact", "connected", machine="cw-box", contact="connected")]
+    assert k.root("sha256sum", INVENTORY) == before, "a refused raise changed the inventory"
     k.cli("contact", "cw-box", "watched")
     assert k.rows()["cw-box"]["contact"] == "watched"
-    k.cli("watch", "cw-box", "off")
-    assert k.rows()["cw-box"]["contact"] == "never"
+    assert k.tool("hw_contact", machine="cw-box", contact="on-request")["contact"] == "on-request"
+    assert k.tool("hw_watch", machine="cw-box", state="off")["contact"] == "on-request"
+    k.cli("watch", "cw-box", "on")
+    off = k.tool("hw_watch", machine="cw-box", state="off")
+    assert (off["contact"], off["watched"]) == ("never", False), off
     k.cli("retire", "cw-box")
-    return ev("hw_contact/hw_watch/CLI contact+watch: on-request, watch on->watched, off->never, on-request survives off;", conn)
+    return ev("an agent may lower contact (watched->on-request, watch off->never), never raise it:", raised)
 
 
 def restricted_rules(k):
-    refusals = [k.refused("hw_contact", "operator-only", machine=RESTRICTED, contact="watched"),
-                k.refused("hw_watch", "operator-only", machine=RESTRICTED, state="on"),
-                k.refused("hw_type", "operator-only", machine=RESTRICTED, type="dev")]
+    refusals = [k.refused("hw_contact", "hermes hw", machine=RESTRICTED, contact="watched"),
+                k.refused("hw_watch", "hermes hw", machine=RESTRICTED, state="on"),
+                k.refused("hw_type", "hermes hw", machine=RESTRICTED, type="dev")]
     assert k.rows()[RESTRICTED] == {"board": BOARD, "type": "restricted", "lock": "none", "contact": "never",
                                     "console": "disabled", "agent": "none", "ssh": "blocked"}, k.rows()[RESTRICTED]
     k.cli("contact", RESTRICTED, "watched")

@@ -247,7 +247,6 @@ class HandlerTests(Base):
         self.assertEqual(self.call("hw_report", {"format": "json"})["report"]["total"], 2)
         self.assertEqual(self.names(self.call("hw_cred_list", {}), "credentials"), ["m1", "m2"])
         self.assertEqual(self.call("hw_lock", {"machine": "m2", "lock": "frozen"})["lock"], "frozen")
-        self.assertEqual(self.call("hw_board", {"machine": "m1", "board": "elsewhere"})["board"], "elsewhere")
 
     def test_writes_out_of_scope_refused(self):
         self.caller("pa")
@@ -274,7 +273,7 @@ class HandlerTests(Base):
         self.assertEqual(self.call("hw_add", {"machine": "m3", "board": "b1", "access": "none"})["board"], "b1")
         self.assertIn("team scope", self.call("hw_board", {"machine": "m1", "board": "b2"})["error"])
         self.assertEqual(self.inv.get("m1")["board"], "b1")
-        self.assertEqual(self.call("hw_board", {"machine": "m1", "board": "b1"})["board"], "b1")
+        self.assertIn("hermes hw board m1 b1", self.call("hw_board", {"machine": "m1", "board": "b1"})["error"])  # in scope
         self.assertEqual(sorted(r["machine"] for r in self.inv.list()), ["m1", "m2", "m3"])
 
 

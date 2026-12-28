@@ -12,16 +12,10 @@ import json
 import sys
 
 from . import SCHEMAS, HANDLERS, _inv, _state, configure
-from .store import LEVEL_DEFAULTS, HorosError, level_of
+from .agent_policy import READ_TOOLS, level_refusal
+from .store import HorosError, level_of
 
 PROTOCOL = "2025-06-18"
-# Reads never touch the box or the file: hw_list/hw_report read the inventory; hw_stats/hw_read/hw_ls/hw_search
-# read the machine; hw_proc_poll/hw_proc_read/hw_pty_screen only observe daemon state; the hw_cred_* trio reads
-# the inventory view and plans offline (spec 13). Everything else (incl. the
-# agent tools hw_exec/hw_script/hw_write/hw_patch and hw_proc_start/hw_proc_kill/hw_pty_open/run/send/close) is a write.
-READ_TOOLS = frozenset({"hw_list", "hw_report", "hw_stats", "hw_read", "hw_ls", "hw_search",
-                        "hw_proc_poll", "hw_proc_read", "hw_pty_screen",
-                        "hw_cred_list", "hw_cred_due", "hw_cred_plan"})
 
 
 def _target_level(inv, name, args):
@@ -45,11 +39,8 @@ def guard(name, args, inv):
     level = _target_level(inv, name, args)
     if level is None:
         return None
-    actions = LEVEL_DEFAULTS[level]["agent_actions"]
-    if actions == "propose":
-        return None
-    return (f"refused: {name} is a write and level {level} has agent_actions={actions} "
-            f"(agents may write only at levels with agent_actions=propose; ask the operator)")
+    why = level_refusal(level, name)
+    return f"refused: {why}" if why else None
 
 
 def call_tool(name, args):

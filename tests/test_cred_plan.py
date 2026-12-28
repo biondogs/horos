@@ -152,7 +152,7 @@ class CR21Gates(Base):
     def test_rows_are_evaluated_in_table_order(self):
         self.setup_cred(type="restricted", contact="never", operator=True, lock="frozen")
         self.assertEqual(self.gate()["reason"], "frozen")
-        self.inv.set_lock("m1", "none")
+        self.inv.set_lock("m1", "none", operator=True)
         self.assertEqual(self.gate(vault="locked")["reason"], "contact_never")
 
 
@@ -240,9 +240,9 @@ class CR23Online(Base):
                       BackendNotConfigured()):
             self.assertFalse(self.online({"findings": []}, vault=vault)["online"])
         self.assertEqual(self.calls, [])
-        self.inv.set_contact("m1", "never")
+        self.inv.set_contact("m1", "never", operator=True)
         self.assertFalse(self.online({"findings": []})["online"])
-        self.inv.set_contact("m1", "on-request")
+        self.inv.set_contact("m1", "on-request", operator=True)
         self.inv.set_lock("m1", "frozen")
         self.assertFalse(self.online({"findings": []})["online"])
         self.assertEqual(self.calls, [])
@@ -271,18 +271,18 @@ class CR24Binding(Base):
         self.assertEqual(self.gate(plan=self.plan, now=1000)["reason"], "plan_stale")
 
     def test_changing_type_or_contact_invalidates_the_plan(self):
-        self.inv.set_type("m1", "dev")
+        self.inv.set_type("m1", "dev", operator=True)
         self.assertEqual(self.gate(plan=self.plan, now=1000)["reason"], "plan_stale")
-        self.inv.set_type("m1", "staging")
+        self.inv.set_type("m1", "staging", operator=True)
         self.assertTrue(self.gate(plan=self.plan, now=1000)["allowed"])
-        self.inv.set_contact("m1", "watched")
+        self.inv.set_contact("m1", "watched", operator=True)
         self.assertEqual(self.gate(plan=self.plan, now=1000)["reason"], "plan_stale")
 
     def test_the_lock_is_part_of_the_revision(self):
         before = credentials.revision(*self.view())
         self.inv.set_lock("m1", "frozen")
         self.assertNotEqual(credentials.revision(*self.view()), before)
-        self.inv.set_lock("m1", "none")
+        self.inv.set_lock("m1", "none", operator=True)
         self.assertEqual(credentials.revision(*self.view()), before)
 
     def test_plan_ids_are_128_bit_and_load_validates_them(self):

@@ -4,6 +4,8 @@ The pre-check mirrors agentd/src/policy.rs + paths.rs + exec.rs (group, then sud
 refused before it is sent. It is a guardrail, not the boundary: paths are checked lexically here, and the daemon
 (which also resolves symlinks on the node) stays authoritative. So a path outside the allowed roots is sent on: it may
 be another name for one inside them (a home that is a link), and the daemon refuses it when it is not.
+
+The level is a ceiling above every policy: ``level_refusal`` says which tools a machine's level leaves to agents.
 """
 
 from __future__ import annotations
@@ -12,16 +14,22 @@ import hashlib
 import json
 from pathlib import PurePosixPath
 
-from .store import level_of
+from .store import LEVEL_DEFAULTS, level_of
 
 GROUPS = ("stats", "fs_read", "fs_write", "exec", "script", "proc", "pty", "sudo")
 _OBSERVE = ("stats", "fs_read")
 _OPERATE = _OBSERVE + ("fs_write", "exec", "script", "proc")
 PRESET_GROUPS = {"observe": _OBSERVE, "operate": _OPERATE, "full": _OPERATE + ("pty", "sudo")}
-# 6: observe for production/untagged, operate for staging, full for test/dev/prototype; restricted is observe
+# 6: observe for production/untagged and staging, full for test/dev/prototype; restricted is observe
 # with fs_read narrowed to nothing (stats only). Applied once, at install, from the record's level.
-LEVEL_PRESET = {"restricted": "observe", "production": "observe", "staging": "operate",
+LEVEL_PRESET = {"restricted": "observe", "production": "observe", "staging": "observe",
                 "test": "full", "dev": "full", "prototype": "full"}
+# The one read/write split of the tools. Reads change neither the box nor the file: hw_list/hw_report read the inventory;
+# hw_stats/hw_read/hw_ls/hw_search read the machine; hw_proc_poll/hw_proc_read/hw_pty_screen only observe daemon state; the
+# hw_cred_* trio reads the inventory view and plans offline (spec 13). Everything else is a write, a bound terminal included.
+READ_TOOLS = frozenset({"hw_list", "hw_report", "hw_stats", "hw_read", "hw_ls", "hw_search",
+                        "hw_proc_poll", "hw_proc_read", "hw_pty_screen",
+                        "hw_cred_list", "hw_cred_due", "hw_cred_plan"})
 DEFAULT_DENY = ["~/.ssh", "~/.horos", "~/.gnupg"]
 BUILTIN_DENY = "~/.horos"  # the daemon always denies it, whatever the file says
 METHOD_GROUP = {
@@ -77,6 +85,24 @@ def _policy_for(preset: str, restricted: bool = False) -> dict:
 
 def preset_for(rec: dict) -> dict:
     return preset_policy(level_of(rec))
+
+
+def level_refusal(level: str, tool: str):
+    """Why agents may not use ``tool`` on a machine of this level, or None. No installed policy widens it."""
+    actions = LEVEL_DEFAULTS[level]["agent_actions"]
+    if tool in READ_TOOLS or actions == "propose":
+        return None
+    return (f"{tool} is a write and level {level} has agent_actions={actions} "
+            f"(agents may write only at levels with agent_actions=propose; ask the operator)")
+
+
+def level_note(rec: dict) -> str:
+    """What the operator is told when the installed policy allows more than the level leaves to agents, else ""."""
+    groups = ((rec.get("agent") or {}).get("policy") or {}).get("groups") or {}
+    level = level_of(rec)
+    if LEVEL_DEFAULTS[level]["agent_actions"] != "observe" or not any(on for g, on in groups.items() if g not in _OBSERVE):
+        return ""
+    return f"level {level} limits agents to reading"
 
 
 def policy_name(policy) -> str:

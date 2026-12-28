@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import horos  # noqa: E402
 from horos import agent, agent_tools  # noqa: E402
-from horos.agent_policy import preset_policy  # noqa: E402
+from horos.agent_policy import READ_TOOLS, preset_named, preset_policy  # noqa: E402
 from horos.store import Inventory  # noqa: E402
 
 SHA = "ab" * 32
@@ -261,17 +261,33 @@ class ToolsCase(unittest.TestCase):
 
     # RA40 ------------------------------------------------------------------
     def test_ra40_policy_honoured_and_rules_surface(self):
-        self.make("prod", type="production")  # observe preset: no exec
-        out = self.call("hw_exec", {"machine": "prod", "argv": ["ls"]})
+        self.make("obs")
+        self.inv.set_agent("obs", {"policy": preset_policy("production")})  # observe preset: no exec
+        out = self.call("hw_exec", {"machine": "obs", "argv": ["ls"]})
         self.assertEqual(out["rule"], "groups.exec")
         self.assertEqual(self.rig.methods(), ["sys.hello", "sys.set_policy"], "a denied call is never sent")
-        out = self.call("hw_read", {"machine": "prod", "path": "~/.ssh/id_ed25519"})
+        out = self.call("hw_read", {"machine": "obs", "path": "~/.ssh/id_ed25519"})
         self.assertEqual(out["rule"], "paths.deny:~/.ssh")
         self.make("w", type="dev")
         rig = Rig(fail=("exec.run", "policy_denied", "denied by daemon", "groups.exec"))
         agent_tools.configure(env=rig.env())
         out = self.call("hw_exec", {"machine": "w", "argv": ["ls"]})
         self.assertEqual((out["code"], out["rule"]), ("policy_denied", "groups.exec"))
+
+    def test_an_observe_level_answers_read_tools_only_whatever_policy_is_installed(self):
+        args = {"argv": ["ls"], "body": "x", "path": "/x", "content": "c", "edits": [{"old": "a", "new": "b"}],
+                "handle": "proc-1", "sid": "pty-1", "data": "x", "command": "true"}
+        for level in ("staging", "production", None):
+            name = level or "untagged"
+            self.make(name, type=level)
+            self.inv.set_agent(name, {"policy": preset_named("full")})
+            for tool in sorted(set(agent_tools.HANDLERS) - READ_TOOLS):
+                with self.subTest(level=level, tool=tool):
+                    self.assertIn(f"no agent access: {tool} is a write", self.call(tool, {"machine": name, **args})["error"])
+        self.assertEqual(self.rig.daemons, [], "refused before a bridge is opened")
+        self.assertEqual(self.call("hw_read", {"machine": "staging", "path": "/etc/hosts"})["text"], "file-bytes\n")
+        self.assertIn("sample", self.call("hw_stats", {"machine": "untagged"}))
+        self.assertEqual(self.inv.get("staging")["agent"]["policy"], preset_named("full"))  # the stored policy stays
 
     # RA41 ------------------------------------------------------------------
     def test_ra41_every_tool_refuses_without_access_and_never_raises(self):

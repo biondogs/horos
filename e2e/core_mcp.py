@@ -42,12 +42,23 @@ def mcp_server(k):
     for r in refused:
         assert r["isError"] is True and r["content"][0]["text"].startswith("refused:"), r
     assert k.root("sha256sum", INVENTORY) == before_bytes, "a refused write changed the inventory bytes"
-    allowed = mcp_session(k, ("hw_add", {"machine": "mcp-dev", "board": BOARD, "access": "none", "type": "dev"}),
-                          ("hw_retire", {"machine": "mcp-dev"}))
-    assert allowed[10]["isError"] is False and allowed[11]["isError"] is False, allowed
-    assert k.cli("list") == before_list, "the allowed dev add+retire left a trace"
+    k.cli("add", "mcp-dev", BOARD, "none", "--type", "dev")
+    k.cli("lock", "mcp-dev", "frozen")
+    before_bytes = k.root("sha256sum", INVENTORY)
+    operator_only = mcp_session(k, ("hw_lock", {"machine": "mcp-dev", "lock": "none"}),
+                                ("hw_contact", {"machine": "mcp-dev", "contact": "watched"}),
+                                ("hw_watch", {"machine": "mcp-dev", "state": "on"}),
+                                ("hw_retire", {"machine": "mcp-dev"}))
+    assert all(operator_only[i]["isError"] is True for i in (10, 11, 12, 13)), operator_only
+    assert k.root("sha256sum", INVENTORY) == before_bytes, "a refused change at dev level changed the inventory bytes"
+    k.cli("lock", "mcp-dev", "none")
+    allowed = mcp_session(k, ("hw_lock", {"machine": "mcp-dev", "lock": "frozen"}))
+    assert allowed[10]["isError"] is False and k.rows()["mcp-dev"]["lock"] == "frozen", allowed
+    k.retire("mcp-dev")
+    assert k.cli("list") == before_list, "the dev machine left a trace"
     return ev("initialize ok, tools/list =", len(names), "tools, hw_list ok; refused (isError, inventory sha256 unchanged):",
-              [r["content"][0]["text"][:90] for r in refused[:2]], "| dev-level write allowed and undone")
+              [r["content"][0]["text"][:90] for r in refused[:2]], "| at dev level: freezing allowed; unfreeze, raise, watch and "
+              "retire refused:", operator_only[10]["content"][0]["text"][:120])
 
 
 def skill(k):

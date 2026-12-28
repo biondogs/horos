@@ -61,7 +61,7 @@ class PanelRoutes(unittest.TestCase):
         self.inv.set_agent(machine, {"state": "installed", "version": "0.1.0", "sha256": SHA,
                                      "target": "x86_64-unknown-linux-musl",
                                      "bin": f"/home/u/.horos/agentd/0.1.0-{SHA[:8]}/horos-agentd",
-                                     "unit": "user", "run_as": "u", "policy": ap.preset_policy("staging")})
+                                     "unit": "user", "run_as": "u", "policy": ap.preset_named("operate")})
         if connected:
             self.inv.set_contact(machine, "connected", operator=True)
 

@@ -164,7 +164,7 @@ class RA23InstallUserUnit(Live):
         self.assertEqual((rec["contact"], got["state"], got["unit"], got["run_as"], got["sha256"]),
                          ("connected", "installed", "user", "tester", self.sha))
         self.assertEqual(got["bin"], f"/home/tester/.horos/agentd/{d}/horos-agentd")
-        self.assertEqual(got["policy"]["preset"], "operate")
+        self.assertEqual(got["policy"]["preset"], "observe")
         self.assertIn("horos-agentd.service", remote("tester", "ls /tmp/horos-stub-tester/user").stdout)
         with self.session() as s:
             self.assertIn("ts", s.call("stats.current").result)

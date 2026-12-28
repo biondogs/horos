@@ -257,7 +257,7 @@ class Base(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         (self.tmp / "seed.yaml").write_text("records:\n  - {id: box-c, machine: box-c, board: lab}\n")
-        (self.tmp / "policy.json").write_text(json.dumps(agent_policy.preset_policy("staging")))
+        (self.tmp / "policy.json").write_text(json.dumps(agent_policy.preset_named("operate")))
         self.inv = Inventory(self.tmp / "inventory.yaml")
         cfg = {**horos._CFG, "inventory_path": str(self.inv.path), "notify_target": "https://notify.example.test/"}
         rotated = {"outcome": "rotated", "machine": "box-a", "cred": "key", "state": "active", "old_fp": None,

@@ -145,14 +145,16 @@ class M5ToolsCase(unittest.TestCase):
 
     # policy denial per group --------------------------------------------------------------
     def test_proc_group_denied_on_observe(self):
-        self.make("prod", type="production")  # observe: proc off
-        out = self.call("hw_proc_start", {"machine": "prod", "argv": ["sleep", "1"]})
+        self.make("obs")
+        self.inv.set_agent("obs", {"policy": preset_policy("production")})  # observe: proc off
+        out = self.call("hw_proc_start", {"machine": "obs", "argv": ["sleep", "1"]})
         self.assertEqual(out["rule"], "groups.proc")
         self.assertEqual(self.rig.methods(), ["sys.hello", "sys.set_policy"], "a denied call is never sent")
 
     def test_pty_group_denied_on_observe(self):
-        self.make("prod", type="production")  # observe: pty off
-        out = self.call("hw_pty_open", {"machine": "prod"})
+        self.make("obs")
+        self.inv.set_agent("obs", {"policy": preset_policy("production")})  # observe: pty off
+        out = self.call("hw_pty_open", {"machine": "obs"})
         self.assertEqual(out["rule"], "groups.pty")
         self.assertEqual(self.rig.methods(), ["sys.hello", "sys.set_policy"])
 
