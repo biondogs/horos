@@ -554,6 +554,8 @@ hermes hw oob status <machine>
   still needs the `vault` settings in its own `config.yaml` and `BW_SESSION` in its own `.env`; without them its `hw_oob_*` calls say
   that the vault is not configured or locked.
 - **BMC account:** give Horos its own, with the operator role (sensors, power, virtual console), not administrator.
+- **Dell:** use `redfish`, not `ipmi`: an iDRAC can have IPMI over LAN turned off, and `ipmi` then gets no answer. While a server
+  starts, its iDRAC may answer HTTP 503 for up to a minute; ask again.
 - **JetKVM:** turn on Settings > Access > Agents and API and create a token with the **Control** role. Not Admin: that role gives a
   root shell on the JetKVM. Over `http://` the token crosses the network unencrypted.
 - **Serial console of a Redfish BMC:** add an ssh config `Host` on the gateway that logs in to the BMC with a key, then

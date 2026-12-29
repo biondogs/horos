@@ -313,17 +313,25 @@ class Pty:
 
 
 class FakePty:
-    """A BMC's ssh shell in a real PTY: greets, waits for the console command, then is the machine's console."""
+    """A BMC's ssh shell in a real PTY, as an iDRAC behaves: ssh's own warning first, its prompt later, and what is typed before
+    the console is connected goes to the BMC."""
+    SCRIPT = """
+import os, select, sys, time
+def say(text): os.write(1, text.encode())
+say("** WARNING: a warning of ssh itself\\r\\n"); time.sleep(1); say("racadm>>")
+command = sys.stdin.readline().strip(); time.sleep(1)
+if select.select([0], [], [], 0)[0]: say("racadm got " + os.read(0, 999).decode())
+if sys.argv[1] == "busy": say("Serial Device 2 is currently in use\\r\\nracadm>>"); time.sleep(60)
+say("[" + command + "]\\r\\nConnected to Serial Device 2. To end type: ^\\\\\\r\\n\\033[1mGRUB\\033[0m menu\\r\\nbox login: ")
+for line in sys.stdin: say("got " + line.strip() + "\\r\\nbox login: ")
+"""
 
     def __init__(self):
-        self.opened = []
+        self.opened, self.state = [], "free"
 
     def __call__(self, argv, env=None):
         self.opened.append(argv)
-        script = ('stty -echo; printf "racadm>>"; read -r c; printf "\\r\\n[%s]\\r\\n\\033[1mGRUB\\033[0m menu\\r\\nbox login: "; '
-                  'while read -r l; do printf "got %s\\r\\nbox login: " "$l"; done')
-        script = script.replace('printf "\\r\\n[%s]\\r\\n', 'printf "\\r\\n[$c]\\r\\n')
-        return Pty(["/bin/sh", "-c", script])
+        return Pty([sys.executable, "-u", "-c", self.SCRIPT, self.state])
 
 
 class SerialTests(Base):
@@ -348,6 +356,18 @@ class SerialTests(Base):
         self.assertEqual(self.call("hw_oob_serial", close=True), {"closed": True})
         self.assertIn("GRUB", self.call("hw_oob_serial")["output"])
         self.assertEqual(len(self.spawned.opened), 2)
+
+    def test_what_the_first_call_types_reaches_the_machine_and_not_the_bmc(self):
+        out = self.call("hw_oob_serial", input="root\r")["output"]
+        self.assertIn("got root", out)
+        self.assertNotIn("racadm got", out)
+
+    def test_a_console_the_bmc_does_not_open_is_an_error_and_nothing_is_typed(self):
+        self.spawned.state = "busy"
+        with mock.patch.object(oob, "OPEN_S", 3.0):
+            said = self.call("hw_oob_serial", input="root\r")["error"]
+        self.assertIn("currently in use", said)
+        self.assertEqual(self.consoles._open, {})
 
     def test_an_alias_gone_from_the_ssh_config_opens_nothing(self):
         (self.tmp / ".ssh/config").write_text("")

@@ -504,7 +504,10 @@ CONTROLLERS = {"redfish": Redfish, "ipmi": Ipmi, "jetkvm": JetKvm, "pikvm": PiKv
 # -- serial console over ssh or serial-over-LAN -------------------------------
 ANSI = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])")
 BUFFER_MAX = 64 * 1024
-QUIET_S, ANSWER_S, IDLE_S = 0.7, 8.0, 600.0
+QUIET_S, ANSWER_S, OPEN_S, IDLE_S = 0.7, 8.0, 20.0, 600.0
+PROMPT = re.compile(r">\s*\Z")  # racadm>>, hpiLO->, ->
+# What iDRAC, iLO and Supermicro say once the console is open: each names the keys that leave it.
+CONNECTED = re.compile(r"(?i)to end type|to return to the CLI|to terminate session")
 
 
 class Serial:
@@ -517,10 +520,10 @@ class Serial:
         self._turn = threading.Lock()
         threading.Thread(target=self._read, name="horos-oob-serial", daemon=True).start()
         if start:
-            first = self.exchange(b"")  # the BMC's shell greets first; what it says is not the machine's console
-            proc.write(start)
+            # until the BMC's own shell has handed over, what is typed would be a command to the BMC
+            said = self._until(PROMPT) + self._until(CONNECTED, start)
             with self._news:
-                self._buf[:0] = first.encode()
+                self._buf[:0] = said.encode()
 
     def _read(self):
         while True:
@@ -540,6 +543,15 @@ class Serial:
         with self._news:
             self._ended = True
             self._news.notify_all()
+
+    def _until(self, wanted, data=b"") -> str:
+        end, said = time.monotonic() + OPEN_S, self.exchange(data)
+        while not wanted.search(said) and self.alive and time.monotonic() < end:
+            said += self.exchange(b"", 1.0)
+        if not wanted.search(said):
+            self.close()
+            raise OobError(f"the BMC did not open its serial console. It said: {said.strip()[-300:] or 'nothing'}")
+        return said
 
     @property
     def alive(self):
