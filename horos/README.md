@@ -259,7 +259,7 @@ check records `unknown` with the reason, never `down`.
 
 ### What the default contacts
 With `probe_runner` empty (the default) and `health_interval_s` 300 (the default), the dashboard process starts a
-scheduler thread on first use. Nothing is contacted unless a record qualifies:
+scheduler thread on first use: open the page once after each gateway restart, or nothing is checked or renewed. Nothing is contacted unless a record qualifies:
 - **Who:** only records whose `contact` is `watched` (scheduler, every `health_interval_s`, and Check now) or
   `on-request` (Check now click only). `never` (the default for every record) is never contacted.
 - **How:** exactly one `ssh -F <config> -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1 -- <alias> true`

@@ -37,5 +37,10 @@ machines, and since 2.4.0 the plugin is built on the public Hermes Python SDK.
 - **Open, needs the device:** JetKVM, PiKVM, iLO, Supermicro, IPMI over the network, an iDRAC account with the operator role.
 - **Not included:** mounting disk images, screenshots from iLO or Supermicro, blade chassis.
 
+## Known problems
+- **Health checks and ssh certificate renewal wait for the page** (2.5.1 as well): the scheduler starts on the first request of the Horos
+  page (`ensure_scheduler`, called by `GET /entities` only). After a gateway restart nothing is checked, reconnected or renewed until
+  someone opens it. It should start with the gateway.
+
 ## Candidates for later releases
 Proposed, not built: [docs/ROADMAP-CANDIDATES.md](docs/ROADMAP-CANDIDATES.md) lists each candidate with its source, the Hermes surface it would use and its open questions.
