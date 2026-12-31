@@ -1,6 +1,7 @@
 # Working on Horos
 
-What each e2e suite does and which variables it needs: [e2e/README.md](e2e/README.md). This file has the rest: how to set the test
+Where the project stands, the owner's rules and what to do next: [HANDOFF.md](HANDOFF.md). Scripts for a whole release test and for real
+machines: [e2e/release/README.md](e2e/release/README.md). What each e2e suite does and which variables it needs: [e2e/README.md](e2e/README.md). This file has the rest: how to set the test
 environment up, install into it and reset it. Build and test locally; nothing waits for a hosted runner.
 
 ## Unit tests
@@ -53,8 +54,8 @@ If `hermes plugins enable` hangs in every container, a released version included
 
 - They are equipment added to a test inventory, nothing more: build and run containers elsewhere.
 - Push only the helper build their own gateway pins, and check first that no job or terminal runs. Save the policy before a test and put it back.
-- Their own gateway reconnects after a helper restart and puts its stored policy in force. Wait for that (`policy_change` in the helper's
-  `agentd.jsonl`) before a check that needs another policy.
+- A gateway that monitors them reconnects after a helper restart and puts its stored policy in force. Wait for that (`policy_change` in the
+  helper's `agentd.jsonl`) before a check that needs another policy. One that is not monitoring comes back with its next tool call only.
 - Test install, uninstall and key rotation under a temporary login without admin rights. Compare the account files before and after.
 - A real BMC: the simulated shell in `tests/test_oob.py` had missed that an iDRAC's shell needs seconds to connect the serial console, so
   repeat a change to `oob.py` on a real one. `ipmitool lan print 1` on the machine gives its address. Ask before a restart, record the running
