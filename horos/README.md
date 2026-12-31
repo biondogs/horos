@@ -559,7 +559,9 @@ hermes hw oob status <machine>
 - **JetKVM:** turn on Settings > Access > Agents and API and create a token with the **Control** role. Not Admin: that role gives a
   root shell on the JetKVM. Over `http://` the token crosses the network unencrypted.
 - **Serial console of a Redfish BMC:** add an ssh config `Host` on the gateway that logs in to the BMC with a key, then
-  `--serial idrac|ilo|supermicro --serial-alias <Host>`. Console redirection must be on in the machine's firmware setup.
+  `--serial idrac|ilo|supermicro --serial-alias <Host>`. Console redirection must be on in the machine's firmware setup. For a login
+  prompt there the system needs a console on that port too, on Linux `console=ttyS0,115200` on the kernel command line (the port
+  can differ). Horos types nothing until the BMC says that the console is connected; if it does not, the call fails with what it said.
 
 **Agents.** Reading is open to every agent the machine's level lets read. Power and console input need the `oob_power` and
 `oob_console` rights above, and a level whose agent actions are `propose` (test, dev, prototype): a grant does not reach a production
@@ -567,7 +569,13 @@ machine. Every power, boot and console input is audited before it is sent, witho
 agent's Hermes media cache and opened with Hermes' `vision_analyze`. `hw_list` shows agents the kind of controller, not its
 address. Console input reaches past the machine's policy: whoever may type at a boot menu can become root.
 
-**Limits.** One system per BMC (no blade chassis). Horos does not mount disk images and does not poll these devices. The serial
+**Tried on real devices.** One Dell PowerEdge R760xa (iDRAC firmware 7.30, administrator account): status, sensors, log, screenshots
+during the boot, next boot, clean shutdown, power on, reset, and the serial console over the iDRAC's ssh. Of `ipmi`, only reading a real
+server's sensors and log; its power, next boot and serial-over-LAN ran against a simulated BMC. iLO, Supermicro, JetKVM and PiKVM
+follow their makers' documentation and ran against simulated devices only, and the operator role on an iDRAC was not tried: check
+`hw oob status` and a screenshot on yours before you rely on it.
+
+**Limits.** A screenshot needs a video signal: an iDRAC refuses it while the machine is off. One system per BMC (no blade chassis). Horos does not mount disk images and does not poll these devices. The serial
 console returns plain text, so a full-screen firmware menu is easier through an IP-KVM or iDRAC screenshot.
 
 ## Managing Horos from the CLI or the page (R2-04 P1)

@@ -26,5 +26,16 @@ RA54 hung-mount and RA55 GPU fixture tests).
 Released versions and what changed in each: [Releases](https://github.com/biondogs/horos/releases). The remote agent runs on live
 machines, and since 2.4.0 the plugin is built on the public Hermes Python SDK.
 
+## Built, not released: branch `agent-permissions-oob`
+- **Permissions per agent:** `hw perm`, the page's *Agent permissions*, enforced on every agent call. They only narrow a machine's type and policy.
+- **BMC and IP-KVM:** `hw oob`, the page and eight `hw_oob_*` tools for Redfish (iDRAC, iLO, Supermicro), IPMI, JetKVM and PiKVM: an agent
+  with the grants can see, restart and repair a machine whose system is down.
+- **Done:** unit tests; the `oob` suite; upgrade from 2.5.1 and back; the official validation; a clean restart, a reset and the serial
+  console through a real iDRAC, with the tool handlers called directly.
+- **Open before a merge:** the other container suites on the final commit (they passed before the last serial console fix), Hermes with a
+  vault against a real BMC, a live model using the new tools, the remote agent's real-machine tests with this build.
+- **Open, needs the device:** JetKVM, PiKVM, iLO, Supermicro, IPMI over the network, an iDRAC account with the operator role.
+- **Not included:** mounting disk images, screenshots from iLO or Supermicro, blade chassis.
+
 ## Candidates for later releases
 Proposed, not built: [docs/ROADMAP-CANDIDATES.md](docs/ROADMAP-CANDIDATES.md) lists each candidate with its source, the Hermes surface it would use and its open questions.

@@ -105,6 +105,13 @@ off, nothing notified, inventory at `HH/plugin-data/horos/inventory.yaml`, one p
 `hermes -p default config set plugins.entries.horos.settings.shared_with '["coder", "ops"]'`. Teams, and binding a profile to a
 machine of the default profile, need this. See *Profiles* in `README.md`.
 
+**What each agent may do** (optional): `hermes hw perm set <agent> --deny exec`, or the page's *Agent permissions*. Nothing set means
+the defaults: all but power and console input through a BMC or IP-KVM. See *Agent permissions* in `README.md`.
+
+**BMC and IP-KVM** (optional): `hermes hw oob set <machine> bmc|kvm ...` records one, `hermes hw oob status <machine>` tries it. Its
+password or token is read from your vault, so set that up first (*Credentials* below). A `redfish` BMC, a JetKVM and a PiKVM need nothing
+more on the gateway; `ipmi` needs `ipmitool` there, which the Hermes image does not have. See *BMC and IP-KVM* in `README.md`.
+
 Seed records (optional): fill in `seed-real-targets.yaml`, then `hermes hw import <file>`. It validates the whole
 file first and is idempotent by machine. Contact is `never` unless a record says otherwise; set it with
 `hermes hw contact <machine> on-request|watched`.

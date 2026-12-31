@@ -56,6 +56,10 @@ If `hermes plugins enable` hangs in every container, a released version included
 - Their own gateway reconnects after a helper restart and puts its stored policy in force. Wait for that (`policy_change` in the helper's
   `agentd.jsonl`) before a check that needs another policy.
 - Test install, uninstall and key rotation under a temporary login without admin rights. Compare the account files before and after.
+- A real BMC: the simulated shell in `tests/test_oob.py` had missed that an iDRAC's shell needs seconds to connect the serial console, so
+  repeat a change to `oob.py` on a real one. `ipmitool lan print 1` on the machine gives its address. Ask before a restart, record the running
+  services, open ports and mounts, and compare afterwards: a service that was started by hand does not come back.
+- For the serial console without a login prompt, write to and read from the machine's `/dev/ttyS0` over ssh while Horos holds the console.
 - Name them `box-a` and `box-b` in this public repo, and keep their result files out of it.
 
 ## Reset
