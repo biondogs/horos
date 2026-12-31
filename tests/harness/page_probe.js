@@ -47,7 +47,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     old_fp: "SHA256:old", new_fp: "SHA256:new", failed_step: 4, error: "conflict", vault_note: VAULT_NOTE };
   const ctx = {
     document: { createElement: mkEl },
-    TextDecoder, JSON, Promise, encodeURIComponent, setTimeout,
+    navigator: {}, TextDecoder, JSON, Promise, encodeURIComponent, setTimeout,
     location: { protocol: mode === "https" ? "https:" : "http:", host: "dash.example.invalid:9119" },
     fetch: async (url, opts) => {
       opts = opts || {};
@@ -127,6 +127,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const ok = find(mount, "horos-confirm-ok");
   click(ok);
   await sleep(60);
+  if (process.argv[4] === "paste") {
+    console.log(JSON.stringify(require("./paste_steps.js")(find(mount, "horos-out"), sockets[0], ctx.navigator)));
+    return;
+  }
   const after = find(mount, "horos-console-ssh");
   console.log(JSON.stringify({
     mode, calls, sockets: sockets.map((s) => ({ url: s.url, protocols: s.protocols })),

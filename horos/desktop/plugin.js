@@ -79,6 +79,41 @@ function stripAnsi(s) {
   return s.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '').replace(/\x1b\][^\x07]*\x07/g, '').replace(/\r(?!\n)/g, '')
 }
 
+// The pane's text after `text` arrived: a backspace takes back the last character of its line. A shell redraws a pasted line
+// that way, and answers the Backspace key with it.
+function printed(shown, text) {
+  const parts = text.split('\b')
+  return parts.slice(1).reduce((s, part) => (s.slice(-1) === '\n' ? s : s.slice(0, -1)) + part, shown + parts[0])
+}
+
+// Paste into a console pane. The pane is no input field, so the browser's paste event is read here. A program that asked for
+// bracketed paste (a shell prompt, an editor) gets the text marked as pasted, so its lines wait for Enter instead of running;
+// an ESC in the text is made visible, or it could end that marking early.
+function pasteInput(out, send) {
+  let tail = '', bracketed = false
+  const editable = v => { out.contentEditable = String(v) }
+  out.spellcheck = false
+  out.addEventListener('paste', e => {
+    e.preventDefault()
+    editable(false)
+    const text = e.clipboardData.getData('text/plain').replace(/\r?\n/g, '\r').replace(/\x1b/g, '\u241b')
+    if (text) send(bracketed ? '\x1b[200~' + text + '\x1b[201~' : text)
+  })
+  // A browser's right-click menu offers Paste only on something editable: the pane is that from a right click (Ctrl+click on a
+  // Mac) to the next key, click or paste, and nothing may edit its text meanwhile.
+  out.addEventListener('mousedown', e => editable(e.button === 2 || (e.button === 0 && e.ctrlKey)))
+  out.addEventListener('keydown', () => editable(false))
+  out.addEventListener('beforeinput', e => e.preventDefault())
+  return text => { // what the terminal prints: follows its bracketed-paste switch, also one cut in two by a frame
+    const seen = (tail + text).match(/\x1b\[\?2004[hl]/g)
+    if (seen) bracketed = seen.pop().slice(-1) === 'h'
+    tail = (tail + text).slice(-7)
+  }
+}
+
+// Ctrl+V (and Ctrl+Shift+V) is the browser's paste, not ^V; a Mac pastes with Cmd+V and keeps ^V.
+function isPasteKey(e) { return e.ctrlKey && e.key.toLowerCase() === 'v' && !/Mac/.test(navigator.platform) }
+
 function el(tag, attrs, text) {
   const e = document.createElement(tag)
   Object.keys(attrs || {}).forEach(k => e.setAttribute(k, attrs[k]))
@@ -394,6 +429,7 @@ async function openSsh(opts) {
   const sess = opts.consoles.add(opts.entity, made.session_id)
   const status = sess.status, out = sess.out
   const dec = new TextDecoder()
+  const follow = pasteInput(out, text => ws.send(text))
   let closed = false, freed = false, cancelRetry = null
   const teardown = () => { closed = true; if (cancelRetry) cancelRetry(); ws.close() }
   const untrack = opts.track(teardown)
@@ -409,7 +445,9 @@ async function openSsh(opts) {
         try { const m = JSON.parse(ev.data); if ('exit' in m) { status.textContent = 'session ended (exit ' + m.exit + ')'; free() } } catch (e) { /* ignore */ }
         return
       }
-      out.textContent += stripAnsi(dec.decode(ev.data))
+      const text = dec.decode(ev.data, { stream: true })
+      follow(text)
+      out.textContent = printed(out.textContent, stripAnsi(text))
       out.scrollTop = out.scrollHeight
     }
     sock.onclose = ev => {
@@ -426,6 +464,7 @@ async function openSsh(opts) {
   sess.closeBtn.addEventListener('click', () => { teardown(); sess.remove(); free() })
   if (sess.popBtn) sess.popBtn.addEventListener('click', () => { teardown(); sess.remove(); free(); opts.popOut(opts.entity) })
   out.addEventListener('keydown', e => {
+    if (isPasteKey(e)) return
     let data = null
     if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) data = e.key
     else if (e.key === 'Enter') data = '\r'

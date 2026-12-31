@@ -13,7 +13,7 @@
 //        and "console" / "console-cancel" (the pop-out route #/horos/console?machine=box-a: Confirm first, then one
 //        full-height pane with Close; modes restricted, unknown-machine, limit1 and the surface modes refuse as the inline button does)
 //        steps "reconnect" (a dropped socket schedules its retry through ctx.setTimeout; closing the pane cancels it)
-//        and "dispose" (running the ctx.onDispose callbacks closes every open pane's socket)
+//        and "paste" (what paste, Ctrl+V and a right click do in an open pane: paste_steps.js) and "dispose" (running the ctx.onDispose callbacks closes every open pane's socket)
 //        | agent-fail (the agent/install POST answers 500 needs_a_login_shell)
 //        | target-unresolved (GET agent/status answers 409 destination_unresolved) | target-changed (the ssh config is edited
 //          after the first status read: the digest that read gave is refused with destination_changed, later reads give the new one)
@@ -346,6 +346,7 @@ const press = (k) => {
     WebSocket: class { constructor(url, protocols) { this.url = url; this.protocols = protocols; this.closed = false; sockets.push(this); } send() {} close() { this.closed = true; } },
   };
   win.window = win;
+  win.navigator = {};
   const jsx = (t, props) => ({ t, props });
   const stubs = {
     ROUTES_AREA: "routes", SIDEBAR_NAV_AREA: "sidebar.nav", PALETTE_AREA: "palette",
@@ -585,12 +586,14 @@ const press = (k) => {
     multi = { dialogs, after_two, after_third, after_close: shot() };
   }
   let life = null;
-  if (step === "reconnect" || step === "dispose" || step === "refused-socket") {
+  if (step === "reconnect" || step === "dispose" || step === "refused-socket" || step === "paste") {
     const openOne = async () => { click(find(mount, "horos-console-ssh")); await settle(); click(find(mount, "horos-confirm-ok")); await settle(); };
     await openOne(); await openOne();
     if (step === "refused-socket") {   // the server refuses the nonce: its alias leads elsewhere than when it was confirmed
       sockets[0].onclose({ code: 4403, reason: "destination_changed" });
       life = { status: findAllId(mount, "horos-status")[0].textContent, retries: timers.filter((t) => t.ms === 2000).length, dials: sockets.length };
+    } else if (step === "paste") {
+      life = require("./paste_steps.js")(findAllId(mount, "horos-out")[0], sockets[0], win.navigator);
     } else if (step === "reconnect") {
       sockets[0].onclose({ code: 1006 });
       const retry = timers.filter((t) => t.ms === 2000).map((t) => ({ ms: t.ms, cancelled: t.cancelled }));

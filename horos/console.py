@@ -374,7 +374,7 @@ async def run_session(ws, proc, *, audit: Audit, base: dict, limits: dict, clock
                 if m:
                     proc.setwinsize(max(1, min(int(m.group(2)), 1000)), max(1, min(int(m.group(1)), 2000)))
                 else:
-                    proc.write(data)
+                    await loop.run_in_executor(None, proc.write, data)  # a big paste blocks while ssh is not reading
             except Exception:  # noqa: BLE001
                 return stop("remote_exit")
 

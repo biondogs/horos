@@ -2,7 +2,7 @@
 
 Reads one JSON command per stdin line, answers one JSON line per command: {"ok": value} or {"err": message}.
 Same CDP approach as tests/harness/browser_session.py (real mouse and key events); the host side is e2e/ui_browser.py.
-Commands: js(expr) | wait(expr, secs) | click(sel) | key(key) | type(text) | shot(path) | goto(url) | viewport(width, height, mobile) | log | quit.
+Commands: js(expr) | wait(expr, secs) | click(sel) | right_click(sel) | key(key) | type(text) | paste(text) | shot(path) | goto(url) | viewport(width, height, mobile) | log | quit.
 """
 import json
 import subprocess
@@ -42,7 +42,7 @@ class Cdp:
                 self.log.append("%s %s: %s" % (e["level"], e["source"], e["text"]))
 
     def js(self, expr):
-        r = self.call("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=True)
+        r = self.call("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=True, userGesture=True)
         if "exceptionDetails" in r:
             raise RuntimeError("js error: %s" % r["exceptionDetails"].get("exception", {}).get("description", r["exceptionDetails"]))
         return r.get("result", {}).get("value")
@@ -83,7 +83,7 @@ LOCATE = ("(function(){var re=%s;var e=[].slice.call(document.querySelectorAll(%
           "if(!h||!(e===h||e.contains(h)))return 'obscured by '+(h?h.outerHTML.slice(0,120):'nothing');return [x,y]})()")
 
 
-def click(c, selector, text=None, pre=None):
+def click(c, selector, text=None, pre=None, button="left"):
     """Real mouse click on the first match (optionally whose text matches), retried while something covers it;
     `pre` is JS run before each attempt to clear the way (dismiss a card or toast)."""
     expr = LOCATE % ("new RegExp(%s)" % json.dumps(text) if text else "null", json.dumps(selector))
@@ -98,7 +98,7 @@ def click(c, selector, text=None, pre=None):
             raise RuntimeError("cannot click %s: %s" % (selector, box))
         time.sleep(0.15)
     for t in ("mouseMoved", "mousePressed", "mouseReleased"):
-        c.call("Input.dispatchMouseEvent", type=t, x=box[0], y=box[1], button="left", clickCount=1)
+        c.call("Input.dispatchMouseEvent", type=t, x=box[0], y=box[1], button=button, clickCount=1)
 
 
 def key(c, name):
@@ -111,6 +111,14 @@ def key(c, name):
     c.call("Input.dispatchKeyEvent", type="keyUp", key=name, code=name, windowsVirtualKeyCode=code)
 
 
+def paste(c, text):
+    """Put text on the browser's clipboard, as a copy elsewhere would, and press a real Ctrl+V in the focused element."""
+    c.js("(function(){var a=document.activeElement,t=document.createElement('textarea');t.value=%s;document.body.appendChild(t);"
+         "t.select();var ok=document.execCommand('copy');t.remove();a.focus();if(!ok)throw new Error('copy refused')})()" % json.dumps(text))
+    for t in ("rawKeyDown", "keyUp"):
+        c.call("Input.dispatchKeyEvent", type=t, key="v", code="KeyV", windowsVirtualKeyCode=86, modifiers=2)
+
+
 def handle(c, cmd):
     op = cmd["op"]
     if op == "js":
@@ -119,6 +127,10 @@ def handle(c, cmd):
         return wait(c, cmd["expr"], cmd.get("secs", 30))
     if op == "click":
         return click(c, cmd["sel"], cmd.get("text"), cmd.get("pre"))
+    if op == "right_click":
+        return click(c, cmd["sel"], button="right")
+    if op == "paste":
+        return paste(c, cmd["text"])
     if op == "key":
         return key(c, cmd["key"])
     if op == "type":

@@ -55,6 +55,12 @@ class Browser:
     def click(self, sel, text=None, pre=None):
         return self.cmd("click", sel=sel, text=text, pre=pre)
 
+    def right_click(self, sel):
+        return self.cmd("right_click", sel=sel)
+
+    def paste(self, text):
+        return self.cmd("paste", text=text)
+
     def console_log(self):
         return self.cmd("log")
 

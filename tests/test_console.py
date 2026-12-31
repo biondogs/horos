@@ -650,6 +650,33 @@ class C10Limits(Env):
         self.assertEqual(reason, "max_duration")
 
 
+    def test_a_write_the_pty_does_not_take_yet_leaves_the_event_loop_free(self):
+        """A big paste while ssh is not reading: the PTY write blocks, the dashboard and this session's output must not."""
+        drive, _, ws, proc = self._run()
+        entered, release = threading.Event(), threading.Event()
+
+        def write(d):
+            entered.set()
+            release.wait(5)
+            proc.written.append((d, bool(ws.sent)))
+        proc.write = write
+
+        async def send_bytes(d):
+            ws.sent.append(d)
+            release.set()
+        ws.send_bytes = send_bytes
+
+        async def go():
+            task = asyncio.ensure_future(drive(0, {"bytes": b"paste"}))
+            await asyncio.to_thread(entered.wait, 5)
+            proc.feed(b"output")
+            await asyncio.to_thread(release.wait, 5)
+            proc.finish()
+            return await task
+        asyncio.run(go())
+        self.assertEqual(proc.written, [(b"paste", True)])
+
+
 class C11Audit(Env):
     def _session(self, c, finish=None, close=False, entity="box-a"):
         n = self.nonce(c, entity).json()["nonce"]

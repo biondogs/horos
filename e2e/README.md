@@ -98,7 +98,8 @@ URLs. Without it every container is always removed, even when a check or the sta
   1 inventory loaded (33 rows); 2 the last row's chevron expanded, `aria-expanded=true`, the inline row its next sibling
   and inside the viewport (`getBoundingClientRect`); 3 Edit focuses the first field, Escape closes and focus returns to
   the chevron; 3c contact `connected` asks first and shows the ssh alias with user, host and port, Cancel changes nothing; 4 Console > Confirm gives a real PTY (`T=<token>; hostname; echo HOROS_E2E_$T`, the executed token
-  line read back from the pane and the hostname compared with `ssh e2e-remote hostname`); 5 a second Console, both
+  line read back from the pane and the hostname compared with `ssh e2e-remote hostname`); 4b text on the browser's clipboard
+  pasted with a real Ctrl+V (one line, several lines, after a right click) runs on the remote; 5 a second Console, both
   panes answer, split view; 6 the third is refused at the per-user limit with the reason shown and the buttons
   disabled; 7 closing one pane leaves the other answering and lifts the limit in the UI; 8 `console-audit.jsonl` holds
   one start and one end per session, two distinct ids, plus the `too_many_sessions` refusal; 9 the restricted machine

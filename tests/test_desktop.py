@@ -613,6 +613,21 @@ class DesktopMultiConsole(unittest.TestCase):
         self.assertEqual(life["after_close"], [True])
         self.assertEqual((life["closed"], life["dials"]), ([True, False], 2))
 
+    def test_paste_reaches_the_session_on_both_pages(self):
+        old = subprocess.run(["node", str(PAGE_PROBE), str(OLD_JS), "ok", "paste"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(old.returncode, 0, old.stderr)
+        for page, got in (("webapp", probe("ok", "paste")["life"]), ("dashboard", json.loads(old.stdout))):
+            with self.subTest(page):
+                self.assertEqual(got["plain"], {"sent": ["a\rb\r"], "prevented": True})
+                self.assertEqual(got["empty"]["sent"], [])
+                self.assertEqual(got["bracketed"]["sent"], ["\x1b[200~a\rb\u241b[201~c\x1b[201~"])  # the text cannot end the marking
+                self.assertEqual(got["redrawn"], "$ \r\nabc")
+                self.assertEqual(got["off_again"]["sent"], ["a"])
+                self.assertEqual(got["ctrl_v"], {"sent": [], "prevented": False})  # left to the browser, which then fires paste
+                self.assertEqual(got["ctrl_v_mac"], {"sent": ["\x16"], "prevented": True})
+                self.assertEqual(got["right_click"], {"editable": "true", "edit_prevented": True})
+                self.assertEqual(got["after_key"], "false")
+
     def test_disposing_the_plugin_closes_every_open_panes_socket(self):
         self.assertEqual(probe("ok", "dispose")["life"]["closed"], [True, True])
 

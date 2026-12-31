@@ -308,6 +308,9 @@ that isn't a literal `Host`, and `GET /ssh-hosts` returns `{"hosts": [...]}`, th
   nonce response returns a session id. The webapp page shows a Consoles area: one pane per session, as tabs or in a
   grid (**Split view**), each with its own Close. Past a limit the nonce route answers 429 `too_many_sessions`; the
   page shows the refusal and disables the Console button with the reason.
+- **Paste.** Ctrl+V (Cmd+V on a Mac) or Paste in the right-click menu sends the clipboard's text to the pane's session. Where the
+  shell or program supports bracketed paste, several lines wait for Enter; elsewhere each line runs as it arrives. On Windows and
+  Linux Ctrl+V is therefore not sent as `^V`.
 - **Limits** (`console.DEFAULT_LIMITS`): idle 900 s, max session 14400 s (4 h), 2 sessions per user, 4 total.
   Config may only lower them (keys `console.idle_timeout_s`, `console.max_session_s`,
   `console.max_sessions_per_user`, `console.max_sessions_global`; an invalid value falls back to the default).

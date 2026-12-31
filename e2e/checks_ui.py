@@ -220,6 +220,33 @@ def run(ctx):
                     "PTY answered: hostname line %r and HOROS_E2E_%s executed; session %s; screenshot %s") % (
                 dialog.strip(), g["top"], g["viewport"], g["dock_left"], g["table_right"], host, token, sid, b.shot("ui-4-console"))
 
+        def paste():
+            need("A")
+            sel = PANE % state["A"] + " [data-testid=horos-out]"
+            out, token = "document.querySelector('%s').textContent" % sel, secrets.token_hex(6)
+
+            def ran(line):
+                b.wait("new RegExp('^%s\\\\r?$','m').test(%s)" % (line, out), "%s in pane" % line, 60)
+            b.js("document.querySelector('%s').focus()" % sel)
+            b.paste("P=%s; echo ONE_$P" % token)
+            b.wait("%s.indexOf('ONE_$P')>=0" % out, "the pasted text echoed", 60)
+            assert "ONE_" + token not in b.js(out), "a paste without a line end ran by itself"
+            b.key("Enter")
+            ran("ONE_" + token)
+            b.paste("echo TWO_$P\r\necho THREE_$P é\r\n")
+            b.wait("%s.indexOf('THREE_$P é')>=0" % out, "both pasted lines echoed", 60)
+            b.key("Enter")
+            ran("TWO_" + token)
+            ran("THREE_%s é" % token)
+            b.right_click(sel)
+            assert b.js("document.querySelector('%s').isContentEditable" % sel), "a right click offers no Paste"
+            b.paste("echo FOUR_$P")
+            b.key("Enter")
+            ran("FOUR_" + token)
+            assert not b.js("document.querySelector('%s').isContentEditable" % sel), "the pane stayed editable"
+            return "Ctrl+V pasted one line, two lines and, after a right click, a third time; each ran on the machine (%s); screenshot %s" % (
+                token, b.shot("ui-4b-paste"))
+
         def second_console():
             need("A")
             sid, _ = open_console()
@@ -359,6 +386,7 @@ def run(ctx):
                          ("3 Edit focuses first field; Escape returns focus to chevron", edit_escape),
                          ("3c install confirm shows where the ssh alias leads; Cancel changes nothing", install_confirm),
                          ("4 Console on e2e-remote: Confirm next to the button, pane docked, real PTY answers", first_console),
+                         ("4b paste into the Console: one line, several lines, after a right click", paste),
                          ("5 second Console: both panes live in split view in the dock", second_console),
                          ("6 third Console refused at the per-user limit with reason", third_refused),
                          ("7 closing one pane leaves the other live", close_one),
